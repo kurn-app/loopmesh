@@ -46,7 +46,7 @@ impl LoopMesh {
     /// (§ intro / §7). The created vertices are **returned**; the slot order is a
     /// documented don't-care (§8.2), emitted base-first then the subdivision verts.
     ///
-    /// See `radial-mesh-guides/operators/CREATE_ICOSPHERE.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_ICOSPHERE.md` for the full contract.
     pub fn create_icosphere(
         &mut self,
         subdivisions: i32,

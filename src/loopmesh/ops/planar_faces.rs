@@ -38,7 +38,7 @@ impl LoopMesh {
     /// to `[0, 1]` — `factor = 0` is a no-op, `factor > 1` overshoots. `iterations
     /// <= 0` and empty input are no-ops (§7).
     ///
-    /// See `radial-mesh-guides/operators/PLANAR_FACES.md` for the full algorithm
+    /// See `bmesh-guides/operators/PLANAR_FACES.md` for the full algorithm
     /// and parity contract.
     pub fn planar_faces(&mut self, faces: &[FaceKey], iterations: i32, factor: f32) {
         if faces.is_empty() || iterations <= 0 {

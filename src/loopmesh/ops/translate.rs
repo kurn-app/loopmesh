@@ -46,7 +46,7 @@ impl LoopMesh {
     /// recomputed normal lands on its previous value (§2). Empty `verts` and a
     /// zero `offset` are both accepted no-ops (§4).
     ///
-    /// See `radial-mesh-guides/operators/TRANSLATE.md` for the full reduction and
+    /// See `bmesh-guides/operators/TRANSLATE.md` for the full reduction and
     /// parity contract.
     pub fn translate(&mut self, verts: &[VertexKey], params: TranslateParams) {
         self.transform(

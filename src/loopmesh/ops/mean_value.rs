@@ -1,4 +1,4 @@
-//! Polygon-interior attribute resample weights — `radial-mesh-guides/BMESH.md`
+//! Polygon-interior attribute resample weights — `bmesh-guides/BMESH.md`
 //! §10.1. Given a source polygon's corners and a query point, both flattened
 //! to a shared 2D plane, produce one weight per corner that blends the
 //! corners' attributes at the query point. The weights are **mean value

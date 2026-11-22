@@ -26,7 +26,7 @@ impl LoopMesh {
     /// couple the source is removed and every incident edge and face is
     /// rewritten as though it had been at the target all along.
     ///
-    /// Implements `radial-mesh-guides/operators/WELD_VERTS.md` §3–§6:
+    /// Implements `bmesh-guides/operators/WELD_VERTS.md` §3–§6:
     ///
     /// - **§3 Phase A** — mark every source for deletion, fold its
     ///   selection header flag onto its target (the hidden bit is *not*

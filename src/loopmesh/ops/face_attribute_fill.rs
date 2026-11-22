@@ -5,7 +5,7 @@ use crate::loopmesh::*;
 /// The `faces_fail.out` of [`LoopMesh::face_attribute_fill`]: the destination
 /// faces the inward flood could **not** resolve — those for which no source
 /// (unmarked) face was ever reachable, directly or transitively
-/// ([`FACE_ATTRIBUTE_FILL.md`](../../../../radial-mesh-guides/operators/FACE_ATTRIBUTE_FILL.md)
+/// ([`FACE_ATTRIBUTE_FILL.md`](../../../../bmesh-guides/operators/FACE_ATTRIBUTE_FILL.md)
 /// §5). Membership is a property of reachability alone, independent of the
 /// `use_normals` / `use_data` flags (§1.1). A failed face is left completely
 /// unchanged. An all-success run leaves this empty.
@@ -47,7 +47,7 @@ impl LoopMesh {
     /// purely as a reachability classifier and still reports `faces_fail.out`.
     ///
     /// Algorithm in
-    /// [`FACE_ATTRIBUTE_FILL.md`](../../../../radial-mesh-guides/operators/FACE_ATTRIBUTE_FILL.md):
+    /// [`FACE_ATTRIBUTE_FILL.md`](../../../../bmesh-guides/operators/FACE_ATTRIBUTE_FILL.md):
     /// the §3 destination/source tag model, the §4 breadth-first flood (§4.1
     /// frontier seeding, §4.2 ring propagation with resolve-then-promote, §4.3
     /// per-face source selection, §4.4 the winding-coherence flip, §4.5 the

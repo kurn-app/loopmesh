@@ -59,7 +59,7 @@ impl LoopMesh {
     /// `+∞` and the formula yields `NaN` on the collapsed local `(0, 0)`; this is
     /// the don't-care degenerate output and is left unguarded (§4).
     ///
-    /// See `radial-mesh-guides/operators/CREATE_CIRCLE.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_CIRCLE.md` for the full contract.
     pub fn create_circle(
         &mut self,
         cap_ends: bool,

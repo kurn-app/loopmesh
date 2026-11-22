@@ -59,7 +59,7 @@ impl LoopMesh {
     /// `matrix` are both accepted no-ops, the latter for *any* `cent` since
     /// `T(cent)·I·T(-cent) = I` (§4).
     ///
-    /// See `radial-mesh-guides/operators/ROTATE.md` for the full reduction and
+    /// See `bmesh-guides/operators/ROTATE.md` for the full reduction and
     /// parity contract.
     pub fn rotate(&mut self, verts: &[VertexKey], params: RotateParams) {
         // §2 — pivot recentre: set the translation column to `cent - R·cent`

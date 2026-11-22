@@ -8,7 +8,7 @@ use crate::loopmesh::*;
 /// slot knobs.
 ///
 /// Algorithm in
-/// [`EDGELOOP_FILL.md`](../../../../radial-mesh-guides/operators/EDGELOOP_FILL.md)
+/// [`EDGELOOP_FILL.md`](../../../../bmesh-guides/operators/EDGELOOP_FILL.md)
 /// §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EdgeloopFillParams {
@@ -43,7 +43,7 @@ impl LoopMesh {
     /// triangulation.
     ///
     /// Algorithm in
-    /// [`EDGELOOP_FILL.md`](../../../../radial-mesh-guides/operators/EDGELOOP_FILL.md):
+    /// [`EDGELOOP_FILL.md`](../../../../bmesh-guides/operators/EDGELOOP_FILL.md):
     /// the §3 vertex-collection + count gate (`#verts == #edges`, all-or-nothing
     /// rejection), the §4 valence gate (every loop vertex touches exactly two
     /// input edges; branch points and dangling ends are rejected), the §5 cycle

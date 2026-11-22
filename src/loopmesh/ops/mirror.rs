@@ -87,7 +87,7 @@ impl LoopMesh {
     /// changes the reflection centre from `0.5` of the unit square to the
     /// within-tile midpoint, preserving the UDIM tile index (§5).
     ///
-    /// See `radial-mesh-guides/operators/MIRROR.md` for the full algorithm and
+    /// See `bmesh-guides/operators/MIRROR.md` for the full algorithm and
     /// parity contract.
     pub fn mirror(&mut self, geom: &[GeomKey], params: MirrorParams) -> MirrorResult {
         // Step 1 (§6.1) — clone the selection's closure. The clone is coincident

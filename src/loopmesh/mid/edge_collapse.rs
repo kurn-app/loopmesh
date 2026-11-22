@@ -8,7 +8,7 @@ use crate::loopmesh::*;
 /// The collapse always splices the two edges at the degree-2 vertex into one
 /// and removes the vertex; these flags govern what happens to faces the
 /// collapse pushes below three sides. See
-/// `radial-mesh-guides/operators/DISSOLVE_VERTS.md` §6.6 for the contract.
+/// `bmesh-guides/operators/DISSOLVE_VERTS.md` §6.6 for the contract.
 #[derive(Clone, Copy)]
 pub struct EdgeCollapseFlags {
     /// Free the collapsed vertex's slab slot. When `false` the vertex is left

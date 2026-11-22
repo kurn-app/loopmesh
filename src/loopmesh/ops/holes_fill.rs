@@ -6,7 +6,7 @@ use crate::loopmesh::*;
 /// knobs.
 ///
 /// Algorithm in
-/// [`HOLES_FILL.md`](../../../../radial-mesh-guides/operators/HOLES_FILL.md) §1.
+/// [`HOLES_FILL.md`](../../../../bmesh-guides/operators/HOLES_FILL.md) §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct HolesFillParams {
     /// The **maximum** perimeter vertex count a cap may have to be kept (§5).
@@ -49,7 +49,7 @@ impl LoopMesh {
     /// edge of the tagged net — and performs no triangulation (§1.1).
     ///
     /// Algorithm in
-    /// [`HOLES_FILL.md`](../../../../radial-mesh-guides/operators/HOLES_FILL.md):
+    /// [`HOLES_FILL.md`](../../../../bmesh-guides/operators/HOLES_FILL.md):
     /// the §3 boundary-net tagging, the §4 two-front minimal-cycle fill (§4.1
     /// fillable edges / failed-seed net removal, §4.2 two-front breadth-first
     /// walk, §4.3 per-front spans-distinct-faces gate, §4.4 overlap rejection,

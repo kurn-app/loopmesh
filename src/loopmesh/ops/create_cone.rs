@@ -58,7 +58,7 @@ impl LoopMesh {
     /// ring contributes its single apex once. A `segments = 0` no-op returns an
     /// empty buffer.
     ///
-    /// See `radial-mesh-guides/operators/CREATE_CONE.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_CONE.md` for the full contract.
     pub fn create_cone(
         &mut self,
         cap_ends: bool,

@@ -43,7 +43,7 @@ const MIDPOINT: u8 = 1;
 const PASS_THREE_VERT: u8 = 2;
 
 /// Strategy for the quad-with-two-adjacent-cut-edges re-split
-/// ([`SUBDIVIDE_EDGES.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGES.md)
+/// ([`SUBDIVIDE_EDGES.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)
 /// §5.2). Only [`QuadCornerType::StraightCut`] is part of the core single-cut
 /// surface; the other three lay down distinct interior geometry and are tracked
 /// as a separate parity row (§9.3).
@@ -65,7 +65,7 @@ impl Default for QuadCornerType {
 }
 
 /// Falloff curve applied to the `smooth` offset
-/// ([`SUBDIVIDE_EDGES.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGES.md)
+/// ([`SUBDIVIDE_EDGES.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)
 /// §9.1.3 step 1). Shapes the per-midpoint offset magnitude as a function of
 /// the cut parameter `t` via a tent-and-curve. `Linear` is special-cased: it
 /// bypasses the tent entirely and pins the falloff base at `1.0` (the full
@@ -124,7 +124,7 @@ impl SmoothFalloff {
 /// Parameters for [`LoopMesh::subdivide_edges`].
 ///
 /// Mirrors the BMOP set-input shape described in
-/// [`SUBDIVIDE_EDGES.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGES.md)
+/// [`SUBDIVIDE_EDGES.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)
 /// §1. The default value is the standard-subdivide core configuration: a single
 /// midpoint cut per edge (`cuts = 1`), no smoothing or fractal displacement, the
 /// per-face re-split patterns enabled (`use_grid_fill` + `use_single_edge` on),
@@ -368,9 +368,9 @@ pub enum SubdivideResult {
 }
 
 /// The geometry [`LoopMesh::subdivide_edges`] created, gathered as sets
-/// ([`SUBDIVIDE_EDGES.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGES.md)
+/// ([`SUBDIVIDE_EDGES.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)
 /// §1). Enumeration order is not observable for parity; treat every field as a
-/// set (per [`MESH_COMPARISON.md`](../../../../radial-mesh-guides/MESH_COMPARISON.md)).
+/// set (per [`MESH_COMPARISON.md`](../../../../bmesh-guides/MESH_COMPARISON.md)).
 ///
 /// The operator framework emits three output buffers (§1). They are recoverable
 /// here as three views over the captured geometry:
@@ -613,7 +613,7 @@ struct TwoCutRuns {
 
 impl LoopMesh {
     /// Edge-driven, face-aware refinement
-    /// ([`SUBDIVIDE_EDGES.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGES.md)).
+    /// ([`SUBDIVIDE_EDGES.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)).
     ///
     /// Splits every edge in `edges` at its midpoint (§3), then re-splits each
     /// face touched by a cut according to how many of its edges were cut (§4):

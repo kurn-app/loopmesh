@@ -52,7 +52,7 @@ impl LoopMesh {
     /// pole-then-rings order (north, south, then each interior ring in `(a, j)`
     /// order).
     ///
-    /// See `radial-mesh-guides/operators/CREATE_UVSPHERE.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_UVSPHERE.md` for the full contract.
     pub fn create_uvsphere(
         &mut self,
         u_segments: i32,

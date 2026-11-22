@@ -10,7 +10,7 @@ impl LoopMesh {
     /// no-op and the returned Vec contains just the input.
     ///
     /// The surgery follows
-    /// [`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+    /// [`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
     /// §8.7, whose ordering choices are all observable through the resulting disks:
     ///
     /// - each round is seeded at `v`'s **current** disk anchor, so the anchor's own

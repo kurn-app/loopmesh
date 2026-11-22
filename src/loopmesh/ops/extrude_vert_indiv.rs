@@ -35,7 +35,7 @@ impl LoopMesh {
     /// Duplicate vertices are deduplicated against the input: naming the same
     /// vertex twice produces a single duplicate and a single wire edge.
     ///
-    /// See `radial-mesh-guides/operators/EXTRUDE.md` §11.1 for the full algorithm
+    /// See `bmesh-guides/operators/EXTRUDE.md` §11.1 for the full algorithm
     /// and parity contract. (The §11.1 skin-root and select-history bookkeeping
     /// is editor-side and outside this topology contract.)
     pub fn extrude_vert_indiv(&mut self, verts: &[VertexKey]) -> ExtrudeVertIndivResult {

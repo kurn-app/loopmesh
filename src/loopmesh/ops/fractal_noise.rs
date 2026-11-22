@@ -1,6 +1,6 @@
 //! Deterministic RNG + improved-Perlin turbulence underpinning the
 //! `subdivide_edges` fractal displacement
-//! ([`SUBDIVIDE_EDGES.md`](../../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGES.md)
+//! ([`SUBDIVIDE_EDGES.md`](../../../../../bmesh-guides/operators/SUBDIVIDE_EDGES.md)
 //! §9.2.2 / §9.2.2.1 / §9.2.3.1 / §9.2.3.2).
 //!
 //! Everything here is pure integer / IEEE-754 float arithmetic with no mesh

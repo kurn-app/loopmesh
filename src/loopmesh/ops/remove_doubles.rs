@@ -5,7 +5,7 @@ impl LoopMesh {
     /// of one another, pick one survivor per cluster, and weld every other
     /// member onto its survivor in place.
     ///
-    /// Implements `radial-mesh-guides/operators/REMOVE_DOUBLES.md` as the named
+    /// Implements `bmesh-guides/operators/REMOVE_DOUBLES.md` as the named
     /// composition of its two sub-operators with no intervening edit:
     ///
     /// - **§3 composition seam** — the clustering pass is

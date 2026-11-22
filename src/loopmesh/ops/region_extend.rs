@@ -72,7 +72,7 @@ impl LoopMesh {
     /// **shrink** reports the input region's boundary elements, a subset of the
     /// input.
     ///
-    /// See `radial-mesh-guides/operators/REGION_EXTEND.md` for the full walk and
+    /// See `bmesh-guides/operators/REGION_EXTEND.md` for the full walk and
     /// parity contract.
     pub fn region_extend(&self, geom: &[GeomKey], opts: RegionExtendOptions) -> Vec<GeomKey> {
         let mut marks = Marks::default();

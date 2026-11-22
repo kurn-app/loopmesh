@@ -20,7 +20,7 @@ impl LoopMesh {
     /// Whether to then select the returned vertex is the caller's concern, exactly
     /// as the bare BMOP leaves selection to its editor wrapper (§2.3).
     ///
-    /// See `radial-mesh-guides/operators/CREATE_VERT.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_VERT.md` for the full contract.
     pub fn create_vert(&mut self, co: Vec3) -> VertexKey {
         self.create_vertex(co)
     }

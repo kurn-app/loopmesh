@@ -94,7 +94,7 @@ impl LoopMesh {
     /// endpoint order — never which two verts it connects, nor any incidence —
     /// so it is invisible to a topology-only comparison.
     ///
-    /// See `radial-mesh-guides/operators/DUPLICATE.md` for the full algorithm
+    /// See `bmesh-guides/operators/DUPLICATE.md` for the full algorithm
     /// and parity contract.
     /// Per-domain selection membership keyed by source slot: `(vert, edge,
     /// face)` boolean vectors sized to each domain's key watermark, with a
@@ -403,7 +403,7 @@ impl LoopMesh {
     /// same-mesh "new elements in this mesh" convenience, and the clones live in
     /// `dest`; a cross-mesh caller reads the maps instead.
     ///
-    /// See `radial-mesh-guides/operators/DUPLICATE.md` §8.5.
+    /// See `bmesh-guides/operators/DUPLICATE.md` §8.5.
     pub fn duplicate_into(
         &self,
         geom: &[GeomKey],

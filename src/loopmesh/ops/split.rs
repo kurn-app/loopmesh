@@ -59,7 +59,7 @@ impl LoopMesh {
     /// delete removes the original, leaving one copy in the same place with fresh
     /// element identities (SPLIT.md §2).
     ///
-    /// See `radial-mesh-guides/operators/SPLIT.md` for the full composition and
+    /// See `bmesh-guides/operators/SPLIT.md` for the full composition and
     /// parity contract.
     pub fn split(&mut self, geom: &[GeomKey], use_only_faces: bool) -> SplitResult {
         // The non-face parts of the input `geom`, captured before the clone runs
@@ -196,7 +196,7 @@ impl LoopMesh {
     /// just as the isovert map's deleted-source key does (§5); the consumer
     /// reaches the surviving clone through the couple **value**.
     ///
-    /// See `radial-mesh-guides/operators/SPLIT.md` §8 for the cross-mesh
+    /// See `bmesh-guides/operators/SPLIT.md` §8 for the cross-mesh
     /// composition and its per-mesh element-count deltas (§8.4).
     pub fn split_into(
         &mut self,

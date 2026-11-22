@@ -114,7 +114,7 @@ impl LoopMesh {
     /// [`Self::wireframe_with_replace`]. The returned [`WireframeResult`]
     /// carries only the generated strut/cap quads.
     ///
-    /// See `radial-mesh-guides/operators/WIREFRAME.md` for the full algorithm
+    /// See `bmesh-guides/operators/WIREFRAME.md` for the full algorithm
     /// and parity contract.
     pub fn wireframe(
         &mut self,

@@ -45,7 +45,7 @@ struct WallSideEdge {
 }
 
 /// Parameters controlling [`LoopMesh::inset_region`]. Each field gates one
-/// of the toggles described in `radial-mesh-guides/operators/INSET.md` (see
+/// of the toggles described in `bmesh-guides/operators/INSET.md` (see
 /// the operator's rustdoc for which guide section each one governs).
 #[derive(Clone, Copy)]
 pub struct InsetRegionParams<'a> {
@@ -117,7 +117,7 @@ impl LoopMesh {
     /// and stitch a ribbon of "wall" quads into the gap.
     ///
     /// The implementation follows the five-phase pipeline described in
-    /// `radial-mesh-guides/operators/INSET.md`:
+    /// `bmesh-guides/operators/INSET.md`:
     ///
     /// 1. **Classify** every edge touching a tagged face. An edge is a *seam*
     ///    iff its radial cycle contains exactly one tagged loop and at least

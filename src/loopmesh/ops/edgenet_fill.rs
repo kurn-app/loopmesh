@@ -4,7 +4,7 @@ use crate::loopmesh::*;
 /// knobs.
 ///
 /// Algorithm in
-/// [`EDGENET_FILL.md`](../../../../radial-mesh-guides/operators/EDGENET_FILL.md)
+/// [`EDGENET_FILL.md`](../../../../bmesh-guides/operators/EDGENET_FILL.md)
 /// §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct EdgenetFillParams {
@@ -48,7 +48,7 @@ impl LoopMesh {
     /// endpoints (that is the separate `edgenet_prepare` op, §1.2).
     ///
     /// Algorithm in
-    /// [`EDGENET_FILL.md`](../../../../radial-mesh-guides/operators/EDGENET_FILL.md):
+    /// [`EDGENET_FILL.md`](../../../../bmesh-guides/operators/EDGENET_FILL.md):
     /// the §3 net tagging and §4 two-front minimal-cycle fill are the **shared
     /// core** ([`LoopMesh::edgenet_minimal_cycle_fill`], reused verbatim from
     /// holes-fill §4); §5 stamps the caller's material / smooth onto every new

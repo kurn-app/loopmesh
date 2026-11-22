@@ -15,7 +15,7 @@ impl LoopMesh {
     /// over-cutting (full beautify triangulation) then greedily merging back
     /// across each interior diagonal whose removal keeps the result convex.
     ///
-    /// Follows `radial-mesh-guides/operators/CONNECT_VERTS_CONCAVE.md`:
+    /// Follows `bmesh-guides/operators/CONNECT_VERTS_CONCAVE.md`:
     ///
     /// - §3 concavity gate: faces with `face_len <= 3` and fully-convex faces
     ///   are strict no-ops; only faces that are both larger than a triangle

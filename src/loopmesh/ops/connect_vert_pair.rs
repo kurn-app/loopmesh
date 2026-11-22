@@ -87,7 +87,7 @@ impl LoopMesh {
     /// Connect two specific verts with a cut that threads across the faces
     /// between them, splitting each.
     ///
-    /// Follows `radial-mesh-guides/operators/CONNECT_VERT_PAIR.md`: fit a
+    /// Follows `bmesh-guides/operators/CONNECT_VERT_PAIR.md`: fit a
     /// cutting plane to the two endpoints and their normals (§3.3), run a
     /// length-ordered shortest-path search confined to that plane (§4), split
     /// every edge the route crosses at its plane-crossing point (§5.2), then

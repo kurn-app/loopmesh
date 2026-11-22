@@ -181,7 +181,7 @@ impl LoopMesh {
     }
 
     /// Append an edge to the disk cycle of this hub vertex
-    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
     /// §6.5's disk append): the new edge splices in immediately **before** the
     /// anchor — i.e. at the back of the forward walk from it — and the anchor does
     /// **not** move. This is the one place the disk parts company with the radial,
@@ -226,7 +226,7 @@ impl LoopMesh {
     }
 
     /// Removes an edge from the disk cycle of a vertex
-    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
     /// §6.5's disk removal): the survivors keep their cyclic order, and the anchor
     /// moves **forward** onto the removed edge's disk successor — exactly once, and
     /// only when the removed edge *was* the anchor. The vertex's last incident edge
@@ -292,7 +292,7 @@ impl LoopMesh {
         self.create_vertex_inner(position, None)
     }
 
-    /// Create a vertex **from an example** (`radial-mesh-guides/BMESH.md` §13):
+    /// Create a vertex **from an example** (`bmesh-guides/BMESH.md` §13):
     /// the new vertex's whole per-vertex attribute block is a *copy of the
     /// example's* rather than the layer defaults, and the copy reaches past the
     /// block — it also carries the example's cached normal and **all its header
@@ -630,7 +630,7 @@ impl LoopMesh {
     /// order is load-bearing for parity: it fixes which incident edge each
     /// vertex sees *first*, i.e. its disk anchor, and therefore the
     /// construction-determined first loop of the vertex's fan (see
-    /// `radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md` §6.5 — a hub vertex listed
+    /// `bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §6.5 — a hub vertex listed
     /// first anchors on its closing spoke, not its leading one). A face builder
     /// that minted leading-edge-first would seat a different anchor and surface a
     /// different first corner on a shared spoke.

@@ -4,7 +4,7 @@ use crate::loopmesh::*;
 
 /// Per-vertex eligibility class for unsubdivide, decided by the radial mix of
 /// the vert's incident edges. Mirrors the accept table in
-/// `radial-mesh-guides/operators/UNSUBDIVIDE.md` §3.
+/// `bmesh-guides/operators/UNSUBDIVIDE.md` §3.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnsubdivideShape {
     /// 4 edges, all interior (radial-2); 4 surrounding faces. A grid cell
@@ -31,7 +31,7 @@ impl LoopMesh {
     /// welding the faces around each removed vert together.
     ///
     /// Implements the foundational core of
-    /// `radial-mesh-guides/operators/UNSUBDIVIDE.md`: the every-other selection
+    /// `bmesh-guides/operators/UNSUBDIVIDE.md`: the every-other selection
     /// over the four-spoke / boundary-spoke / wire-pair dissolves. On a regular
     /// quad grid one step is a checkerboard half-coarsening, **not** an exact
     /// inverse of a subdivide (§2, §5.2): only an independent class is removed,

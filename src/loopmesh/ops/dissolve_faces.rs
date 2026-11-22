@@ -5,13 +5,13 @@ use crate::loopmesh::*;
 /// Parameters controlling [`LoopMesh::dissolve_faces`].
 ///
 /// Mirrors the BMOP set-input shape described in
-/// `radial-mesh-guides/operators/DISSOLVE_FACES.md` §1.
+/// `bmesh-guides/operators/DISSOLVE_FACES.md` §1.
 #[derive(Clone, Copy, Default)]
 pub struct DissolveFacesOptions {
     /// Post-pass that collapses every vertex which was *not* an edge-pair
     /// before the operator started but became one as a consequence of the
     /// per-region merges. Documented in
-    /// `radial-mesh-guides/operators/DISSOLVE_FACES.md` §6.
+    /// `bmesh-guides/operators/DISSOLVE_FACES.md` §6.
     pub use_verts: bool,
 }
 
@@ -20,7 +20,7 @@ pub struct DissolveFacesOptions {
 /// singletons contribute nothing.
 ///
 /// Conceptually parallels the `region.out` slot described in
-/// `radial-mesh-guides/operators/DISSOLVE_FACES.md` §1.
+/// `bmesh-guides/operators/DISSOLVE_FACES.md` §1.
 #[derive(Default)]
 pub struct DissolveFacesResult {
     pub region: Vec<FaceKey>,
@@ -30,7 +30,7 @@ impl LoopMesh {
     /// Merge each manifoldly-connected region of `faces` into a single face.
     ///
     /// Follows the algorithm in
-    /// `radial-mesh-guides/operators/DISSOLVE_FACES.md`:
+    /// `bmesh-guides/operators/DISSOLVE_FACES.md`:
     ///
     /// 1. Tag every input face (§3 walker face-mask).
     /// 2. From each unvisited input face, BFS across edges whose radial

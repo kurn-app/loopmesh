@@ -6,7 +6,7 @@
 //! the mesh.
 //!
 //! Algorithms are documented in
-//! `radial-mesh-guides/BMESH_POLYGON_TRIANGULATION.md`. The three-case
+//! `bmesh-guides/BMESH_POLYGON_TRIANGULATION.md`. The three-case
 //! dispatch (§2), the triangle fast path (§4), the render-time quad
 //! flip detection (§5), and the n-gon ear-clipping path (§7) all live
 //! here. The operator-only quad-method policies (§6) are not exposed —
@@ -19,7 +19,7 @@ use crate::triangulate;
 
 /// How to break an n-gon face into triangles. Algorithm details for each
 /// variant are documented in
-/// `radial-mesh-guides/BMESH_POLYGON_TRIANGULATION.md`.
+/// `bmesh-guides/BMESH_POLYGON_TRIANGULATION.md`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TriangulationPolicy {
     /// Fan from the first loop of each face. Cheap and correct for convex

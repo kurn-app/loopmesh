@@ -43,7 +43,7 @@ impl LoopMesh {
     /// duplicate to the side the input faces' backs were on (SOLIDIFY.md §5.4);
     /// a negative thickness pushes it the way the input faces originally faced.
     ///
-    /// See `radial-mesh-guides/operators/SOLIDIFY.md` for the full algorithm
+    /// See `bmesh-guides/operators/SOLIDIFY.md` for the full algorithm
     /// and parity contract.
     pub fn solidify(&mut self, faces: &[FaceKey], thickness: f32) -> ExtrudeResult {
         if faces.is_empty() {

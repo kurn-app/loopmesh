@@ -40,7 +40,7 @@ impl LoopMesh {
     /// top-right (§4). With `calc_uvs` clear, or when no UV layer exists, the
     /// flag is a silent no-op — it never creates a layer (§7).
     ///
-    /// See `radial-mesh-guides/operators/CREATE_GRID.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_GRID.md` for the full contract.
     pub fn create_grid(
         &mut self,
         x_segments: i32,

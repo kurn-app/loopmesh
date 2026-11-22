@@ -10,7 +10,7 @@ const ANGLE_EPS: f32 = 0.0001;
 /// Parameters controlling [`LoopMesh::dissolve_edges`].
 ///
 /// Mirrors the BMOP set-input shape described in
-/// `radial-mesh-guides/operators/DISSOLVE_EDGES.md` §1.
+/// `bmesh-guides/operators/DISSOLVE_EDGES.md` §1.
 ///
 /// The default-parameter path, the full `use_verts` post-pass — wide,
 /// near-zero, *and* intermediate `angle_threshold` (the §5.2 blended-angle
@@ -95,7 +95,7 @@ impl LoopMesh {
     /// two faces into one.
     ///
     /// Follows the algorithm in
-    /// `radial-mesh-guides/operators/DISSOLVE_EDGES.md`:
+    /// `bmesh-guides/operators/DISSOLVE_EDGES.md`:
     ///
     /// 1. §3 per-edge classification: an edge is acted on only when its
     ///    radial cycle has exactly two loops belonging to two *distinct*

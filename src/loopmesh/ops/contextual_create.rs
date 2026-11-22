@@ -6,7 +6,7 @@ use crate::loopmesh::*;
 
 /// The two knobs of [`LoopMesh::contextual_create`], mirroring the operator's
 /// BMOP slot parameters
-/// ([`CONTEXTUAL_CREATE.md`](../../../../radial-mesh-guides/operators/CONTEXTUAL_CREATE.md)
+/// ([`CONTEXTUAL_CREATE.md`](../../../../bmesh-guides/operators/CONTEXTUAL_CREATE.md)
 /// §1). Both are stamped **only** on faces the operator makes directly — the
 /// vert-cloud n-gon (§10) and the edge-net fill caps (§6); the dissolve (§7)
 /// and edgeloop-fill (§8) paths inherit or leave defaults.
@@ -21,7 +21,7 @@ pub struct ContextualCreateParams {
 }
 
 /// Output of [`LoopMesh::contextual_create`]
-/// ([`CONTEXTUAL_CREATE.md`](../../../../radial-mesh-guides/operators/CONTEXTUAL_CREATE.md)
+/// ([`CONTEXTUAL_CREATE.md`](../../../../bmesh-guides/operators/CONTEXTUAL_CREATE.md)
 /// §1). `faces` carries the face(s) a fill / dissolve branch produced; `edges`
 /// carries **only** the stand-alone edge the two-vert branch (§4) makes — edges
 /// created incidentally as the sides of a new face are not reported here.
@@ -55,7 +55,7 @@ impl LoopMesh {
     /// and their order — is the whole substance of the operator.
     ///
     /// Algorithm in
-    /// [`CONTEXTUAL_CREATE.md`](../../../../radial-mesh-guides/operators/CONTEXTUAL_CREATE.md):
+    /// [`CONTEXTUAL_CREATE.md`](../../../../bmesh-guides/operators/CONTEXTUAL_CREATE.md):
     /// §3 counts and tags the selection, then the §1.1 cascade fires the first
     /// matching guard — §4 two-vert edge (terminal), §5 isolated-vert closure
     /// (falls through to §6), §6 edge-net prepare + fill, §7 dissolve a face

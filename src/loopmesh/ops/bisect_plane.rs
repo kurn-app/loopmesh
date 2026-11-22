@@ -5,7 +5,7 @@ use crate::loopmesh::*;
 
 /// Which side of the plane a vert lies on, by the sign of its signed
 /// plane-distance against the `dist` tolerance band
-/// ([`BISECT_PLANE.md`](../../../../radial-mesh-guides/operators/BISECT_PLANE.md)
+/// ([`BISECT_PLANE.md`](../../../../bmesh-guides/operators/BISECT_PLANE.md)
 /// §3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Side {
@@ -15,7 +15,7 @@ enum Side {
 }
 
 /// Parameters for [`LoopMesh::bisect_plane`]
-/// ([`BISECT_PLANE.md`](../../../../radial-mesh-guides/operators/BISECT_PLANE.md)
+/// ([`BISECT_PLANE.md`](../../../../bmesh-guides/operators/BISECT_PLANE.md)
 /// §1).
 ///
 /// The plane is fixed by a point (`plane_co`) it passes through and a normal
@@ -46,7 +46,7 @@ pub struct BisectParams {
 }
 
 /// Outcome of [`LoopMesh::bisect_plane`]
-/// ([`BISECT_PLANE.md`](../../../../radial-mesh-guides/operators/BISECT_PLANE.md)
+/// ([`BISECT_PLANE.md`](../../../../bmesh-guides/operators/BISECT_PLANE.md)
 /// §1).
 ///
 /// `geom_out` is the geometry that survived and/or was created by the cut (the
@@ -76,7 +76,7 @@ impl LoopMesh {
     /// or both sides, and report the cut seam.
     ///
     /// Follows
-    /// [`BISECT_PLANE.md`](../../../../radial-mesh-guides/operators/BISECT_PLANE.md)
+    /// [`BISECT_PLANE.md`](../../../../bmesh-guides/operators/BISECT_PLANE.md)
     /// §6, composing the existing kernel splits:
     ///
     /// 1. Classify every tagged vert by signed plane distance (§3).

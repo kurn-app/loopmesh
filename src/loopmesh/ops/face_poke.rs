@@ -5,7 +5,7 @@ use crate::loopmesh::*;
 /// Selects the formula that computes the poke centre vertex's base position
 /// from the input face's corner positions.
 ///
-/// See [`POKE.md`](../../../../radial-mesh-guides/operators/POKE.md) §3.
+/// See [`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §3.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum CenterMode {
     /// Uniform-weight centroid: the arithmetic mean of the corner positions
@@ -22,7 +22,7 @@ pub enum CenterMode {
 }
 
 /// The two output buffers of a multi-face [`poke`](LoopMesh::poke)
-/// ([`POKE.md`](../../../../radial-mesh-guides/operators/POKE.md) §7).
+/// ([`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §7).
 ///
 /// `verts` and `faces` are independent: `verts` has one entry per input face,
 /// `faces` has `Σ corner_count(f)` entries. Neither buffer contains the killed
@@ -42,7 +42,7 @@ pub struct PokeResult {
 impl LoopMesh {
     /// Multi-face poke: fan-triangulate each input face independently,
     /// inserting a fresh centre vertex per face, and report both output buffers
-    /// ([`POKE.md`](../../../../radial-mesh-guides/operators/POKE.md) §7).
+    /// ([`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §7).
     ///
     /// Each face is processed in isolation through the same per-face surgery as
     /// the single-face [`face_poke_offset`](Self::face_poke_offset); the input
@@ -91,7 +91,7 @@ impl LoopMesh {
 
     /// Like [`face_poke`](Self::face_poke), but the centre vertex's base
     /// position is computed by the chosen [`CenterMode`] formula
-    /// ([`POKE.md`](../../../../radial-mesh-guides/operators/POKE.md) §3).
+    /// ([`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §3).
     /// Only the centre position differs across modes; the fan-triangulation
     /// surgery and customdata interpolation are identical.
     pub fn face_poke_mode(&mut self, face: FaceKey, center_mode: CenterMode) -> VertexKey {
@@ -100,7 +100,7 @@ impl LoopMesh {
 
     /// Like [`face_poke_mode`](Self::face_poke_mode), but additionally lifts the
     /// centre vertex along the input face's normal by `offset`
-    /// ([`POKE.md`](../../../../radial-mesh-guides/operators/POKE.md) §4).
+    /// ([`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §4).
     ///
     /// The lift direction is the face's outward unit normal (§4.1), recomputed
     /// for the input face just before the surgery so the displacement follows

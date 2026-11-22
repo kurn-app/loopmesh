@@ -36,7 +36,7 @@ impl LoopMesh {
     /// The newly-created side ("vertical") edges between old and new verts
     /// take default attribute values.
     ///
-    /// See `radial-mesh-guides/EXTRUDE_REGION.md` for the full algorithm
+    /// See `bmesh-guides/EXTRUDE_REGION.md` for the full algorithm
     /// description and parity contract.
     pub fn extrude_region(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
         self.extrude_region_ex(faces, false)

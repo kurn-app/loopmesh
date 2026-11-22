@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 use crate::loopmesh::*;
 
 /// Parameters for [`LoopMesh::bridge_loops`], mirroring the slot inputs of
-/// `radial-mesh-guides/operators/BRIDGE_LOOPS.md` §1.
+/// `bmesh-guides/operators/BRIDGE_LOOPS.md` §1.
 #[derive(Clone, Copy, Debug)]
 pub struct BridgeLoopsParams {
     /// Grouping mode (§1 / §4.1). When set the discovered loops are bridged
@@ -73,7 +73,7 @@ impl LoopMesh {
     /// Bridge a set of selected edge loops with bands of faces (build mode) or
     /// weld them together (merge mode).
     ///
-    /// Implements `radial-mesh-guides/operators/BRIDGE_LOOPS.md`:
+    /// Implements `bmesh-guides/operators/BRIDGE_LOOPS.md`:
     ///
     /// - **§3 loop discovery** — the input edges are flooded into maximal
     ///   open chains / closed rings; a branch vertex (3+ selected edges) breaks

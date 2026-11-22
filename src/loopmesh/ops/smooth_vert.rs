@@ -60,7 +60,7 @@ impl LoopMesh {
     /// on the affected geometry are recomputed from the new positions (§1). Empty
     /// `verts` is a no-op (§7).
     ///
-    /// See `radial-mesh-guides/operators/SMOOTH_VERT.md` for the full algorithm
+    /// See `bmesh-guides/operators/SMOOTH_VERT.md` for the full algorithm
     /// and parity contract.
     pub fn smooth_vert(&mut self, verts: &[VertexKey], params: SmoothVertParams) {
         if verts.is_empty() {

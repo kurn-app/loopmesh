@@ -61,7 +61,7 @@ impl LoopMesh {
     /// composing them reproduces the single-buffer routing the guide describes.
     /// The merged result names every new element each pass produced.
     ///
-    /// See `radial-mesh-guides/operators/EXTRUDE.md` §1–§2 (geom-slot routing)
+    /// See `bmesh-guides/operators/EXTRUDE.md` §1–§2 (geom-slot routing)
     /// and §§3.5, 8.3, 8.5 for the de-duplication and isolated-element rules.
     pub fn extrude_region_mixed(
         &mut self,

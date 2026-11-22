@@ -29,7 +29,7 @@ const DELIMIT_SUPPORTED: u32 =
 /// Parameters controlling [`LoopMesh::dissolve_limit`].
 ///
 /// Mirrors the BMOP set-input shape described in
-/// `radial-mesh-guides/operators/DISSOLVE_LIMIT.md` §1.
+/// `bmesh-guides/operators/DISSOLVE_LIMIT.md` §1.
 ///
 /// The core `delimit = 0` priority sweep — the §4 clamp, the §5 edge pass,
 /// the §6 heap-driven vert pass (with the §6.3 degeneracy guard), and the §7
@@ -238,7 +238,7 @@ impl LoopMesh {
     /// the next candidate would alter the surface by more than `angle_limit`.
     ///
     /// Implements the `delimit = 0` path of
-    /// `radial-mesh-guides/operators/DISSOLVE_LIMIT.md`:
+    /// `bmesh-guides/operators/DISSOLVE_LIMIT.md`:
     ///
     /// - **§4** — `angle_limit` is clamped to π/2 before either pass runs.
     /// - **§5 edge pass** — a min-heap over `edges`, keyed by the signed

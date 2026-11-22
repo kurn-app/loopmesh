@@ -7,7 +7,7 @@ use crate::loopmesh::*;
 /// The `edges.out` of [`LoopMesh::edgenet_prepare`]: the **whole prepared net** —
 /// every input edge that survived validation *plus* any new connecting edge(s),
 /// deduplicated
-/// ([`EDGENET_PREPARE.md`](../../../../radial-mesh-guides/operators/EDGENET_PREPARE.md)
+/// ([`EDGENET_PREPARE.md`](../../../../bmesh-guides/operators/EDGENET_PREPARE.md)
 /// §6.1). So a single open chain reports its chain edges plus one bridge; a
 /// facing pair reports both chains' edges plus two bridges; an already-closed
 /// loop or a lone single edge reports just its (unchanged) input edges; only a
@@ -48,7 +48,7 @@ impl LoopMesh {
     /// nothing (§2).
     ///
     /// Algorithm in
-    /// [`EDGENET_PREPARE.md`](../../../../radial-mesh-guides/operators/EDGENET_PREPARE.md):
+    /// [`EDGENET_PREPARE.md`](../../../../bmesh-guides/operators/EDGENET_PREPARE.md):
     /// §3 tags the input `edges` as the working net and rejects the **whole**
     /// input if any vertex is incident to three or more tagged edges (a branch /
     /// T-junction — prepare does **not** split it); §4 traces at most two open

@@ -2,7 +2,7 @@
 //! faces that shared them no longer do — "open a seam".
 //!
 //! This is the operator-level wrapper over two separate primitives, exactly as
-//! laid out in `radial-mesh-guides/operators/SPLIT_EDGES.md`:
+//! laid out in `bmesh-guides/operators/SPLIT_EDGES.md`:
 //!
 //! - **edge-separate** ([`LoopMesh::euler_edge_separate`],
 //!   `SPLIT_EDGES.md` §3): peel one face off a manifold edge onto a fresh
@@ -39,7 +39,7 @@ impl LoopMesh {
 
     /// Open a seam along `edges` and return every edge along the opened seam.
     ///
-    /// Implements `radial-mesh-guides/operators/SPLIT_EDGES.md`:
+    /// Implements `bmesh-guides/operators/SPLIT_EDGES.md`:
     ///
     /// - Each selected manifold (radial ≥ 2) edge is edge-separated (§3) down
     ///   to one face per edge: a radial-`k` edge becomes `k` coincident edges.

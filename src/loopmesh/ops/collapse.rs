@@ -11,7 +11,7 @@ impl LoopMesh {
     /// a component down to one survivor parked at the component's
     /// edge-endpoint-weighted centroid.
     ///
-    /// Implements `radial-mesh-guides/operators/COLLAPSE.md`:
+    /// Implements `bmesh-guides/operators/COLLAPSE.md`:
     ///
     /// - **§3 / §5 connected-component flood** — the input is an *edge* set, not
     ///   a vertex set. Each component is the vertex shell reachable from a seed
@@ -160,7 +160,7 @@ impl LoopMesh {
     /// together down to a single value — the component-wise midpoint of the
     /// island's value range. No topology changes.
     ///
-    /// Implements `radial-mesh-guides/operators/COLLAPSE_UVS.md`:
+    /// Implements `bmesh-guides/operators/COLLAPSE_UVS.md`:
     ///
     /// - **§1.1 / §3 conduction graph** — the input edges are the *conductor*
     ///   set for the island flood, not a corner list and not a face set. A
@@ -410,7 +410,7 @@ impl LoopMesh {
     /// with one value per layer: the component-wise midpoint of the gathered
     /// corners' value range. No topology changes.
     ///
-    /// Implements `radial-mesh-guides/operators/AVERAGE_VERT_FACEDATA.md`:
+    /// Implements `bmesh-guides/operators/AVERAGE_VERT_FACEDATA.md`:
     ///
     /// - **§3 gateless per-vert fan** — for each selected vert, every face
     ///   corner anchored at it is gathered. There is *no* edge mask and *no*
@@ -494,7 +494,7 @@ impl LoopMesh {
     /// first corner's entire customdata block onto every loop incident to any
     /// vert in `verts`. No topology changes.
     ///
-    /// Implements `radial-mesh-guides/operators/POINTMERGE_FACEDATA.md`. It is
+    /// Implements `bmesh-guides/operators/POINTMERGE_FACEDATA.md`. It is
     /// the sibling of [`Self::average_vert_facedata`] and differs from it on four
     /// independent axes (the guide's §0 table); a correct implementation must
     /// match all four:
@@ -613,7 +613,7 @@ impl LoopMesh {
     /// The construction-determined *first loop* of `vertex`'s loops-of-vert fan
     /// — the corner an order-sensitive customdata operator must key off to match
     /// this model bit-for-bit. Implements `fan_first_loop` from
-    /// `radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md` §6.5:
+    /// `bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §6.5:
     ///
     /// - **Anchor + forward disk walk.** Walk `vertex`'s disk forward from its
     ///   anchor (the disk-entry pointer stays pinned to the first-attached edge,

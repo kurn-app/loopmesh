@@ -21,7 +21,7 @@ pub(crate) enum AttributeStorage {
 /// How an attribute is blended when a mid-level op creates a new element from
 /// a weighted set of source elements. The policy is a property of the layer's
 /// *type*, not of whether its values look numeric
-/// (`radial-mesh-guides/BMESH.md` §10.1.4).
+/// (`bmesh-guides/BMESH.md` §10.1.4).
 ///
 /// There is deliberately **no** nearest / dominant-source policy: a blend never
 /// picks a winning source. Where a source value survives unchanged it is
@@ -1022,7 +1022,7 @@ impl ElementAttributes {
     /// in-place resample where a destination slot is also one of its own
     /// sources (inset's `use_interpolate` rebake reads a face's *original*
     /// corner values to recompute the *same* corners' values; see
-    /// `radial-mesh-guides/operators/INSET.md` §4.5/§7).
+    /// `bmesh-guides/operators/INSET.md` §4.5/§7).
     pub(crate) fn snapshot_slots(&self, slots: &[usize]) -> SlotSnapshot {
         let mut layers = Vec::with_capacity(self.attributes.len());
         for (_, desc) in self.attributes.iter() {
@@ -1073,7 +1073,7 @@ impl ElementAttributes {
     /// `weights` (one weight per snapshot index, in the same order the slots
     /// were captured). Each layer composes the weights under its own
     /// [`InterpPolicy`] — the fixed-arity blend-descriptor handoff of
-    /// `radial-mesh-guides/BMESH.md` §10.1.4. The weights are taken as already
+    /// `bmesh-guides/BMESH.md` §10.1.4. The weights are taken as already
     /// normalised to a partition of unity; `Linear` layers re-normalise by
     /// their own weight total for robustness, `RoundedLinear` layers do not
     /// (see [`InterpPolicy::RoundedLinear`]).

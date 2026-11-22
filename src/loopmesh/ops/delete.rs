@@ -3,7 +3,7 @@ use crate::loopmesh::*;
 /// Removal mode for [`LoopMesh::delete`].
 ///
 /// Mirrors the seven-mode context taxonomy in
-/// `radial-mesh-guides/operators/DELETE.md` §2. The context decides how the
+/// `bmesh-guides/operators/DELETE.md` §2. The context decides how the
 /// seed set is expanded (downward to incident lower-dimensional elements,
 /// upward to bounded higher-dimensional elements, or not at all) and which of
 /// those elements are killed versus spared.
@@ -195,7 +195,7 @@ impl LoopMesh {
     /// Remove the seeded geometry according to `context`.
     ///
     /// Implements the face- and vert-seeded modes of
-    /// `radial-mesh-guides/operators/DELETE.md`. The seed slice is typed to the
+    /// `bmesh-guides/operators/DELETE.md`. The seed slice is typed to the
     /// dimension the chosen context reads (the guide's mixed `geom` buffer is
     /// read one-dimension-at-a-time per context — §4.1 / §6.1 / §7.1), so pass a
     /// `&[FaceKey]` for the face-seeded contexts, a `&[VertexKey]` for

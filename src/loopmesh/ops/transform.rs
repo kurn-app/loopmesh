@@ -72,7 +72,7 @@ impl LoopMesh {
     /// eager-recompute model for position-mutating ops. Empty `verts` is a no-op
     /// (§7).
     ///
-    /// See `radial-mesh-guides/operators/TRANSFORM.md` for the full algorithm and
+    /// See `bmesh-guides/operators/TRANSFORM.md` for the full algorithm and
     /// parity contract.
     pub fn transform(&mut self, verts: &[VertexKey], params: TransformParams) {
         if verts.is_empty() {

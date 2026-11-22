@@ -9,7 +9,7 @@ impl LoopMesh {
     /// decision — the input set *is* the cluster, and which vert lives is fixed
     /// by position in the input order, not proximity.
     ///
-    /// Implements `radial-mesh-guides/operators/POINTMERGE.md`:
+    /// Implements `bmesh-guides/operators/POINTMERGE.md`:
     ///
     /// - **§3 survivor choice** — the survivor is the first vert in `verts`.
     ///   Its identity (handle, per-vert customdata, header flags) persists; every

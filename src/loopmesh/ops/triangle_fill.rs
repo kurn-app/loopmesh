@@ -178,7 +178,7 @@ const MIN_NORMAL_LEN_SQ: f32 = 1e-12;
 /// slot knobs.
 ///
 /// Algorithm in
-/// [`TRIANGLE_FILL.md`](../../../../radial-mesh-guides/operators/TRIANGLE_FILL.md)
+/// [`TRIANGLE_FILL.md`](../../../../bmesh-guides/operators/TRIANGLE_FILL.md)
 /// §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TriangleFillParams {
@@ -228,7 +228,7 @@ impl LoopMesh {
     /// an existing input endpoint, §2) and never deletes an input edge.
     ///
     /// Algorithm in
-    /// [`TRIANGLE_FILL.md`](../../../../radial-mesh-guides/operators/TRIANGLE_FILL.md):
+    /// [`TRIANGLE_FILL.md`](../../../../bmesh-guides/operators/TRIANGLE_FILL.md):
     /// the fill is a planar triangulation of the bounded region (§1.1 — the
     /// contract is *any* valid triangulation, optionally beautified), the
     /// projection plane comes from the derived or supplied normal (§3), the

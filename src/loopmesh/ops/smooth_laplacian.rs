@@ -85,7 +85,7 @@ impl LoopMesh {
     /// triangle takes an identity row and stays put (§4.4 / §9). If the linear
     /// solve fails, all positions are left unchanged (§9).
     ///
-    /// See `radial-mesh-guides/operators/SMOOTH_LAPLACIAN_VERT.md`.
+    /// See `bmesh-guides/operators/SMOOTH_LAPLACIAN_VERT.md`.
     pub fn smooth_laplacian(
         &mut self,
         verts: &[VertexKey],

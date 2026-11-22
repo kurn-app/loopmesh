@@ -1,7 +1,7 @@
 use crate::loopmesh::*;
 
 /// The geometry [`LoopMesh::bisect_edges`] created, gathered as a set
-/// ([`BISECT_EDGES.md`](../../../../radial-mesh-guides/operators/BISECT_EDGES.md)
+/// ([`BISECT_EDGES.md`](../../../../bmesh-guides/operators/BISECT_EDGES.md)
 /// §1). Enumeration order is not observable for parity; treat these as a set.
 ///
 /// Unlike [`SubdivideGeom`], there is no `faces` field: bisect-edges never
@@ -16,7 +16,7 @@ pub struct BisectGeom {
 
 impl LoopMesh {
     /// Edge-driven refinement with no per-face re-split
-    /// ([`BISECT_EDGES.md`](../../../../radial-mesh-guides/operators/BISECT_EDGES.md)).
+    /// ([`BISECT_EDGES.md`](../../../../bmesh-guides/operators/BISECT_EDGES.md)).
     ///
     /// Splits each edge in `edges` at `cuts` evenly-spaced midpoints — a single
     /// midpoint at the parametric centre `t = 0.5` for `cuts = 1`, or `N`

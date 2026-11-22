@@ -9,7 +9,7 @@ use crate::loopmesh::*;
 /// knobs.
 ///
 /// Algorithm in
-/// [`GRID_FILL.md`](../../../../radial-mesh-guides/operators/GRID_FILL.md) §1.
+/// [`GRID_FILL.md`](../../../../bmesh-guides/operators/GRID_FILL.md) §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct GridFillParams {
     /// Material index stamped onto every quad the operator creates (§1/§7).
@@ -76,7 +76,7 @@ impl LoopMesh {
     /// by interpolation (§5/§6); the perimeter is reused.
     ///
     /// Algorithm in
-    /// [`GRID_FILL.md`](../../../../radial-mesh-guides/operators/GRID_FILL.md):
+    /// [`GRID_FILL.md`](../../../../bmesh-guides/operators/GRID_FILL.md):
     /// the §3.1 two-open-loops gate (edge-loop discovery over the marked input,
     /// rejecting any count other than two and any closed side), the §3.2 rail
     /// discovery (a wire/boundary path search between the loops' endpoints with

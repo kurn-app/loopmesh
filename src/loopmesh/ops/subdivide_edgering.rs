@@ -6,7 +6,7 @@ use glam::{Mat3, Quat, Vec3};
 use crate::loopmesh::*;
 
 /// Placement of the new ring verts across the strip
-/// ([`SUBDIVIDE_EDGERING.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGERING.md)
+/// ([`SUBDIVIDE_EDGERING.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGERING.md)
 /// §5 / §6.2).
 ///
 /// All three modes share the §3–§4 / §6.1 topology and differ **only** in where
@@ -38,7 +38,7 @@ impl Default for RingInterp {
 }
 
 /// The profile falloff curve
-/// ([`SUBDIVIDE_EDGERING.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGERING.md)
+/// ([`SUBDIVIDE_EDGERING.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGERING.md)
 /// §6.3.2). It maps the symmetric tent height of a level (`0` at the rims, `1`
 /// at the band centre) to the shaped height the §6.3.1 amplitude blend drives
 /// off unity. Each variant is a pure scalar `f(v): [0, 1] → [0, 1]`.
@@ -100,7 +100,7 @@ impl ProfileShape {
 /// Parameters for [`LoopMesh::subdivide_edgering`].
 ///
 /// Mirrors the BMOP parameter surface
-/// ([`SUBDIVIDE_EDGERING.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGERING.md)
+/// ([`SUBDIVIDE_EDGERING.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGERING.md)
 /// §1). The default is the foundational core: a single mid-ring cut
 /// (`cuts = 1`), `LINEAR` placement, no smoothing, and the flat profile — every
 /// new ring vert lands on the straight chord midpoint of its rung (§5).
@@ -148,7 +148,7 @@ impl Default for SubdivideEdgeRingParams {
 }
 
 /// The geometry [`LoopMesh::subdivide_edgering`] created, gathered as a set
-/// ([`SUBDIVIDE_EDGERING.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGERING.md)
+/// ([`SUBDIVIDE_EDGERING.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGERING.md)
 /// §1 / §4). Enumeration order is not observable for parity; treat as a set.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct SubdivideEdgeRingResult {
@@ -605,7 +605,7 @@ fn tri_transform(p: Vec3, src: &RefTriangle, dst: &RefTriangle) -> Vec3 {
 
 impl LoopMesh {
     /// Subdivide an edge ring
-    /// ([`SUBDIVIDE_EDGERING.md`](../../../../radial-mesh-guides/operators/SUBDIVIDE_EDGERING.md)).
+    /// ([`SUBDIVIDE_EDGERING.md`](../../../../bmesh-guides/operators/SUBDIVIDE_EDGERING.md)).
     ///
     /// Takes the **resolved rung set** of the ring(s) to cut — the full set of
     /// parallel edges crossing the quad strip, not a single seed edge (§1 "BMOP

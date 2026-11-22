@@ -11,7 +11,7 @@ impl LoopMesh {
     /// the same point, pick one survivor per cluster, and return one
     /// `(source -> target)` couple per non-survivor.
     ///
-    /// Implements `radial-mesh-guides/operators/FIND_DOUBLES.md`:
+    /// Implements `bmesh-guides/operators/FIND_DOUBLES.md`:
     ///
     /// - **§3 spatial pass** (`use_connected == false`) — proximity is judged
     ///   purely on position over the whole input set, with the **non-strict**

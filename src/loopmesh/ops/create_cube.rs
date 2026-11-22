@@ -113,7 +113,7 @@ impl LoopMesh {
     /// winding. With `calc_uvs` clear, or when no UV layer exists, the flag is a
     /// silent no-op — it never creates a layer (§7).
     ///
-    /// See `radial-mesh-guides/operators/CREATE_CUBE.md` for the full contract.
+    /// See `bmesh-guides/operators/CREATE_CUBE.md` for the full contract.
     pub fn create_cube(&mut self, size: f32, matrix: Mat4, calc_uvs: bool) -> Vec<VertexKey> {
         // §7 — exactly `0` maps to the unit cube; every other size, positive or
         // negative, is used directly. A single conditional, not a place-then-fix.

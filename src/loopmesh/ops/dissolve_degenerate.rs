@@ -18,7 +18,7 @@ impl LoopMesh {
     /// `dist`, and clip near-collinear loop "ears" whose collinearity error is
     /// within `dist`.
     ///
-    /// Implements `radial-mesh-guides/operators/DISSOLVE_DEGENERATE.md`:
+    /// Implements `bmesh-guides/operators/DISSOLVE_DEGENERATE.md`:
     ///
     /// - **§1 input-as-filter** — `edges` is a *candidate filter*, not a hint.
     ///   An edge not in the set is invisible to both passes regardless of its

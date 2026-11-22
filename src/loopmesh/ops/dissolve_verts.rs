@@ -5,7 +5,7 @@ use crate::loopmesh::*;
 /// Parameters controlling [`LoopMesh::dissolve_verts_ex`].
 ///
 /// Mirrors the BMOP set-input shape described in
-/// `radial-mesh-guides/operators/DISSOLVE_VERTS.md` §1. Both pre-pass bools
+/// `bmesh-guides/operators/DISSOLVE_VERTS.md` §1. Both pre-pass bools
 /// default off; the all-defaults form is the convenience
 /// [`LoopMesh::dissolve_verts`].
 #[derive(Clone, Copy, Default)]
@@ -14,7 +14,7 @@ pub struct DissolveVertsParams {
     /// surrounding n-gon (`n ≥ 4`) so the input vert ends up isolated inside a
     /// triangle slice. The post-join merged face is then `2k`-cornered rather
     /// than `sum(n_i) − 2k`. Documented in
-    /// `radial-mesh-guides/operators/DISSOLVE_VERTS.md` §4.
+    /// `bmesh-guides/operators/DISSOLVE_VERTS.md` §4.
     pub use_face_split: bool,
     /// Pre-pass: for a boundary-touching input vert, tear the surrounding
     /// faces open rather than healing the surface. For every input vert that
@@ -22,13 +22,13 @@ pub struct DissolveVertsParams {
     /// pre-pass re-runs the n-gon diagonal split (§5.3) and then kills every
     /// incident edge along with the faces those edges bounded, leaving the
     /// surviving boundary as wire stubs. Documented in
-    /// `radial-mesh-guides/operators/DISSOLVE_VERTS.md` §5.
+    /// `bmesh-guides/operators/DISSOLVE_VERTS.md` §5.
     pub use_boundary_tear: bool,
 }
 
 /// Per-vert topology class, decided up front from the shape of `v`'s
 /// incident disk + radial cycles. Mirrors the classification table in
-/// `radial-mesh-guides/operators/DISSOLVE_VERTS.md` §3.
+/// `bmesh-guides/operators/DISSOLVE_VERTS.md` §3.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum VertClass {
     /// No incident edges. Killed by the phase-4 isolated-vert sweep.
@@ -53,7 +53,7 @@ impl LoopMesh {
     /// back into one face per topologically-connected fan.
     ///
     /// Implements the default-parameter path of
-    /// `radial-mesh-guides/operators/DISSOLVE_VERTS.md`: the §3 per-vert
+    /// `bmesh-guides/operators/DISSOLVE_VERTS.md`: the §3 per-vert
     /// classification dispatch plus the §6 four-phase surgery. Each input
     /// vert is classified independently (§8) and routed to the phase that
     /// handles its class:

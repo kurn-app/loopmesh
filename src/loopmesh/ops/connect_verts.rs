@@ -9,7 +9,7 @@ impl LoopMesh {
     /// Draw chord edges between tagged verts that share a face, splitting each
     /// such face into pieces.
     ///
-    /// Follows `radial-mesh-guides/operators/CONNECT_VERTS.md`:
+    /// Follows `bmesh-guides/operators/CONNECT_VERTS.md`:
     ///
     /// - §3.1 collection: tag inputs and excludes, walk each input vert's
     ///   incident faces, collect n-gon candidates (triangles are never split,

@@ -2,7 +2,7 @@
 //!
 //! Each test registers a known-value attribute, runs a mid-level op, and
 //! asserts the new element's attribute matches the interp semantics
-//! documented in `radial-mesh-guides/BMESH.md`:
+//! documented in `bmesh-guides/BMESH.md`:
 //!
 //! - `edge_split(e, near, fac)` — new vertex attrib = `(1-fac)*near + fac*far`;
 //!   new edge attrib = source edge's value (copy).

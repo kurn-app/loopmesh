@@ -369,7 +369,7 @@ impl LoopMesh {
     }
 
     /// `edge`'s **radial entry** — the loop every radial traversal starts at
-    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
     /// §6.2), and the only radial pick an order-sensitive consumer may use: the
     /// fan's first corner (§6.5) and the start of the walk an edge-splitting
     /// rebuild must follow (§8.1 step 4) are both defined off it.
@@ -396,7 +396,7 @@ impl LoopMesh {
     }
 
     /// `vertex`'s **disk anchor** — the edge every disk traversal starts at
-    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+    /// ([`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
     /// §6.5), and the seed of the fan read (§6.5) and of `vertex_separate`'s fan
     /// drain (§8.7). `None` for an isolated vertex.
     ///

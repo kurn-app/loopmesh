@@ -26,7 +26,7 @@ impl LoopMesh {
     /// wall's loop customdata is default-initialised (§10 final paragraph). The
     /// newly-created vertical edges take default attribute values.
     ///
-    /// See `radial-mesh-guides/operators/EXTRUDE.md` §10 for the full algorithm
+    /// See `bmesh-guides/operators/EXTRUDE.md` §10 for the full algorithm
     /// and parity contract.
     pub fn extrude_edge_only(&mut self, edges: &[EdgeKey]) -> ExtrudeResult {
         self.extrude_edge_only_ex(edges, false)

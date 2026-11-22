@@ -3,11 +3,11 @@
 //!
 //! This is the operator-level set-handling layer over the single-edge
 //! [`LoopMesh::edge_rotate`] primitive
-//! (`radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md` §9). The primitive does the
+//! (`bmesh-guides/RADIAL_EDGE_STRUCTURE.md` §9). The primitive does the
 //! per-edge surgery (join the two adjacent faces, re-split along the other
 //! diagonal — 0 V / 0 E / 0 F delta, only incidence moves); this layer adds
 //! the parts that are unique to the operator, per
-//! `radial-mesh-guides/operators/ROTATE_EDGES.md`:
+//! `bmesh-guides/operators/ROTATE_EDGES.md`:
 //!
 //! - the §3 eligibility predicate and §3.1 "filter, don't fail" skip
 //!   discipline,

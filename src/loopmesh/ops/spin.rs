@@ -103,7 +103,7 @@ impl LoopMesh {
     /// the sweep — the final extruded/duplicated ring, or the merge-survivor set
     /// after a 360° weld. It is *not* the whole swept surface.
     ///
-    /// See `radial-mesh-guides/operators/SPIN.md` for the full algorithm and
+    /// See `bmesh-guides/operators/SPIN.md` for the full algorithm and
     /// parity contract.
     #[allow(clippy::too_many_arguments)]
     pub fn spin(

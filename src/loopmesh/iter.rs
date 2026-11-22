@@ -200,7 +200,7 @@ impl MeshIter for DiskEdges {
 
 /// Cycle iterator over the loops on an edge's radial fan, in the traversal
 /// order of
-/// [`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+/// [`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
 /// §6.2: forward from the edge's **radial entry**
 /// ([`LoopMesh::edge_radial_entry`]), never from the stored head.
 pub struct RadialLoops {
@@ -236,7 +236,7 @@ impl MeshIter for RadialLoops {
 }
 
 /// Cycle iterator over a vertex's **face-corner fan**
-/// ([`RADIAL_EDGE_STRUCTURE.md`](../../../radial-mesh-guides/RADIAL_EDGE_STRUCTURE.md)
+/// ([`RADIAL_EDGE_STRUCTURE.md`](../../../bmesh-guides/RADIAL_EDGE_STRUCTURE.md)
 /// §6.5): the loop of every incident face whose vertex is the hub, each face
 /// yielded exactly once, in the order that section pins.
 ///

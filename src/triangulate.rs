@@ -8,7 +8,7 @@
 //! triangulate operator on [`LoopMesh`](crate::loopmesh::LoopMesh).
 //!
 //! Algorithms are documented in
-//! `radial-mesh-guides/BMESH_POLYGON_TRIANGULATION.md`.
+//! `bmesh-guides/BMESH_POLYGON_TRIANGULATION.md`.
 
 use std::collections::BinaryHeap;
 

@@ -491,7 +491,7 @@ impl LoopMesh {
     /// [`BevelFaceStrengthMode::None`]: a pure attribute pass stamping the named
     /// weighted-normal strength layer per face kind. It touches no geometry.
     ///
-    /// See `radial-mesh-guides/operators/BEVEL.md`.
+    /// See `bmesh-guides/operators/BEVEL.md`.
     pub fn bevel(&mut self, geom: &[GeomKey], options: BevelOptions) -> BevelResult {
         let mode = options.face_strength_mode;
         let harden = options.harden_normals;

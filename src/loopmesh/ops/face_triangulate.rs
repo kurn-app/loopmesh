@@ -5,7 +5,7 @@ use crate::triangulate;
 
 /// Quad triangulation strategy for [`LoopMesh::face_triangulate`].
 ///
-/// Algorithms in [`BMESH_POLYGON_TRIANGULATION.md`](../../../../radial-mesh-guides/BMESH_POLYGON_TRIANGULATION.md)
+/// Algorithms in [`BMESH_POLYGON_TRIANGULATION.md`](../../../../bmesh-guides/BMESH_POLYGON_TRIANGULATION.md)
 /// §6.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum QuadMethod {
@@ -29,7 +29,7 @@ pub enum QuadMethod {
 
 /// N-gon triangulation strategy for [`LoopMesh::face_triangulate`].
 ///
-/// Algorithms in [`BMESH_POLYGON_TRIANGULATION.md`](../../../../radial-mesh-guides/BMESH_POLYGON_TRIANGULATION.md)
+/// Algorithms in [`BMESH_POLYGON_TRIANGULATION.md`](../../../../bmesh-guides/BMESH_POLYGON_TRIANGULATION.md)
 /// §7.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NgonMethod {
@@ -67,7 +67,7 @@ impl LoopMesh {
 
     /// [`Self::face_triangulate`] that additionally returns the
     /// duplicate-triangle report described in
-    /// [`BMESH_POLYGON_TRIANGULATION.md`](../../../../radial-mesh-guides/BMESH_POLYGON_TRIANGULATION.md)
+    /// [`BMESH_POLYGON_TRIANGULATION.md`](../../../../bmesh-guides/BMESH_POLYGON_TRIANGULATION.md)
     /// §9.4.
     ///
     /// Each new triangle is constructed with the edge-reuse surgery

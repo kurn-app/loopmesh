@@ -6,11 +6,11 @@
 //! It creates and destroys no geometry — the vertex set, the patch boundary,
 //! and the triangle *count* are invariant; only *which* interior diagonal is
 //! present at each shared edge changes
-//! (`radial-mesh-guides/operators/BEAUTIFY_FILL.md`).
+//! (`bmesh-guides/operators/BEAUTIFY_FILL.md`).
 //!
 //! This layer sits on top of the single-edge [`LoopMesh::edge_rotate`] primitive
 //! (the §2 rotation surgery, documented in
-//! `radial-mesh-guides/operators/ROTATE_EDGES.md` §2) and the existing AREA cost
+//! `bmesh-guides/operators/ROTATE_EDGES.md` §2) and the existing AREA cost
 //! kernel ([`crate::triangulate::beautify_quad_cost`], BEAUTIFY_FILL.md §1.1 /
 //! §4.2). What beautify-fill adds is:
 //!

@@ -32,7 +32,7 @@ impl LoopMesh {
     /// This is a pure-topology op; the caller displaces the new vertices after it
     /// returns.
     ///
-    /// See `radial-mesh-guides/operators/EXTRUDE.md` §9 for the full algorithm
+    /// See `bmesh-guides/operators/EXTRUDE.md` §9 for the full algorithm
     /// and parity contract.
     pub fn extrude_discrete_faces(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
         self.extrude_discrete_faces_ex(faces, false)

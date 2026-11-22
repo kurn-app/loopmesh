@@ -6,7 +6,7 @@ use crate::loopmesh::ops::{BisectParams, GeomKey};
 use crate::loopmesh::*;
 
 /// The signed-axis enum naming which half is **kept and reflected**
-/// ([`SYMMETRIZE.md`](../../../../radial-mesh-guides/operators/SYMMETRIZE.md)
+/// ([`SYMMETRIZE.md`](../../../../bmesh-guides/operators/SYMMETRIZE.md)
 /// §2). The named half is the source the symmetric result is built from; the
 /// opposite half is discarded and overwritten by the reflection.
 ///
@@ -60,7 +60,7 @@ impl SymmetrizeDirection {
 /// Result of [`LoopMesh::symmetrize`]: the geometry making up the symmetric
 /// result — the surviving bisected half plus the surviving reflected clone,
 /// minus the seam clones that welded back onto the survivors
-/// ([`SYMMETRIZE.md`](../../../../radial-mesh-guides/operators/SYMMETRIZE.md)
+/// ([`SYMMETRIZE.md`](../../../../bmesh-guides/operators/SYMMETRIZE.md)
 /// §1, the `geom.out` slot). The discarded half is gone and is not in this
 /// buffer.
 #[derive(Debug, Default)]
@@ -75,7 +75,7 @@ impl LoopMesh {
     /// the half `direction` names and reflecting it onto the other half.
     ///
     /// A thin composition
-    /// ([`SYMMETRIZE.md`](../../../../radial-mesh-guides/operators/SYMMETRIZE.md)
+    /// ([`SYMMETRIZE.md`](../../../../bmesh-guides/operators/SYMMETRIZE.md)
     /// §6) over primitives that already have their own chapters:
     ///
     /// 1. **Bisect** along the origin plane fixed by `direction` (§2/§3),

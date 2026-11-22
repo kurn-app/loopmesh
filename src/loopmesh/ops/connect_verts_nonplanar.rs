@@ -31,7 +31,7 @@ impl LoopMesh {
     /// best, recursing on each half until every piece is flat within
     /// `angle_limit`.
     ///
-    /// Follows `radial-mesh-guides/operators/CONNECT_VERTS_NONPLANAR.md`:
+    /// Follows `bmesh-guides/operators/CONNECT_VERTS_NONPLANAR.md`:
     ///
     /// - §3 work stack: seed from `faces` (only `face_len > 3`, §3.5), pop a
     ///   face, split it once, push back each resulting half that is still an

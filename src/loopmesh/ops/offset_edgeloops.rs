@@ -1,7 +1,7 @@
 use crate::loopmesh::*;
 
 /// The new geometry [`LoopMesh::offset_edgeloops`] inserted, gathered as a set
-/// ([`OFFSET_EDGELOOPS.md`](../../../../radial-mesh-guides/operators/OFFSET_EDGELOOPS.md)
+/// ([`OFFSET_EDGELOOPS.md`](../../../../bmesh-guides/operators/OFFSET_EDGELOOPS.md)
 /// §1 / §3.5). Enumeration order is not observable for parity (treat as a set);
 /// these are the rail-segment edges (and, under `use_cap_endpoint`, the cap
 /// edges) — the inserted parallel-loop edges. The new rail verts are reachable
@@ -20,7 +20,7 @@ const BIT_NEW_VERT: u8 = 0; // a vert created by this call (the §3 index-`-1` m
 impl LoopMesh {
     /// Lay one parallel edge loop down on each flanked side of `edges`,
     /// **changing only topology**
-    /// ([`OFFSET_EDGELOOPS.md`](../../../../radial-mesh-guides/operators/OFFSET_EDGELOOPS.md)).
+    /// ([`OFFSET_EDGELOOPS.md`](../../../../bmesh-guides/operators/OFFSET_EDGELOOPS.md)).
     ///
     /// The operator splits the **transverse** edges that cross the selection —
     /// each split drops a new vert coincident with its junction vert at

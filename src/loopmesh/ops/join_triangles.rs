@@ -6,7 +6,7 @@ use crate::loopmesh::*;
 /// Float-noise slack: two face normals whose squared difference is within this
 /// bound contribute exactly zero to the planarity term, matching the
 /// "near-flat quad adds nothing" rule in
-/// `radial-mesh-guides/operators/JOIN_TRIANGLES.md` §5.1 term 1.
+/// `bmesh-guides/operators/JOIN_TRIANGLES.md` §5.1 term 1.
 const NORMAL_EPS: f32 = 0.0001;
 
 /// §6.3 cap. The influence discount can drive a candidate's error toward a
@@ -32,7 +32,7 @@ const SEED_ERROR_SCALE: f32 = 0.25;
 /// Parameters controlling [`LoopMesh::join_triangles`].
 ///
 /// Mirrors the operator's BMOP slot set described in
-/// `radial-mesh-guides/operators/JOIN_TRIANGLES.md` §1. Both angle thresholds
+/// `bmesh-guides/operators/JOIN_TRIANGLES.md` §1. Both angle thresholds
 /// default to `π` (gate disabled); the bool gates default to `false`;
 /// `topology_influence` defaults to `0` (pure quad-quality order).
 #[derive(Clone, Copy)]
@@ -165,7 +165,7 @@ struct DelimitConfig {
 /// The per-face attribute layer name carrying each face's material index, the
 /// convention the §4.1 `cmp_materials` gate reads. Stored as a single-component
 /// `I32` numeric layer; a face with no stored value (or no layer at all) is
-/// material `0`, the default. See `radial-mesh-guides/operators/DISSOLVE_LIMIT.md`
+/// material `0`, the default. See `bmesh-guides/operators/DISSOLVE_LIMIT.md`
 /// §3 (the `MATERIAL` delimiter) and `JOIN_TRIANGLES.md` §4.1.
 pub const MATERIAL_INDEX_ATTRIBUTE: &str = "material_index";
 
@@ -175,7 +175,7 @@ pub const MATERIAL_INDEX_ATTRIBUTE: &str = "material_index";
 /// non-zero value means "this edge is a seam", and an edge with no stored value
 /// (or no layer at all) is not a seam. The per-domain boolean-attribute model
 /// for persistent edge state such as seams is the one endorsed in
-/// `radial-mesh-guides/BMESH.md` §6; see `JOIN_TRIANGLES.md` §4.1.
+/// `bmesh-guides/BMESH.md` §6; see `JOIN_TRIANGLES.md` §4.1.
 pub const SEAM_ATTRIBUTE: &str = "seam";
 
 /// The per-edge attribute layer name carrying each edge's sharp (non-smooth)
@@ -185,8 +185,8 @@ pub const SEAM_ATTRIBUTE: &str = "seam";
 /// cleared), and an edge with no stored value (or no layer at all) is **smooth**
 /// — i.e. not sharp.
 ///
-/// Note the polarity, pinned by `radial-mesh-guides/operators/JOIN_TRIANGLES.md`
-/// §4.1 and `radial-mesh-guides/BMESH.md` §6: an edge is "sharp" precisely when
+/// Note the polarity, pinned by `bmesh-guides/operators/JOIN_TRIANGLES.md`
+/// §4.1 and `bmesh-guides/BMESH.md` §6: an edge is "sharp" precisely when
 /// it is *not smooth*, and the default state of an edge is **smooth**. The
 /// per-domain boolean-attribute model that endorses representing shading
 /// sharpness as a `sharp_edge` attribute (rather than a smooth header bit) is the
@@ -296,7 +296,7 @@ impl LoopMesh {
 
     /// Merge adjacent input triangles back into quads.
     ///
-    /// Implements `radial-mesh-guides/operators/JOIN_TRIANGLES.md`:
+    /// Implements `bmesh-guides/operators/JOIN_TRIANGLES.md`:
     ///
     /// - **§3.1** — tag every input face that is a triangle; non-triangles are
     ///   ignored.

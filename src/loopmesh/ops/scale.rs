@@ -64,7 +64,7 @@ impl LoopMesh {
     /// the origin (§3, §4). Empty `verts` and an identity `vec = (1, 1, 1)` are
     /// both accepted no-ops (§4).
     ///
-    /// See `radial-mesh-guides/operators/SCALE.md` for the full reduction and
+    /// See `bmesh-guides/operators/SCALE.md` for the full reduction and
     /// parity contract.
     pub fn scale(&mut self, verts: &[VertexKey], params: ScaleParams) {
         // §2 — the bare diagonal: factors in the linear block, zero translation
