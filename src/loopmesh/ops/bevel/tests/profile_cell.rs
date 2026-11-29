@@ -331,7 +331,7 @@ fn zero_cell_axis_declines_the_frame_without_collapsing_the_profile() {
     for segments in [2u32, 3, 4] {
         let chain = cell.chain_positions(segments, 0.5, None, ChainEmission::Raw);
         for k in 0..=segments {
-            let want = start + (end - start) * (k as f32 / segments as f32);
+            let want = lerp_one_term(start, end, k as f32 / segments as f32);
             assert!(
                 (chain[k as usize] - want).length() < 1.0e-6,
                 "segments = {segments}, k = {k}: expected {want:?}, got {:?}",

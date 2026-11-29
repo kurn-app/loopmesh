@@ -561,7 +561,7 @@ impl LoopMesh {
         let fullness_seed = if custom.is_some() {
             (2.0 * centroid - vertex_position) + 2.0 * fullness * (vertex_position - centroid)
         } else {
-            centroid + fullness * (vertex_position - centroid)
+            lerp_one_term(centroid, vertex_position, fullness)
         };
 
         if flat && even && seg == 2 {

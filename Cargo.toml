@@ -15,7 +15,7 @@ repository = "https://github.com/rib/loopmesh"
 bench-allocs = []
 
 [dependencies]
-glam = "0.20"
+glam = "0.30"
 slab = "0.4"
 slotmap = "1.0"
 bitflags = "1.3"

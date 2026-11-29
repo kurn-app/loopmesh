@@ -1,5 +1,6 @@
 use glam::Vec3;
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// Parameters for [`LoopMesh::smooth_vert`] (SMOOTH_VERT.md §1).
@@ -94,7 +95,7 @@ impl LoopMesh {
             } else {
                 let average = sum / edge_count as f32;
                 // §3.3 — lerp from the original toward the average by `factor`.
-                original + (average - original) * params.factor
+                lerp_one_term(original, average, params.factor)
             };
 
             // §6 — mirror-clip, keyed on the ORIGINAL coordinate, acting on the

@@ -511,7 +511,7 @@ fn skewed_cap_ring(bulge_along: f32, profile: f32) -> (Vec<Vec3>, Vec<RingChainP
                 cell: ProfileCell::from_control_points(
                     start,
                     end,
-                    start + bulge_along * (end - start) + bulge,
+                    lerp_one_term(start, end, bulge_along) + bulge,
                 ),
                 profile,
                 custom: None,

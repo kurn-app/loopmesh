@@ -51,7 +51,7 @@ fn zero_spread_arc_chain_takes_the_fallback_table_only_at_a_power_of_two_count()
     let arc_chain = |segments: u32| arc_chain_positions(meet, meet, meet, 0.5, segments);
 
     assert_eq!(
-        meet.lerp(meet, 1.0 / 3.0),
+        lerp_one_term(meet, meet, 1.0 / 3.0),
         meet,
         "the one-term form is bit-inert on coincident ends — that is the trap, and the \
          reason the two-term spelling is part of the contract",

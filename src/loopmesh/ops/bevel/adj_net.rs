@@ -101,7 +101,7 @@ impl RingChainProfile<'_> {
                 profile,
             } => arc_chain_positions(b1, b3, midpoint, profile, segments),
             RingChainProfile::Chord { start, end } => (0..=segments)
-                .map(|k| start + (end - start) * (k as f32 / segments as f32))
+                .map(|k| lerp_one_term(start, end, k as f32 / segments as f32))
                 .collect(),
         }
     }

@@ -162,8 +162,11 @@ impl LoopMesh {
             let c_prev = starts[previous].1;
             for step in 1..=half {
                 let t = step as f32 / half as f32;
-                self.set_vertex_position(chain_of[i][step], b_i + t * (c_i - b_i));
-                self.set_vertex_position(chain_of[previous][seg - step], b_i + t * (c_prev - b_i));
+                self.set_vertex_position(chain_of[i][step], lerp_one_term(b_i, c_i, t));
+                self.set_vertex_position(
+                    chain_of[previous][seg - step],
+                    lerp_one_term(b_i, c_prev, t),
+                );
             }
         }
 

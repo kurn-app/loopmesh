@@ -334,12 +334,12 @@ fn outer_miter_patch_chord_shoulders_are_evenly_spaced_at_every_segments() {
         for j in 1..segments {
             let fraction = j as f32 / segments as f32;
             assert_eq!(
-                result_has_vert_near(&mesh, &result, b1 + fraction * (b2 - b1)),
+                result_has_vert_near(&mesh, &result, lerp_one_term(b1, b2, fraction)),
                 1,
                 "segments {segments}: leading-leg shoulder {j} sits at its even step",
             );
             assert_eq!(
-                result_has_vert_near(&mesh, &result, b2 + fraction * (b3 - b2)),
+                result_has_vert_near(&mesh, &result, lerp_one_term(b2, b3, fraction)),
                 1,
                 "segments {segments}: trailing-leg shoulder {j} sits at its even step",
             );

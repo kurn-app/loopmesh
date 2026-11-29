@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use glam::{Mat3, Quat, Vec3};
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// Placement of the new ring verts across the strip
@@ -1095,7 +1096,7 @@ impl LoopMesh {
         let ref_co: Vec<Vec3> = (0..resolu)
             .map(|i| {
                 let t = i as f32 / last as f32;
-                setup.center_a.lerp(setup.center_b, t)
+                lerp_one_term(setup.center_a, setup.center_b, t)
             })
             .collect();
         for (&rung, &(v_a, v_b)) in &placement.rungs {
@@ -1105,7 +1106,7 @@ impl LoopMesh {
                 let i = idx + 1;
                 let size = shape.shape_size_at(i, resolu, factor);
                 let placed = self.vertex_position(vert);
-                self.set_vertex_position(vert, ref_co[i].lerp(placed, size));
+                self.set_vertex_position(vert, lerp_one_term(ref_co[i], placed, size));
             }
         }
     }
@@ -1196,7 +1197,7 @@ impl LoopMesh {
                 let t = i as f32 / last as f32;
                 let co_a = tri_transform(pos_a, &tris[0], &tris[i]);
                 let co_b = tri_transform(pos_b, &tris[last], &tris[i]);
-                self.set_vertex_position(vert, co_a.lerp(co_b, t));
+                self.set_vertex_position(vert, lerp_one_term(co_a, co_b, t));
             }
         }
     }
@@ -1264,7 +1265,7 @@ impl LoopMesh {
                 let co = match &ref_co {
                     Some(refs) => {
                         let size = shape.shape_size_at(level, resolu, factor);
-                        refs[level].lerp(placed, size)
+                        lerp_one_term(refs[level], placed, size)
                     }
                     None => placed,
                 };
@@ -1930,7 +1931,7 @@ mod tests {
         };
         let co_a = carry(rung_a, 0, 1);
         let co_b = carry(rung_b, 2, 1);
-        co_a.lerp(co_b, 0.5)
+        lerp_one_term(co_a, co_b, 0.5)
     }
 
     #[test]

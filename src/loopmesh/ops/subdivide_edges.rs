@@ -2,6 +2,7 @@ use glam::Vec3;
 use smallvec::SmallVec;
 
 use super::fractal_noise;
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// §4.3.1 — the flat-corner guard's collinearity tolerance: two cut edges
@@ -2606,7 +2607,7 @@ impl SmoothEndpointContext {
     /// normals are parallel and perpendicular to the edge, this returns exactly
     /// `co_flat` — the §3 chord midpoint.
     fn placement(&self, t: f32, params: &SubdivideParams) -> Vec3 {
-        let co_flat = self.co_a.lerp(self.co_b, t);
+        let co_flat = lerp_one_term(self.co_a, self.co_b, t);
         let co_curved = self.curved_target(t);
 
         // §9.1.3 — factor = falloff_base · [shell_factor] · smooth.
@@ -2616,7 +2617,7 @@ impl SmoothEndpointContext {
         }
         factor *= params.smooth;
 
-        co_flat.lerp(co_curved, factor)
+        lerp_one_term(co_flat, co_curved, factor)
     }
 
     /// §9.1.2 — the curved target: the dual-blended circular arc. Two one-sided
@@ -2628,7 +2629,7 @@ impl SmoothEndpointContext {
     fn curved_target(&self, t: f32) -> Vec3 {
         let chord = self.co_a - self.co_b;
         if chord.length_squared() < SMOOTH_DIR_EPS {
-            return self.co_a.lerp(self.co_b, t);
+            return lerp_one_term(self.co_a, self.co_b, t);
         }
         // §9.1.2 — the single sign convention `chord_dir = normalize(co_a - co_b)`
         // flows through every reflection and every arc.
@@ -2638,7 +2639,7 @@ impl SmoothEndpointContext {
         // the chord supplies the far-end normal.
         let reflected_a = reflect(self.no_a, chord_dir);
         let toward_start = if normal_coincides_with_reflection(self.no_a, reflected_a) {
-            self.co_a.lerp(self.co_b, t)
+            lerp_one_term(self.co_a, self.co_b, t)
         } else {
             arc_point(self.co_a, self.no_a, self.co_b, reflected_a, chord_dir, t)
         };
@@ -2646,12 +2647,12 @@ impl SmoothEndpointContext {
         // End-keyed arc: driven entirely by `no_b`.
         let reflected_b = reflect(self.no_b, chord_dir);
         let toward_end = if normal_coincides_with_reflection(self.no_b, reflected_b) {
-            self.co_a.lerp(self.co_b, t)
+            lerp_one_term(self.co_a, self.co_b, t)
         } else {
             arc_point(self.co_a, reflected_b, self.co_b, self.no_b, chord_dir, t)
         };
 
-        toward_start.lerp(toward_end, t)
+        lerp_one_term(toward_start, toward_end, t)
     }
 }
 
@@ -2792,7 +2793,7 @@ fn arc_point(
     let average_normal = (normal_at_start + normal_at_end).normalize_or_zero();
     let arc_plane_normal = average_normal.cross(chord_dir);
     if arc_plane_normal.length_squared() < SMOOTH_DIR_EPS {
-        return start.lerp(end, t);
+        return lerp_one_term(start, end, t);
     }
     let arc_plane_normal = arc_plane_normal.normalize();
 
@@ -2810,7 +2811,7 @@ fn arc_point(
         (start, arc_plane_normal),
     ) {
         Some(c) => c,
-        None => return start.lerp(end, t),
+        None => return lerp_one_term(start, end, t),
     };
 
     let radius_vec_start = start - arc_center;
@@ -2818,7 +2819,7 @@ fn arc_point(
     let radius_at_start = radius_vec_start.length();
     let radius_at_end = radius_vec_end.length();
     if radius_at_start < SMOOTH_DIR_EPS || radius_at_end < SMOOTH_DIR_EPS {
-        return start.lerp(end, t);
+        return lerp_one_term(start, end, t);
     }
     let unit_radius_start = radius_vec_start / radius_at_start;
     let unit_radius_end = radius_vec_end / radius_at_end;
@@ -2830,7 +2831,7 @@ fn arc_point(
             arc_center + swept_direction * radius
         }
         // Diametrically opposite radii: no unique sweep, go straight.
-        None => start.lerp(end, t),
+        None => lerp_one_term(start, end, t),
     }
 }
 
@@ -2876,7 +2877,7 @@ fn slerp_unit(from: Vec3, to: Vec3, t: f32) -> Option<Vec3> {
     }
     if cosine > 1.0 - 1.0e-6 {
         // Nearly identical: plain lerp avoids the small-angle division blow-up.
-        return Some((from + (to - from) * t).normalize_or_zero());
+        return Some(lerp_one_term(from, to, t).normalize_or_zero());
     }
     let angle = cosine.acos();
     let sin_angle = angle.sin();

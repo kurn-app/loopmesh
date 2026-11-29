@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use glam::Vec3;
 use smallvec::SmallVec;
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// Parameters for [`LoopMesh::bridge_loops`], mirroring the slot inputs of
@@ -781,7 +782,7 @@ impl LoopMesh {
             // on A, factor 1 keeps B.
             let pos_a = self.vertex_position(v_a);
             let pos_b = self.vertex_position(v_b);
-            self.set_vertex_position(v_b, pos_a.lerp(pos_b, merge_factor));
+            self.set_vertex_position(v_b, lerp_one_term(pos_a, pos_b, merge_factor));
 
             if !self.vertex_attribs.is_empty() {
                 let sources = [

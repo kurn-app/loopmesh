@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// Squared distance below which a vertex is considered to have not moved, used
@@ -112,7 +113,7 @@ impl LoopMesh {
                 if (target - position).length_squared() <= MOVE_EPSILON_SQ {
                     continue;
                 }
-                self.set_vertex_position(vert, position + (target - position) * factor);
+                self.set_vertex_position(vert, lerp_one_term(position, target, factor));
                 moved_verts.push(vert);
             }
 

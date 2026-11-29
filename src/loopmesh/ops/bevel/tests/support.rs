@@ -1050,7 +1050,7 @@ pub(super) fn predicted_cap_interior(
     let even = seg % 2 == 0;
     let mids: Vec<Vec3> = profiles.iter().map(|p| p.raw_positions(2)[1]).collect();
     let centroid = boundverts.iter().fold(Vec3::ZERO, |acc, &b| acc + b) / sectors as f32;
-    let seed = centroid + fullness * (apex - centroid);
+    let seed = lerp_one_term(centroid, apex, fullness);
     let net = adj_relaxed_net(boundverts, &mids, seed, profiles, segments);
     let axis = adj_interior_axis(profiles, segments, 2 * net.half as u32);
     let interior = AdjInterior::Relaxed {

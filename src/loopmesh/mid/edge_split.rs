@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 impl LoopMesh {
@@ -41,7 +42,7 @@ impl LoopMesh {
         }
 
         let (v_new, e_new) = self.euler_split_edge_make_vert(near_vertex, edge);
-        self.set_vertex_position(v_new, p_near.lerp(p_far, fac));
+        self.set_vertex_position(v_new, lerp_one_term(p_near, p_far, fac));
 
         // Customdata interp: v_new is the linear blend of near/far by `fac`;
         // e_new copies the split edge's data.

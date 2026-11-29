@@ -114,8 +114,8 @@ pub(super) fn cell_frame_is_wellformed(start: Vec3, mid: Vec3, end: Vec3) -> boo
 }
 
 /// The interior samples of a chain whose cell frame **declined** (BEVEL.md §8.2.2.1
-/// clause (1)) — the even straight subdivision of the chord — written in the **two-term**
-/// form `(1 − t)·start + t·end`, evaluated componentwise in `f32`.
+/// clause (1)) — the even straight subdivision of the chord — in the **two-term** form
+/// `(1 − t)·start + t·end` ([`lerp_two_term`]), evaluated componentwise in `f32`.
 ///
 /// The spelling is part of the contract here, not a style choice (BEVEL.md §8.9.5.4(g).3).
 /// The algebraically equivalent one-term `start + t·(end − start)` returns `start`
@@ -128,7 +128,7 @@ pub(super) fn cell_frame_is_wellformed(start: Vec3, mid: Vec3, end: Vec3) -> boo
 /// non-power-of-two count does not, which is exactly the count set on which the [V-ADJ]
 /// down-resample runs.
 ///
-/// `Vec3::lerp` and any fused-multiply-add contraction *are* the one-term form. Do not
+/// `lerp_one_term` and any fused-multiply-add contraction *are* the one-term form. Do not
 /// route this through either, and do not widen any of it to `f64`.
 pub(super) fn collapsed_chain_sample(start: Vec3, end: Vec3, k: u32, n: u32) -> Vec3 {
     if k == 0 {
@@ -137,13 +137,7 @@ pub(super) fn collapsed_chain_sample(start: Vec3, end: Vec3, k: u32, n: u32) -> 
     if k == n {
         return end;
     }
-    let t = k as f32 / n as f32;
-    let s = 1.0 - t;
-    Vec3::new(
-        s * start.x + t * end.x,
-        s * start.y + t * end.y,
-        s * start.z + t * end.z,
-    )
+    lerp_two_term(start, end, k as f32 / n as f32)
 }
 
 /// BEVEL.md §8.2.2.1's `near_collinear` on a profile cell's three control points, with

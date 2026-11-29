@@ -3,6 +3,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use glam::Vec3;
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// Sentinel index meaning "no parent link" — the chain root (§5 walks until it
@@ -519,9 +520,7 @@ impl LoopMesh {
                 continue; // same side: no crossing
             }
             let fraction = da.abs() / (da.abs() + db.abs());
-            let point = self
-                .vertex_position(a)
-                .lerp(self.vertex_position(b), fraction);
+            let point = lerp_one_term(self.vertex_position(a), self.vertex_position(b), fraction);
             consider(RouteElement::Edge(e), point);
         }
 
@@ -562,6 +561,7 @@ mod tests {
     use glam::Vec3;
 
     use super::{CuttingPlane, PathState, RouteElement};
+    use crate::loopmesh::math::lerp_one_term;
     use crate::loopmesh::test_support::create_face_from_verts;
     use crate::loopmesh::*;
 
@@ -758,9 +758,8 @@ mod tests {
             .expect("interior vertical edge exists");
         let [ea, eb] = mesh.edge_vertices(crossing_edge);
         let fraction = mesh.plane_crossing_fraction(&plane, ea, eb);
-        let crossing_point = mesh
-            .vertex_position(ea)
-            .lerp(mesh.vertex_position(eb), fraction);
+        let crossing_point =
+            lerp_one_term(mesh.vertex_position(ea), mesh.vertex_position(eb), fraction);
 
         let faces = mesh.edge_face_keys(crossing_edge);
         assert_eq!(faces.len(), 2, "interior edge is shared by two faces");

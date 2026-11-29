@@ -93,10 +93,13 @@ impl LoopMesh {
             for step in 1..=half {
                 let t = step as f32 / half as f32;
                 // `j = 0` rim row: `(i, 0, step) = B_i + t·(C_i − B_i)`.
-                self.set_vertex_position(chain_of[i][step], b_i + t * (c_i - b_i));
+                self.set_vertex_position(chain_of[i][step], lerp_one_term(b_i, c_i, t));
                 // `k = 0` rim column: `(i, step, 0) = B_i + t·(C_{i−1} − B_i)`, whose vert is
                 // the previous sector's chain read back from `B_i` (`chain_of[i−1][seg−step]`).
-                self.set_vertex_position(chain_of[previous][seg - step], b_i + t * (c_prev - b_i));
+                self.set_vertex_position(
+                    chain_of[previous][seg - step],
+                    lerp_one_term(b_i, c_prev, t),
+                );
             }
         }
 

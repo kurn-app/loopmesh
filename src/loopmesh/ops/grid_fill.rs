@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use glam::Vec3;
 use smallvec::SmallVec;
 
+use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
 /// Parameters for [`LoopMesh::grid_fill`], mirroring the operator's BMOP slot
@@ -606,7 +607,7 @@ impl LoopMesh {
                     let frame_row = grid_row_frame(left_rail, right_rail, y);
                     let co_a = grid_frame_transform(bottom_side[x], frame_bottom, frame_row);
                     let co_b = grid_frame_transform(top_side[x], frame_top, frame_row);
-                    co_a.lerp(co_b, v)
+                    lerp_one_term(co_a, co_b, v)
                 };
 
                 let vertex = self.create_vertex(position);

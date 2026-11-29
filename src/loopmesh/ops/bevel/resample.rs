@@ -98,7 +98,7 @@ pub(super) fn polyline_at_chord_fraction(
     let position = SourcePosition::locate(fraction, fractions);
     let start = points[position.index];
     let end = points[position.index + 1];
-    start + (end - start) * position.remainder
+    lerp_one_term(start, end, position.remainder)
 }
 
 /// A position on a source axis, as the `(span index, remainder)` **pair** BEVEL.md

@@ -463,8 +463,7 @@ fn folded_tee_weld_merges_the_tier1_arc_with_the_zero_axis_even_chord() {
                 let arc = junction
                     + (1.0 - theta.sin()) * (boundvert_0 - junction)
                     + (1.0 - theta.cos()) * (boundvert_1 - junction);
-                let chord =
-                    boundvert_0 + (boundvert_1 - boundvert_0) * (t as f32 / segments as f32);
+                let chord = lerp_one_term(boundvert_0, boundvert_1, t as f32 / segments as f32);
                 expected.push((arc + chord) * 0.5);
             }
             expected.push(boundvert_1);
