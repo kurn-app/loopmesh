@@ -19,6 +19,16 @@ const CUT_EDGE: u8 = 0;
 /// the §4.3.1 verdict, read back by the per-face dispatch.
 const FACE_SEEN: u8 = 0;
 const FLAT_CORNER: u8 = 1;
+/// Slot-membership bits on the guard's face layer: the face is already in
+/// `geom.out` / `geom_inner.out` (see [`GeomRecorder`]).
+const IN_GEOM_FACES: u8 = 2;
+const IN_INNER_FACES: u8 = 3;
+
+/// Bits on the recorder's edge op-flag layer: the edge is already in `geom.out`,
+/// `geom_split.out`, `geom_inner.out` (see [`GeomRecorder`]).
+const IN_GEOM_EDGES: u8 = 0;
+const IN_SPLIT_EDGES: u8 = 1;
+const IN_INNER_EDGES: u8 = 2;
 
 /// Bits on the operator's vert op-flag layer. The two must stay **distinct**,
 /// and conflating them is a live bug rather than a tidiness question (§3.1,
@@ -474,54 +484,112 @@ impl SubdivideGeom {
             faces: &self.faces,
         }
     }
+}
+
+/// [`SubdivideGeom`] under construction, with the op-flag layers its recorders
+/// test membership against. Every slot is a set (§1), and the same element can
+/// reach a recorder more than once — a lattice cell edge shared by two cells, a
+/// rim edge-half a cell reuses — so each insert is deduped, and in O(1): each
+/// slot vector has its own bit, never a shared "already recorded" bit, which
+/// would drop an element from one slot because another slot holds it.
+///
+/// The edge layer is the recorder's own; the face bits live on the guard's face
+/// layer beside `FACE_SEEN` / `FLAT_CORNER`. Both are pushed zeroed and popped by
+/// the driver, so a later call on the same mesh starts clean, and a face slot a
+/// lattice fill recycles is zeroed on creation, so a killed face's bits never
+/// leak onto its successor.
+struct GeomRecorder {
+    geom: SubdivideGeom,
+    edge_layer: crate::op_flags::EdgeOpFlagLayer,
+    face_layer: crate::op_flags::FaceOpFlagLayer,
+}
+
+impl GeomRecorder {
+    fn new(
+        edge_layer: crate::op_flags::EdgeOpFlagLayer,
+        face_layer: crate::op_flags::FaceOpFlagLayer,
+    ) -> Self {
+        Self {
+            geom: SubdivideGeom::default(),
+            edge_layer,
+            face_layer,
+        }
+    }
 
     /// Record a midpoint vert and the two edge-halves of the just-split input
     /// edge into `geom.out`, `geom_split.out`, and `geom_inner.out` (§3).
     /// `original_half` is the input-edge handle that survives the split (the
     /// near-side half), `new_half` the freshly-created far-side half. Every rim
     /// midpoint is inner (§1), so the vert lands in `geom_inner.out` too.
-    fn record_split(&mut self, midpoint: VertexKey, original_half: EdgeKey, new_half: EdgeKey) {
-        self.verts.push(midpoint);
-        self.split_verts.push(midpoint);
-        self.inner_verts.push(midpoint);
-        self.push_split_edge(original_half);
-        self.push_split_edge(new_half);
+    fn record_split(
+        &mut self,
+        mesh: &mut LoopMesh,
+        midpoint: VertexKey,
+        original_half: EdgeKey,
+        new_half: EdgeKey,
+    ) {
+        self.record_split_vert(midpoint);
+        self.push_split_edge(mesh, original_half);
+        self.push_split_edge(mesh, new_half);
     }
 
     /// Record a rim midpoint vert into `geom.out`, `geom_split.out`, and
     /// `geom_inner.out` (§3). The multi-cut split path records its segment edges
     /// separately; this captures only the vert (which is split *and* inner, §1).
     fn record_split_vert(&mut self, midpoint: VertexKey) {
-        self.verts.push(midpoint);
-        self.split_verts.push(midpoint);
-        self.inner_verts.push(midpoint);
+        self.geom.verts.push(midpoint);
+        self.geom.split_verts.push(midpoint);
+        self.geom.inner_verts.push(midpoint);
     }
 
-    fn push_split_edge(&mut self, edge: EdgeKey) {
-        if !self.split_edges.contains(&edge) {
-            self.split_edges.push(edge);
-        }
-        if !self.edges.contains(&edge) {
-            self.edges.push(edge);
-        }
+    fn push_split_edge(&mut self, mesh: &mut LoopMesh, edge: EdgeKey) {
+        let layer = self.edge_layer;
+        insert_edge(
+            mesh,
+            layer,
+            IN_SPLIT_EDGES,
+            &mut self.geom.split_edges,
+            edge,
+        );
+        insert_edge(mesh, layer, IN_GEOM_EDGES, &mut self.geom.edges, edge);
     }
 
     /// Record an inner edge a per-face re-split pattern laid down into both
     /// `geom.out` and `geom_inner.out` (§5 / §6 / §9.5).
-    fn record_inner_edge(&mut self, edge: EdgeKey) {
-        if !self.inner_edges.contains(&edge) {
-            self.inner_edges.push(edge);
-        }
-        if !self.edges.contains(&edge) {
-            self.edges.push(edge);
+    fn record_inner_edge(&mut self, mesh: &mut LoopMesh, edge: EdgeKey) {
+        let layer = self.edge_layer;
+        insert_edge(
+            mesh,
+            layer,
+            IN_INNER_EDGES,
+            &mut self.geom.inner_edges,
+            edge,
+        );
+        insert_edge(mesh, layer, IN_GEOM_EDGES, &mut self.geom.edges, edge);
+    }
+
+    /// Record one edge of a §9.5 lattice cell into `geom.out`; unless it is a
+    /// rim edge-half (captured as split in pass two) it lies strictly inside the
+    /// source face and is an inner edge too (§1 geom_inner).
+    fn record_lattice_edge(&mut self, mesh: &mut LoopMesh, edge: EdgeKey) {
+        let layer = self.edge_layer;
+        insert_edge(mesh, layer, IN_GEOM_EDGES, &mut self.geom.edges, edge);
+        if !mesh.edge_op_flag_test(layer, edge, IN_SPLIT_EDGES) {
+            insert_edge(
+                mesh,
+                layer,
+                IN_INNER_EDGES,
+                &mut self.geom.inner_edges,
+                edge,
+            );
         }
     }
 
     /// Record an inner vert a per-face pattern added into both `geom.out` and
     /// `geom_inner.out` (§5.4 / §5.2.2 / §9.5).
     fn record_inner_vert(&mut self, vert: VertexKey) {
-        self.verts.push(vert);
-        self.inner_verts.push(vert);
+        self.geom.verts.push(vert);
+        self.geom.inner_verts.push(vert);
     }
 
     /// Record the single re-split mark for one re-split input face into
@@ -529,22 +597,42 @@ impl SubdivideGeom {
     /// `geom.out` — the original handle the dispatcher flagged — regardless of
     /// how many fragments the surgery produced. Non-grid patterns call this for
     /// their original face and record no fragment faces at all.
-    fn record_resplit_face(&mut self, face: FaceKey) {
-        if !self.faces.contains(&face) {
-            self.faces.push(face);
+    ///
+    /// Returns where the mark sits in `geom.out`'s face vector, for a lattice
+    /// fill to move it with [`Self::replace_resplit_face`]; `None` if the face
+    /// was already recorded.
+    fn record_resplit_face(&mut self, mesh: &mut LoopMesh, face: FaceKey) -> Option<usize> {
+        if mesh.face_op_flag_test(self.face_layer, face, IN_GEOM_FACES) {
+            return None;
         }
+        mesh.face_op_flag_set(self.face_layer, face, IN_GEOM_FACES);
+        self.geom.faces.push(face);
+        Some(self.geom.faces.len() - 1)
     }
 
     /// Re-point a re-split mark from a face the surgery killed onto the fragment
     /// that stands in for it (§9.5's lattice fills rebuild their face rather than
     /// splitting it). The mark itself is not revoked — only its carrier moves.
-    fn replace_resplit_face(&mut self, dead: FaceKey, standin: FaceKey) {
+    /// `mark` is what [`Self::record_resplit_face`] returned for `dead`.
+    fn replace_resplit_face(
+        &mut self,
+        mesh: &mut LoopMesh,
+        mark: Option<usize>,
+        dead: FaceKey,
+        standin: FaceKey,
+    ) {
         // Only a *recorded* face reaches a lattice fill, and the dispatch scan
         // marks every face it records (§4.4), so the mark is always there to
         // move. Its absence would mean the record / mark invariant had broken —
         // an internal-invariant guard, not a reachable state to paper over.
-        match self.faces.iter_mut().find(|f| **f == dead) {
-            Some(slot) => *slot = standin,
+        match mark.and_then(|index| self.geom.faces.get_mut(index)) {
+            Some(slot) => {
+                debug_assert_eq!(*slot, dead, "the mark index names the killed face");
+                *slot = standin;
+                // The stand-in was minted after the kill, so its bits are zero
+                // even when it recycles the dead face's slot.
+                mesh.face_op_flag_set(self.face_layer, standin, IN_GEOM_FACES);
+            }
             None => debug_assert!(false, "a re-split face carries its geom.out mark"),
         }
     }
@@ -553,13 +641,29 @@ impl SubdivideGeom {
     /// `geom_inner.out` (§5.4 / §6.3 / §9.5). Only the grid-style fills mark
     /// their fragments inner; one fragment per fill keeps the original face's
     /// identity and is recorded via [`Self::record_resplit_face`] instead.
-    fn record_inner_face(&mut self, face: FaceKey) {
-        if !self.inner_faces.contains(&face) {
-            self.inner_faces.push(face);
+    fn record_inner_face(&mut self, mesh: &mut LoopMesh, face: FaceKey) {
+        let layer = self.face_layer;
+        if !mesh.face_op_flag_test(layer, face, IN_INNER_FACES) {
+            mesh.face_op_flag_set(layer, face, IN_INNER_FACES);
+            self.geom.inner_faces.push(face);
         }
-        if !self.faces.contains(&face) {
-            self.faces.push(face);
+        if !mesh.face_op_flag_test(layer, face, IN_GEOM_FACES) {
+            mesh.face_op_flag_set(layer, face, IN_GEOM_FACES);
+            self.geom.faces.push(face);
         }
+    }
+}
+
+fn insert_edge(
+    mesh: &mut LoopMesh,
+    layer: crate::op_flags::EdgeOpFlagLayer,
+    bit: u8,
+    slot: &mut Vec<EdgeKey>,
+    edge: EdgeKey,
+) {
+    if !mesh.edge_op_flag_test(layer, edge, bit) {
+        mesh.edge_op_flag_set(layer, edge, bit);
+        slot.push(edge);
     }
 }
 
@@ -584,6 +688,10 @@ struct FaceRecord {
     /// splits leave it intact, and it is on the ring iff the ring is still the
     /// one the pattern was matched against.
     anchor: VertexKey,
+    /// Where the face's §1 re-split mark sits in `geom.out`'s face vector, so a
+    /// lattice fill that kills the face can move the mark in O(1). Stamped by
+    /// the driver right after the scan.
+    resplit_mark: Option<usize>,
 }
 
 impl FaceRecord {
@@ -623,9 +731,9 @@ impl LoopMesh {
     /// on, `STRAIGHT_CUT`). A shared interior edge is cut once and its midpoint
     /// shared by both faces, so adjacent re-splits stay crack-free (§2).
     ///
-    /// Only the core single-cut configuration is implemented; a deferred
-    /// parameter (e.g. `cuts != 1`) makes the operator decline with
-    /// [`SubdivideResult::Unsupported`] without touching the mesh (§9).
+    /// `cuts == 0` is a no-op returning empty slots; `cuts >= 2` runs the
+    /// multi-cut path instead — `N` evenly spaced cut verts per edge (§3.3) and
+    /// the §9.5 lattice and fan fills.
     pub fn subdivide_edges(
         &mut self,
         edges: &[EdgeKey],
@@ -637,8 +745,6 @@ impl LoopMesh {
         if params.cuts >= 2 {
             return self.subdivide_edges_multicut(edges, params);
         }
-
-        let mut geom = SubdivideGeom::default();
 
         // §9.1.1 / §9.2.3 — both the off-chord offset and the fractal basis read
         // the cut edge's endpoint vertex normals, which must be current before
@@ -662,9 +768,10 @@ impl LoopMesh {
 
         // ---- Pass one: the dispatch scan (§4.4) ----
         // Match and record every face *before* any edge is cut, in mesh face
-        // order, stamping the §1 re-split mark as we go.
-        let records = self.dispatch_scan(cut_layer, touched, guard_layer, &params, &mut geom);
+        // order, then stamp the §1 re-split mark on each, in the same order.
+        let mut records = self.dispatch_scan(cut_layer, touched, guard_layer, &params);
         self.pop_edge_op_flag_layer(cut_layer);
+        let mut geom = self.push_geom_recorder(guard_layer, &mut records);
 
         // A vert op-flag layer tags the verts the operator mints: the §3 pass-two
         // midpoints (`MIDPOINT`) and the pass-three pattern interiors
@@ -714,7 +821,7 @@ impl LoopMesh {
             self.vert_op_flag_set(midpoint_layer, m, MIDPOINT);
             // §1 — the midpoint and the two edge-halves (`edge` survives as the
             // near-side half, `e_new` is the far-side half) populate geom_split.
-            geom.record_split(m, edge, e_new);
+            geom.record_split(self, m, edge, e_new);
         }
 
         // §9.2.3 — copy the staged displacements back into the mesh now that
@@ -732,7 +839,8 @@ impl LoopMesh {
 
         self.pop_face_op_flag_layer(guard_layer);
         self.pop_vert_op_flag_layer(midpoint_layer);
-        SubdivideResult::Ran(geom)
+        self.pop_edge_op_flag_layer(geom.edge_layer);
+        SubdivideResult::Ran(geom.geom)
     }
 
     /// Read the §9.1 smooth-placement context for the cut edge `e = {near, far}`
@@ -995,8 +1103,9 @@ impl LoopMesh {
     }
 
     /// §4.4 pass one — the dispatch scan. Walks every touched face **in mesh
-    /// face order**, *before* any edge is cut, decides whether the dispatcher
-    /// records it, and stamps the §1 re-split mark on each face it does. The mark
+    /// face order**, *before* any edge is cut, and decides whether the dispatcher
+    /// records it; [`Self::push_geom_recorder`] then stamps the §1 re-split mark
+    /// on each recorded face, in the same order. The mark
     /// means "recorded", not "re-split": pass three may abandon the template
     /// (§7.0.3), drop every one of its connects (§7.0.2), or find no pattern at
     /// all (a one-cut pentagon, §4.3), and the mark stands regardless. The only
@@ -1016,7 +1125,6 @@ impl LoopMesh {
         mut touched: Vec<FaceKey>,
         guard_layer: crate::op_flags::FaceOpFlagLayer,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
     ) -> Vec<FaceRecord> {
         // Mesh face order. The scan order is unobservable in itself — it matters
         // only through pass three's reversal (§4.4) — but the *reversal* is not,
@@ -1059,16 +1167,32 @@ impl LoopMesh {
             // apply time, and it is the exact mirror of the §4.3.1 guard beside
             // it, which *must* be decided here because the angle it measures no
             // longer exists later. Each is read where its inputs are still true.
-            geom.record_resplit_face(face);
             records.push(FaceRecord {
                 face,
                 pre_len,
                 cut_count: cut_edges.len(),
                 anchor,
+                resplit_mark: None,
             });
         }
 
         records
+    }
+
+    /// Open the output slots for pass two: push the recorder's edge layer (the
+    /// cut layer has just been popped, so the pool hands its buffer straight
+    /// back) and stamp the §1 re-split mark on every recorded face, in scan
+    /// order, keeping each mark's index on its record.
+    fn push_geom_recorder(
+        &mut self,
+        guard_layer: crate::op_flags::FaceOpFlagLayer,
+        records: &mut [FaceRecord],
+    ) -> GeomRecorder {
+        let mut geom = GeomRecorder::new(self.push_edge_op_flag_layer(), guard_layer);
+        for record in records {
+            record.resplit_mark = geom.record_resplit_face(self, record.face);
+        }
+        geom
     }
 
     /// §4.1 — does a dedicated §5 / §6 / §9.5 template claim this face? Keyed on
@@ -1110,7 +1234,7 @@ impl LoopMesh {
         layer: crate::op_flags::VertOpFlagLayer,
         guard_layer: crate::op_flags::FaceOpFlagLayer,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
         let face = record.face;
 
@@ -1401,7 +1525,7 @@ impl LoopMesh {
         &mut self,
         face: FaceKey,
         rim: &[(VertexKey, bool)],
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
         let Some(runs) = Self::two_cut_runs(rim) else {
             debug_assert!(
@@ -1447,7 +1571,7 @@ impl LoopMesh {
             // fragment faces are not inner, and the face's re-split mark was
             // stamped once, by the dispatch scan. So a lone two-cut face
             // yields geom_inner.out = {2N verts, N edges, 0 faces}.
-            geom.record_inner_edge(connect);
+            geom.record_inner_edge(self, connect);
         }
     }
 
@@ -1548,7 +1672,7 @@ impl LoopMesh {
     /// §6.3 — triangle, three edges cut. Cycle is `v0, m01, v1, m12, v2, m20`;
     /// connect the three midpoints pairwise into the centre triangle.
     /// 1 tri -> 4 tris.
-    fn tri_three_cut(&mut self, ring: &[(VertexKey, bool)], geom: &mut SubdivideGeom) {
+    fn tri_three_cut(&mut self, ring: &[(VertexKey, bool)], geom: &mut GeomRecorder) {
         let (v, _) = Self::rotate_to_first_midpoint(ring);
         // v = [m01, v1, m12, v2, m20, v0].
         let (m01, m12, m20) = (v[0], v[2], v[4]);
@@ -1571,8 +1695,8 @@ impl LoopMesh {
         // inner faces. A connect §7.0 dropped created nothing, so it contributes
         // to no slot.
         for (corner, inner) in [peel_a, peel_b, peel_c].into_iter().flatten() {
-            geom.record_inner_face(corner);
-            geom.record_inner_edge(inner);
+            geom.record_inner_face(self, corner);
+            geom.record_inner_edge(self, inner);
         }
     }
 
@@ -1648,7 +1772,7 @@ impl LoopMesh {
         ring: &[(VertexKey, bool)],
         layer: crate::op_flags::VertOpFlagLayer,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
         let [m01, _v1, m12, _v2, v3, _v0] = Self::adjacent_two_cut_corners(ring);
 
@@ -1805,7 +1929,7 @@ impl LoopMesh {
         ring: &[(VertexKey, bool)],
         layer: crate::op_flags::VertOpFlagLayer,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
         let (v, _) = Self::rotate_to_first_midpoint(ring);
         // v = [m01, v1, m12, v2, m23, v3, m30, v0].
@@ -1874,7 +1998,7 @@ impl LoopMesh {
         geom.record_inner_vert(c);
         for f in self.vert_face_keys(c) {
             if f != face {
-                geom.record_inner_face(f);
+                geom.record_inner_face(self, f);
             }
         }
         // The four "plus" spokes are exactly c's incident edges (the halved
@@ -1882,7 +2006,7 @@ impl LoopMesh {
         // an inner edge (§1 geom_inner).
         let mut disk = self.disk_edges(c);
         while let Some(spoke) = disk.next(self) {
-            geom.record_inner_edge(spoke);
+            geom.record_inner_edge(self, spoke);
         }
     }
 
@@ -1901,7 +2025,6 @@ impl LoopMesh {
         params: SubdivideParams,
     ) -> SubdivideResult {
         let cuts = params.cuts;
-        let mut geom = SubdivideGeom::default();
 
         // §9.1.1 / §9.2.3 — endpoint vertex normals must be current before any
         // off-chord or fractal placement. Freshen once; the chord-only path
@@ -1920,8 +2043,9 @@ impl LoopMesh {
         let (guard_layer, cut_layer, touched) = self.push_flat_corner_guard(edges);
 
         // ---- Pass one: the dispatch scan (§4.4) ----
-        let records = self.dispatch_scan(cut_layer, touched, guard_layer, &params, &mut geom);
+        let mut records = self.dispatch_scan(cut_layer, touched, guard_layer, &params);
         self.pop_edge_op_flag_layer(cut_layer);
+        let mut geom = self.push_geom_recorder(guard_layer, &mut records);
 
         let midpoint_layer = self.push_vert_op_flag_layer();
 
@@ -1973,12 +2097,12 @@ impl LoopMesh {
             let mut prev = near;
             for &m in &mids {
                 if let Some(half) = self.query_edge_exists(prev, m) {
-                    geom.push_split_edge(half);
+                    geom.push_split_edge(self, half);
                 }
                 prev = m;
             }
             if let Some(half) = self.query_edge_exists(prev, far) {
-                geom.push_split_edge(half);
+                geom.push_split_edge(self, half);
             }
         }
 
@@ -2003,7 +2127,8 @@ impl LoopMesh {
 
         self.pop_vert_op_flag_layer(midpoint_layer);
         self.pop_face_op_flag_layer(guard_layer);
-        SubdivideResult::Ran(geom)
+        self.pop_edge_op_flag_layer(geom.edge_layer);
+        SubdivideResult::Ran(geom.geom)
     }
 
     /// Decompose a touched face's post-§3.3 rim — `(vert, is_cut_vert)` in loop
@@ -2096,7 +2221,7 @@ impl LoopMesh {
         guard_layer: crate::op_flags::FaceOpFlagLayer,
         cuts: u32,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
         let face = record.face;
 
@@ -2195,12 +2320,12 @@ impl LoopMesh {
         match (census.corner_count, census.run_count) {
             (4, 4) => {
                 if params.use_grid_fill {
-                    self.quad_grid_fill(face, &corners, &sides, n, layer, params, geom);
+                    self.quad_grid_fill(record, &corners, &sides, n, layer, params, geom);
                 }
             }
             (3, 3) => {
                 if params.use_grid_fill {
-                    self.tri_lattice_fill(face, &corners, &sides, n, layer, params, geom);
+                    self.tri_lattice_fill(record, &corners, &sides, n, layer, params, geom);
                 }
             }
             (4, 1) => {
@@ -2233,7 +2358,7 @@ impl LoopMesh {
         &mut self,
         ring: &[VertexKey],
         src_face: usize,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) -> FaceKey {
         let count = ring.len();
         let mut cell_edges: SmallVec<[EdgeKey; 4]> = SmallVec::new();
@@ -2241,14 +2366,7 @@ impl LoopMesh {
             let a = ring[i];
             let b = ring[(i + 1) % count];
             let e = self.create_edge([a, b], EdgeCreateFlags::NO_DUPLICATE);
-            if !geom.edges.contains(&e) {
-                geom.edges.push(e);
-            }
-            // A cell edge that is not a rim edge-half (captured in phase one) is
-            // interior to the source face — an inner edge.
-            if !geom.split_edges.contains(&e) && !geom.inner_edges.contains(&e) {
-                geom.inner_edges.push(e);
-            }
+            geom.record_lattice_edge(self, e);
             cell_edges.push(e);
         }
         let new_face = self.face_create(ring, &cell_edges, FaceCreateFlags::NONE);
@@ -2263,14 +2381,15 @@ impl LoopMesh {
     /// quad cells.
     fn quad_grid_fill(
         &mut self,
-        face: FaceKey,
+        record: &FaceRecord,
         corners: &[VertexKey],
         sides: &[Vec<VertexKey>],
         n: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
+        let face = record.face;
         let (v0, v1, v2, v3) = (corners[0], corners[1], corners[2], corners[3]);
         let p = [
             self.vertex_position(v0),
@@ -2345,10 +2464,10 @@ impl LoopMesh {
                 ];
                 let f = self.create_lattice_cell(&cell, src_face, geom);
                 if first {
-                    geom.replace_resplit_face(face, f);
+                    geom.replace_resplit_face(self, record.resplit_mark, face, f);
                     first = false;
                 } else {
-                    geom.record_inner_face(f);
+                    geom.record_inner_face(self, f);
                 }
             }
         }
@@ -2360,14 +2479,15 @@ impl LoopMesh {
     /// verts), kills the n-gon, and emits `(N+1)^2` small triangles.
     fn tri_lattice_fill(
         &mut self,
-        face: FaceKey,
+        record: &FaceRecord,
         corners: &[VertexKey],
         sides: &[Vec<VertexKey>],
         n: usize,
         layer: crate::op_flags::VertOpFlagLayer,
         params: &SubdivideParams,
-        geom: &mut SubdivideGeom,
+        geom: &mut GeomRecorder,
     ) {
+        let face = record.face;
         let (v0, v1, v2) = (corners[0], corners[1], corners[2]);
         let p = [
             self.vertex_position(v0),
@@ -2426,13 +2546,13 @@ impl LoopMesh {
         // fragments are inner; the original face was killed and rebuilt, so its
         // re-split mark moves onto the cell standing in for it.
         let mut first = true;
-        let mut record = |this: &mut Self, cell: &[VertexKey], geom: &mut SubdivideGeom| {
+        let mut emit_cell = |this: &mut Self, cell: &[VertexKey], geom: &mut GeomRecorder| {
             let f = this.create_lattice_cell(cell, src_face, geom);
             if first {
-                geom.replace_resplit_face(face, f);
+                geom.replace_resplit_face(this, record.resplit_mark, face, f);
                 first = false;
             } else {
-                geom.record_inner_face(f);
+                geom.record_inner_face(this, f);
             }
         };
         for s in 0..=n {
@@ -2440,12 +2560,12 @@ impl LoopMesh {
                                // Up triangles.
             for k in 0..=upper {
                 let cell = [rows[s][k], rows[s][k + 1], rows[s + 1][k]];
-                record(self, &cell, geom);
+                emit_cell(self, &cell, geom);
             }
             // Down triangles.
             for k in 0..upper {
                 let cell = [rows[s][k + 1], rows[s + 1][k + 1], rows[s + 1][k]];
-                record(self, &cell, geom);
+                emit_cell(self, &cell, geom);
             }
         }
     }
@@ -5657,6 +5777,124 @@ mod tests {
         assert_eq!(g.edges.len(), 24, "geom union covers all 24 mesh edges");
         assert_eq!(split.edges.len() + inner.edges.len(), g.edges.len());
         assert_eq!(counts(&mesh), (16, 24, 9), "cuts=2 grid deltas");
+    }
+
+    /// An `n`×`n` grid of CCW unit quads in the z=0 plane, returning the mesh
+    /// and every one of its edges.
+    fn grid_all_edges(n: usize) -> (LoopMesh, Vec<EdgeKey>) {
+        let mut mesh = LoopMesh::new();
+        let stride = n + 1;
+        let verts: Vec<VertexKey> = (0..stride * stride)
+            .map(|i| mesh.create_vertex(Vec3::new((i % stride) as f32, (i / stride) as f32, 0.0)))
+            .collect();
+        let at = |row: usize, col: usize| verts[row * stride + col];
+        for row in 0..n {
+            for col in 0..n {
+                let ring = [
+                    at(row, col),
+                    at(row, col + 1),
+                    at(row + 1, col + 1),
+                    at(row + 1, col),
+                ];
+                mesh.face_create_verts(&ring, FaceCreateFlags::NO_DUPLICATE);
+            }
+        }
+        let edges = mesh.edge_keys();
+        (mesh, edges)
+    }
+
+    fn assert_subset<K: Copy + Eq + std::hash::Hash + std::fmt::Debug>(
+        part: &[K],
+        union: &[K],
+        what: &str,
+    ) {
+        let union: std::collections::HashSet<K> = union.iter().copied().collect();
+        for key in part {
+            assert!(
+                union.contains(key),
+                "{what}: {key:?} is missing from geom.out"
+            );
+        }
+    }
+
+    #[test]
+    fn slots_all_cut_grid_exact_at_cuts1_and_cuts3() {
+        // §1 / §1.1 / §5.4 / §9.5.1 — every edge of a multi-face grid, the shape
+        // where many faces feed the same slots: a shared interior edge's halves
+        // and a lattice's shared cell edges each reach a recorder more than once,
+        // so a dropped or doubled entry shows up as a wrong cardinality.
+        let n = 3;
+        for cuts in [1u32, 3] {
+            let (mut mesh, edges) = grid_all_edges(n);
+            let (edge_count, face_count) = (edges.len(), n * n);
+            assert_eq!(edge_count, 2 * n * (n + 1));
+
+            let geom = match mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(cuts)) {
+                SubdivideResult::Ran(g) => g,
+                _ => panic!("expected Ran at cuts = {cuts}"),
+            };
+
+            for (slot, what) in [
+                (geom.split_verts.as_slice(), "split_verts"),
+                (&geom.inner_verts, "inner_verts"),
+                (&geom.verts, "verts"),
+            ] {
+                no_dup(slot, &format!("{what} at cuts = {cuts}"));
+            }
+            for (slot, what) in [
+                (geom.split_edges.as_slice(), "split_edges"),
+                (&geom.inner_edges, "inner_edges"),
+                (&geom.edges, "edges"),
+            ] {
+                no_dup(slot, &format!("{what} at cuts = {cuts}"));
+            }
+            for (slot, what) in [
+                (geom.inner_faces.as_slice(), "inner_faces"),
+                (&geom.faces, "faces"),
+            ] {
+                no_dup(slot, &format!("{what} at cuts = {cuts}"));
+            }
+            assert_subset(&geom.split_verts, &geom.verts, "split_verts");
+            assert_subset(&geom.inner_verts, &geom.verts, "inner_verts");
+            assert_subset(&geom.split_edges, &geom.edges, "split_edges");
+            assert_subset(&geom.inner_edges, &geom.edges, "inner_edges");
+            assert_subset(&geom.inner_faces, &geom.faces, "inner_faces");
+
+            let card =
+                |slot: SubdivideSlot<'_>| (slot.verts.len(), slot.edges.len(), slot.faces.len());
+            let (e, f) = (edge_count, face_count);
+            if cuts == 1 {
+                assert_eq!(card(geom.geom_split()), (e, 2 * e, 0), "split at cuts = 1");
+                assert_eq!(
+                    card(geom.geom_inner()),
+                    (e + f, 4 * f, 3 * f),
+                    "inner at cuts = 1"
+                );
+                assert_eq!(
+                    card(geom.geom()),
+                    (e + f, 2 * e + 4 * f, 4 * f),
+                    "geom at cuts = 1"
+                );
+            } else {
+                assert_eq!(
+                    card(geom.geom_split()),
+                    (3 * e, 4 * e, 0),
+                    "split at cuts = 3"
+                );
+                assert_eq!(
+                    card(geom.geom_inner()),
+                    (3 * e + 9 * f, 24 * f, 15 * f),
+                    "inner at cuts = 3"
+                );
+                // Every rim cut vert is inner, and the lattice's interior edges
+                // never coincide with a rim edge-half.
+                assert_eq!(
+                    card(geom.geom()),
+                    (3 * e + 9 * f, 4 * e + 24 * f, 16 * f),
+                    "geom at cuts = 3"
+                );
+            }
+        }
     }
 
     // ---- §9.2 fractal / along_normal / seed ----
