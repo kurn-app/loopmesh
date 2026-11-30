@@ -36,6 +36,7 @@ never the lines between the markers.
 - Byte-RGBA blendable membership — cross-backend contrast arm — `[Backlog]` `parity#FU108`
 - Byte-RGBA corner merge — the FIRING direction needs a non-affine carrier — `[Backlog]` `parity#FU109`
 - AttrType has no int2, int8, quaternion or matrix type, and ATTRIBUTES.md says nothing of them or of geometry-nodes needs (anonymous attributes, domain interpolation). Triage each as BMesh CD parity (and implement) or out of scope. — `[Backlog]` `parity#attr-type-coverage`
+- LOOPMESH_DESIGN.md still calls the sparse attribute families planned and omits the deform preset M2 landed; it also lists extrude_region under the mid-level tier though it lives in ops/. — `[Backlog]` `parity#design-doc-sparse-families`
 - The guides disagree on whether edge collapse blends the survivor (loopmesh blends 50/50), and none states that the vertex-pair blend copies the whole block at its ends or lists all its callers. Settle each with a dive, then match loopmesh. — `[Backlog]` `parity#edge-collapse-vertex-blend-guides`
 - BMESH.md §10.1.1 says the polygon resample drops the normal's largest axis; a dive found BMesh rotates into the face plane, and mean-value weights are not frame-invariant. Correct the guide and check loopmesh's PlaneProjection on tilted faces. — `[Backlog]` `parity#mean-value-projection-frame`
 <!-- /backlog -->
