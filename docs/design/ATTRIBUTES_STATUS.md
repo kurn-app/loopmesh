@@ -19,7 +19,7 @@ Which requirements of [ATTRIBUTES.md](ATTRIBUTES.md) the code meets. Row numbers
 | 10. Member identity | not met | `parity#sparse-attribute-families` |
 | 11. Hot-path cost | not met | `parity#sparse-attribute-families` |
 | 12. The summing policy | not met | `parity#sparse-attribute-families`. BMesh-only pins in `tests/op_cd_interp_deform.rs`. |
-| 13. No copy shortcuts | partial | The mean-value resample already blends with a weight vector in its on-corner case; no sparse family exists to exercise it. |
+| 13. No copy shortcuts | partial | The mean-value resample already blends with a weight vector in its on-corner case; no sparse family exists to exercise it. `parity#sparse-attribute-families` |
 | 14. The deform preset | not met | `parity#deform-weight-layer`. Five STUB scaffolds await it. |
 | 15. Cost | not met | `parity#sparse-attribute-families` |
 
