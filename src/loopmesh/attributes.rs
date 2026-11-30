@@ -1007,32 +1007,38 @@ impl ElementAttributes {
     ///   strictly-positive-weight source is true.
     /// - [`NoInterp`](InterpPolicy::NoInterp) — leave destination untouched.
     ///
-    /// Empty `sources` is a no-op. A source set whose weights total zero is
+    /// Every sparse family is blended by its own [`SparsePolicy`]: an
+    /// unnormalised per-member sum that skips exactly-zero products, with an
+    /// optional cap on each final sum. A family row with no surviving product
+    /// is emptied.
+    ///
+    /// Empty `sources` is a no-op for the dense layers, and empties every
+    /// sparse family row. A source set whose weights total zero is
     /// deliberately **asymmetric** across the policies (§10.1.4): the two
     /// weighted-sum policies have nothing to write and leave the destination
     /// untouched, whereas the disjunction is defined over the sources that carry
     /// *strictly positive* weight — of which there are none — and so writes
-    /// `false`.
+    /// `false`. A sparse family has no product to keep either, so its row is
+    /// emptied.
     pub fn interpolate_into(&mut self, dst_slot: usize, sources: &[(f32, usize)]) {
-        if sources.is_empty() {
-            return;
-        }
+        if !sources.is_empty() {
+            // Walk descriptors. We need access to the typed buckets while
+            // iterating; collect descriptor info into a small Vec first to
+            // release the immutable borrow.
+            let plan: SmallVec<[(AttributeStorage, InterpPolicy); 8]> = self
+                .attributes
+                .iter()
+                .map(|(_, d)| (d.storage, d.interp))
+                .collect();
 
-        // Walk descriptors. We need access to the typed buckets while
-        // iterating; collect descriptor info into a small Vec first to
-        // release the immutable borrow.
-        let plan: SmallVec<[(AttributeStorage, InterpPolicy); 8]> = self
-            .attributes
-            .iter()
-            .map(|(_, d)| (d.storage, d.interp))
-            .collect();
-
-        for (storage, interp) in plan {
-            if matches!(interp, InterpPolicy::NoInterp) {
-                continue;
+            for (storage, interp) in plan {
+                if matches!(interp, InterpPolicy::NoInterp) {
+                    continue;
+                }
+                apply_interp(self, dst_slot, sources, storage, interp);
             }
-            apply_interp(self, dst_slot, sources, storage, interp);
         }
+        self.blend_sparse_families(dst_slot, sources);
     }
 
     /// Capture every attribute layer's values at `slots` into a detached
@@ -1109,7 +1115,8 @@ impl ElementAttributes {
     /// `bmesh-guides/BMESH.md` §10.1.4. The weights are taken as already
     /// normalised to a partition of unity; `Linear` layers re-normalise by
     /// their own weight total for robustness, `RoundedLinear` layers do not
-    /// (see [`InterpPolicy::RoundedLinear`]).
+    /// (see [`InterpPolicy::RoundedLinear`]). Sparse families blend as in
+    /// [`interpolate_into`](Self::interpolate_into), weights unnormalised.
     ///
     /// Crate-internal: a snapshot carries no domain marker, so it is only sound
     /// against the same [`ElementAttributes`] it was captured from (or one with
@@ -1127,6 +1134,7 @@ impl ElementAttributes {
             }
             apply_interp_from_snapshot(self, dst_slot, *storage, *interp, values, weights);
         }
+        self.blend_sparse_families_from_snapshot(dst_slot, &snapshot.sparse_rows, weights);
     }
 
     /// Write a [`SlotSnapshot`]'s captured slot `index` verbatim onto

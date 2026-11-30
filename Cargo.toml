@@ -19,7 +19,7 @@ glam = "0.30"
 slab = "0.4"
 slotmap = "1.0"
 bitflags = "1.3"
-smallvec = "1.8"
+smallvec = { version = "1.8", features = ["union"] }
 bytemuck = { version = "1.8", features = ["derive"] }
 anyhow = "1"
 num = "0.4"
@@ -35,3 +35,7 @@ criterion = { version = "0.5", default-features = false, features = [
 [[bench]]
 name = "storage_workloads"
 harness = false
+
+[[test]]
+name = "sparse_family_allocs"
+required-features = ["bench-allocs"]

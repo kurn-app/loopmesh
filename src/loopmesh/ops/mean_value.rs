@@ -228,4 +228,64 @@ mod tests {
         assert!(w[0] > w[1], "{w:?}");
         assert!(w[3] > w[2], "{w:?}");
     }
+
+    /// The resample composition every site uses: weights from the corner
+    /// positions, then the per-domain blend. A vertex resampled at its own
+    /// unmoved position gets a one-hot weight vector, and its sparse rows
+    /// still go through the summing policy rather than being copied.
+    #[test]
+    fn on_corner_resample_still_blends_a_sparse_row() {
+        use crate::loopmesh::{
+            AttrType, ElementAttributeDesc, ElementKey, LoopMesh, SparseFamilyDesc, SparseMember,
+        };
+
+        let mut mesh = LoopMesh::new();
+        let mask = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
+            .unwrap();
+        let family = mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::summing("weights"))
+            .unwrap();
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let slots: Vec<usize> = positions
+            .iter()
+            .map(|&position| mesh.create_vertex(position).as_usize())
+            .collect();
+        let attribs = mesh.vertex_attribs_mut();
+        for (corner, &slot) in slots.iter().enumerate() {
+            attribs.set_f32(mask, slot, 0.1 * corner as f32 + 0.05);
+            let neighbour_member = SparseMember::new(family, 10 + corner as u32);
+            assert!(attribs.set_sparse(neighbour_member, slot, 0.5));
+        }
+        let corner = slots[2];
+        assert!(attribs.set_sparse(SparseMember::new(family, 0), corner, 0.0));
+        let stored_row = attribs.sparse_row(family, corner).to_vec();
+        let stored_mask = attribs.get_f32(mask, corner);
+
+        let projection = PlaneProjection::from_normal(Vec3::Z);
+        let corners: Vec<Vec2> = positions.iter().map(|&p| projection.project(p)).collect();
+        let weights = mean_value_weights(&corners, projection.project(positions[2]));
+        assert_eq!(weights, [0.0, 0.0, 1.0, 0.0]);
+
+        // The rebake reads a snapshot of the face's corners into the same
+        // corner it captured.
+        let snapshot = attribs.snapshot_slots(&slots);
+        attribs.interpolate_from_snapshot(corner, &snapshot, &weights);
+        assert_eq!(attribs.get_f32(mask, corner), stored_mask);
+        assert_eq!(attribs.sparse_row(family, corner), &[(12, 0.5)]);
+
+        // The live-slot blend agrees.
+        attribs.restore_slot(corner, &snapshot, 2);
+        assert_eq!(attribs.sparse_row(family, corner), stored_row.as_slice());
+        let sources: Vec<(f32, usize)> =
+            weights.iter().copied().zip(slots.iter().copied()).collect();
+        attribs.interpolate_into(corner, &sources);
+        assert_eq!(attribs.get_f32(mask, corner), stored_mask);
+        assert_eq!(attribs.sparse_row(family, corner), &[(12, 0.5)]);
+    }
 }

@@ -82,8 +82,8 @@ Out of scope:
 ## Current Design
 
 The dense layers and their policies (requirements 1 to 6) are built and described as they are. Sparse
-families are built as far as their storage, member interface and copy paths go; their blend is not.
-The status map records which requirements are met.
+families are built as described, with the inline row store; the deform preset and the vertex-pair
+blend's end copies are not. The status map records which requirements are met.
 
 ### Dense layers
 
@@ -110,13 +110,14 @@ opts a `Vec4U8` colour into `Linear`.
 `interpolate_into(dst, sources)` blends every layer of the domain into `dst` from weighted source
 slots. A layer with `NoInterp` is skipped, so the destination keeps what it held. A source set
 whose weights total zero leaves the summing policies' destinations untouched and makes
-`Disjunction` write `false`. `snapshot_slots` and `interpolate_from_snapshot` cover the in-place
+`Disjunction` write `false`; it empties a sparse family's row, as an empty `sources` slice does
+(requirement 12). `snapshot_slots` and `interpolate_from_snapshot` cover the in-place
 resample of requirement 5. `copy_into` copies every layer, and `build_remap_from` /
 `apply_remap_from` handle cross-mesh copy.
 
 The mean-value resample (§10.1) turns a query point into a weight vector, including its on-corner
-and on-edge cases, and then blends with it. That already satisfies requirement 13 for a sparse
-family once one exists. Edge split always blends at its factor, so requirement 7 is not met; for
+and on-edge cases, and then blends with it, so a sparse family is blended even on a corner. That
+satisfies requirement 13. Edge split always blends at its factor, so requirement 7 is not met; for
 dense layers the difference shows only with non-finite values, but for a sparse family it decides
 whether zero entries survive.
 
@@ -169,11 +170,13 @@ copy that remapped members by name would diverge from it.
 #### Storage
 
 The first implementation stores a row as a `SmallVec<[(u32, T); 4]>` per element slot, kept sorted
-by member index. Up to four entries live inline, so a typical skinned vertex costs one 40-byte row
-and no allocation, against BMesh's 16-byte slot plus 32 bytes of entries plus a separate allocation.
-The trade-off is that an empty row also costs 40 bytes, against BMesh's 16. A sorted row also gives binary-search lookup and a deterministic stored order.
-Stored order is not part of BMesh's contract (§10.4.3), so the A/B comparison treats a row as a
-set.
+by member index, with `smallvec`'s `union` layout (without it the row is 48 bytes). Up to four
+entries live inline, so a typical skinned vertex costs one 40-byte row and no allocation, against
+BMesh's 16-byte slot plus 32 bytes of entries plus a separate allocation. The trade-off is that an
+empty row also costs 40 bytes, against BMesh's 16. A sorted row also gives binary-search lookup and
+a deterministic stored order. `benches/storage_workloads.rs` reports the bytes per vertex for a
+stated influence distribution beside BMesh's figure. Stored order is not part of BMesh's contract
+(§10.4.3), so the A/B comparison treats a row as a set.
 
 If `bench-allocs` or a memory benchmark shows the inline rows are too costly, the row store becomes
 a pool of fixed-capacity chunks in size classes (2, 4, 8, 16, 32) with a free list per class, and
@@ -189,7 +192,7 @@ Blending one family into a destination row:
 1. Walk the sources in order and each source's row in stored order. For each entry, form its value
    times the source's blend weight in `f32`, skip it when the product is exactly zero (true for
    `-0.0` and for an underflow), and add it to the running sum for its member index in a
-   stack-allocated scratch buffer.
+   stack-allocated scratch buffer, kept sorted by member index and inline up to 16 sums.
 2. Apply the family's upper clamp, if it has one, to each sum.
 3. Write the sums into the destination row in member order. With no sums, the row becomes empty.
 

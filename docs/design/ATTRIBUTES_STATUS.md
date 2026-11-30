@@ -17,11 +17,11 @@ Which requirements of [ATTRIBUTES.md](ATTRIBUTES.md) the code meets. Row numbers
 | 8. Sparse families | met | `f32` families on all four domains, `register_*_sparse_family`. Tests in `attributes/sparse.rs`: `sparse_families_register_on_every_domain_with_unique_names`, `clear_drops_sparse_families_with_layers`, `family_only_domain_mints_and_copies_rows`. |
 | 9. Optional values | met | `get_sparse` / `get_sparse_or` / `set_sparse` / `remove_sparse`. Test: `sparse_member_values_are_optional`. |
 | 10. Member identity | met | `sparse_member` name table, `SparseMember::new` from a raw index, sorted rows. Tests: `sparse_member_indices_are_stable_and_rows_stay_sorted`, `cross_mesh_copy_pairs_families_by_name_and_keeps_indices`. |
-| 11. Hot-path cost | not met | The copy paths are done: mint, `clear_slot`, `copy_into`, `restore_slot` and cross-mesh copy visit each family once (tests `minted_slots_have_empty_sparse_rows`, `copy_into_duplicates_sparse_rows_exactly`, `restore_slot_duplicates_sparse_rows`, `cross_mesh_copy_pairs_families_by_name_and_keeps_indices`). The blend paths do not blend families yet. `parity#sparse-attribute-families` |
-| 12. The summing policy | not met | `parity#sparse-attribute-families`. BMesh-only pins in `tests/op_cd_interp_deform.rs`. |
-| 13. No copy shortcuts | partial | The mean-value resample already blends with a weight vector in its on-corner case; no sparse family exists to exercise it. `parity#sparse-attribute-families` |
+| 11. Hot-path cost | met | Mint, `clear_slot`, `copy_into`, `restore_slot`, cross-mesh copy, `interpolate_into` and `interpolate_from_snapshot` visit each family once and touch only its entries. Copy tests: `minted_slots_have_empty_sparse_rows`, `copy_into_duplicates_sparse_rows_exactly`, `restore_slot_duplicates_sparse_rows`, `cross_mesh_copy_pairs_families_by_name_and_keeps_indices`. Blend tests: the `summing_blend_*` tests in `attributes/sparse.rs`. |
+| 12. The summing policy | met | `SparsePolicy::Summing` in `interpolate_into` and the snapshot blend. Tests in `attributes/sparse.rs`: `summing_blend_uses_raw_weights_and_skips_zero_products`, `summing_blend_sums_each_member_in_source_order`, `summing_blend_clamps_only_the_final_sum`, `summing_blend_with_no_surviving_product_empties_the_row`, `summing_blend_reads_a_destination_source_before_writing`. BMesh-only pins in `tests/op_cd_interp_deform.rs` await `parity#deform-weight-layer`. |
+| 13. No copy shortcuts | partial | The sparse blend side is met: a family is blended wherever a site blends, a one-hot weight vector included. Tests: `single_unit_weight_blend_drops_a_zero_entry_that_copy_keeps` (`attributes/sparse.rs`), `on_corner_resample_still_blends_a_sparse_row` (`ops/mean_value.rs`). The end copies of requirement 7 are not met: `parity#deform-weight-layer`. |
 | 14. The deform preset | not met | `parity#deform-weight-layer`. Five STUB scaffolds await it. |
-| 15. Cost | not met | `parity#sparse-attribute-families` |
+| 15. Cost | met | Zero allocations around `copy_into` of a four-entry row and `interpolate_into` merging to four entries: `tests/sparse_family_allocs.rs` (`--features bench-allocs`). The 40-byte row is pinned by `sparse_row_slot_is_forty_bytes`. `benches/storage_workloads.rs` reports 49.6 B/vertex against BMesh's 38.4 for its stated distribution. |
 
 # Work in Progress
 
@@ -33,10 +33,10 @@ never the lines between the markers.
 
 <!-- backlog: -q "tag:interp AND -is:done" -->
 - Give loopmesh sparse, optional-valued attribute families and, on them, BMesh's deform-weight (vertex group) layer, so per-joint skinning weights survive edits exactly as in BMesh at a cost scaling with influences, not joints. — `[InProgress]` `parity#M2`
-- loopmesh stores one dense value per element per layer, so per-joint skinning weights would cost vertices × joints. Build the sparse, Option-valued, row-stored families that loopmesh's ATTRIBUTES.md spec specifies (requirements 8–13 and 15). — `[InProgress]` `parity#sparse-attribute-families`
 - Interpolation policy — residual nits from the 2026-07-12 crate-wide fix (non-blocking) — `[Backlog]` `parity#FU054`
 - Byte-RGBA blendable membership — cross-backend contrast arm — `[Backlog]` `parity#FU108`
 - Byte-RGBA corner merge — the FIRING direction needs a non-affine carrier — `[Backlog]` `parity#FU109`
 - AttrType has no int2, int8, quaternion or matrix type, and ATTRIBUTES.md says nothing of them or of geometry-nodes needs (anonymous attributes, domain interpolation). Triage each as BMesh CD parity (and implement) or out of scope. — `[Backlog]` `parity#attr-type-coverage`
 - BMesh's vertex-group layer (BMESH.md §10.4) has five STUB scaffolds and ten oracle-only pins, and loopmesh has no layer to un-stub them against. Needs the deform preset and the vertex-pair blend's copy at t <= 0 / t >= 1. — `[Backlog]` `parity#deform-weight-layer`
+- loopmesh's edge collapse blends the survivor's vertex data 50/50, sparse families included. BMESH.md §10.4.5 says collapse blends no vertex data; RADIAL_EDGE_STRUCTURE.md says it is typically blended. Settle which holds, then match it. — `[Backlog]` `parity#edge-collapse-vertex-blend-guides`
 <!-- /backlog -->

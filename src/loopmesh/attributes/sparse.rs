@@ -89,6 +89,49 @@ impl SparseFamily {
     }
 }
 
+/// Per-member sums of one family's blend, sorted by member index. Inline up
+/// to 16 entries, so merging a few typical rows stays on the stack.
+type SparseBlendScratch = SmallVec<[(u32, f32); 16]>;
+
+/// The summing policy over `(blend weight, row)` sources, in order. A product
+/// that is exactly zero is skipped (a zero weight, a `±0.0` entry or an
+/// underflow), so it neither adds to a sum nor makes a member. Each member's
+/// products are added in source order, which a row holding each member once
+/// guarantees whatever order the scratch keeps. The clamp caps final sums only.
+fn sum_sparse_rows<'a>(
+    sources: impl Iterator<Item = (f32, &'a [(u32, f32)])>,
+    policy: SparsePolicy,
+) -> SparseBlendScratch {
+    let mut sums = SparseBlendScratch::new();
+    for (weight, row) in sources {
+        for &(member, value) in row {
+            let product = value * weight;
+            if product == 0.0 {
+                continue;
+            }
+            match sums.binary_search_by_key(&member, |&(index, _)| index) {
+                Ok(position) => sums[position].1 += product,
+                Err(position) => sums.insert(position, (member, product)),
+            }
+        }
+    }
+    let SparsePolicy::Summing { upper_clamp } = policy;
+    if let Some(clamp) = upper_clamp {
+        for (_, sum) in &mut sums {
+            // Written so that a NaN sum fails the test and stays NaN.
+            if clamp < *sum {
+                *sum = clamp;
+            }
+        }
+    }
+    sums
+}
+
+fn write_sums(row: &mut SparseRow, sums: &[(u32, f32)]) {
+    row.clear();
+    row.extend_from_slice(sums);
+}
+
 /// Copy `rows[src]` over `rows[dst]` exactly, reusing `dst`'s heap buffer when
 /// it has one.
 pub(crate) fn copy_row_within(rows: &mut [SparseRow], dst: usize, src: usize) {
@@ -136,6 +179,48 @@ impl ElementAttributes {
             rows,
         });
         Ok(SparseFamilyKey(index))
+    }
+
+    /// Blend every family into `dst_slot` from weighted live slots. The
+    /// sums are formed before the row is written, so `dst_slot` may be a
+    /// source. No sources means no product, which empties the row.
+    pub(super) fn blend_sparse_families(&mut self, dst_slot: usize, sources: &[(f32, usize)]) {
+        for family in &mut self.sparse_families {
+            if dst_slot >= family.rows.len() {
+                continue;
+            }
+            let rows = &family.rows;
+            let sums = sum_sparse_rows(
+                sources.iter().filter_map(|&(weight, slot)| {
+                    rows.get(slot).map(|row| (weight, row.as_slice()))
+                }),
+                family.desc.policy,
+            );
+            write_sums(&mut family.rows[dst_slot], &sums);
+        }
+    }
+
+    /// [`blend_sparse_families`](Self::blend_sparse_families) over rows a
+    /// snapshot captured, one weight per captured slot.
+    pub(super) fn blend_sparse_families_from_snapshot(
+        &mut self,
+        dst_slot: usize,
+        captured: &[Vec<SparseRow>],
+        weights: &[f32],
+    ) {
+        for (family, rows) in self.sparse_families.iter_mut().zip(captured) {
+            if dst_slot >= family.rows.len() {
+                continue;
+            }
+            let sums = sum_sparse_rows(
+                weights
+                    .iter()
+                    .zip(rows)
+                    .map(|(&weight, row)| (weight, row.as_slice())),
+                family.desc.policy,
+            );
+            write_sums(&mut family.rows[dst_slot], &sums);
+        }
     }
 
     pub fn find_sparse_family(&self, key: &AttributeKey) -> Option<SparseFamilyKey> {
@@ -258,6 +343,45 @@ impl ElementAttributes {
             .binary_search_by_key(&member.index, |&(index, _)| index)
             .ok()?;
         Some(row.remove(position).1)
+    }
+}
+
+/// What one sparse family's rows occupy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SparseFamilyFootprint {
+    /// Element slots holding a row, live or vacant.
+    pub slots: usize,
+    /// Bytes of the per-slot rows themselves, inline entries included.
+    pub slot_bytes: usize,
+    /// Rows whose entries outgrew the inline capacity and live on the heap.
+    pub heap_rows: usize,
+    /// Heap bytes those rows reserve.
+    pub heap_bytes: usize,
+    /// Entries held across all rows.
+    pub entries: usize,
+}
+
+impl ElementAttributes {
+    /// The memory `family`'s rows occupy. Walks every slot, so it is for
+    /// reporting, not for hot paths.
+    pub fn sparse_family_footprint(
+        &self,
+        family: SparseFamilyKey,
+    ) -> Option<SparseFamilyFootprint> {
+        let family = self.sparse_families.get(family.as_usize())?;
+        let mut footprint = SparseFamilyFootprint {
+            slots: family.rows.len(),
+            slot_bytes: family.rows.len() * std::mem::size_of::<SparseRow>(),
+            ..SparseFamilyFootprint::default()
+        };
+        for row in &family.rows {
+            footprint.entries += row.len();
+            if row.spilled() {
+                footprint.heap_rows += 1;
+                footprint.heap_bytes += row.capacity() * std::mem::size_of::<(u32, f32)>();
+            }
+        }
+        Some(footprint)
     }
 }
 
@@ -627,29 +751,331 @@ mod tests {
         assert_eq!(attribs.sparse_row(family, source.as_usize()), &[(8, 0.8)]);
     }
 
-    #[test]
-    fn interpolation_leaves_sparse_rows_untouched() {
+    // ---- The summing policy (requirement 12) ----
+
+    /// A mesh with a dense `mask` layer and a `weights` family, one vertex per
+    /// row filled with its entries, and a last vertex as a populated
+    /// destination. Returns the row slots followed by the destination slot.
+    fn rows_mesh(
+        clamp: Option<f32>,
+        rows: &[&[(u32, f32)]],
+    ) -> (LoopMesh, ElementAttributeKey, SparseFamilyKey, Vec<usize>) {
         let mut mesh = LoopMesh::new();
         let mask = mesh
             .register_vertex_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
             .unwrap();
-        let family = weights_family(&mut mesh);
-        let source = mesh.create_vertex(Vec3::ZERO);
-        let target = mesh.create_vertex(Vec3::X);
+        let mut desc = SparseFamilyDesc::summing("weights");
+        if let Some(clamp) = clamp {
+            desc = desc.with_upper_clamp(clamp);
+        }
+        let family = mesh.register_vertex_sparse_family(desc).unwrap();
+        let mut slots = Vec::new();
+        for row in rows.iter().copied().chain([&[(7, 0.7)][..]]) {
+            let slot = mesh.create_vertex(Vec3::ZERO).as_usize();
+            fill(mesh.vertex_attribs_mut(), family, slot, row);
+            slots.push(slot);
+        }
+        (mesh, mask, family, slots)
+    }
+
+    /// Replace the row at `slot` with `entries`.
+    fn fill(
+        attribs: &mut ElementAttributes,
+        family: SparseFamilyKey,
+        slot: usize,
+        entries: &[(u32, f32)],
+    ) {
+        let held: Vec<u32> = attribs
+            .sparse_row(family, slot)
+            .iter()
+            .map(|&(index, _)| index)
+            .collect();
+        for index in held {
+            attribs.remove_sparse(SparseMember::new(family, index), slot);
+        }
+        for &(index, value) in entries {
+            assert!(attribs.set_sparse(SparseMember::new(family, index), slot, value));
+        }
+    }
+
+    fn bits(row: &[(u32, f32)]) -> Vec<(u32, u32)> {
+        row.iter()
+            .map(|&(index, value)| (index, value.to_bits()))
+            .collect()
+    }
+
+    /// Blend through a snapshot of the sources and through the live slots,
+    /// starting from the same destination, assert the two rows agree bit for
+    /// bit, and return the row.
+    fn blend(
+        attribs: &mut ElementAttributes,
+        family: SparseFamilyKey,
+        dst: usize,
+        sources: &[(f32, usize)],
+    ) -> Vec<(u32, f32)> {
+        let slots: Vec<usize> = sources.iter().map(|&(_, slot)| slot).collect();
+        let weights: Vec<f32> = sources.iter().map(|&(weight, _)| weight).collect();
+        let captured = attribs.snapshot_slots(&slots);
+        let before = attribs.snapshot_slots(&[dst]);
+        attribs.interpolate_from_snapshot(dst, &captured, &weights);
+        let from_snapshot = bits(attribs.sparse_row(family, dst));
+        attribs.restore_slot(dst, &before, 0);
+        attribs.interpolate_into(dst, sources);
+        let live = attribs.sparse_row(family, dst).to_vec();
+        assert_eq!(
+            bits(&live),
+            from_snapshot,
+            "the snapshot blend must match the live blend"
+        );
+        live
+    }
+
+    #[test]
+    fn summing_blend_uses_raw_weights_and_skips_zero_products() {
+        let (mut mesh, mask, family, slots) = rows_mesh(
+            None,
+            &[
+                &[(0, 0.6), (4, 0.0)],
+                &[(1, 0.6), (5, -0.0)],
+                &[(2, 1.0e-30)],
+                &[(3, 0.9)],
+            ],
+        );
         let attribs = mesh.vertex_attribs_mut();
-        populate(attribs, family, source.as_usize());
-        attribs.set_f32(mask, source.as_usize(), 1.0);
-        assert!(attribs.set_sparse(SparseMember::new(family, 8), target.as_usize(), 0.8));
+        for &slot in &slots[..4] {
+            attribs.set_f32(mask, slot, 0.6);
+        }
+        let dst = slots[4];
+        let sources = [
+            (0.5, slots[0]),
+            (0.25, slots[1]),
+            (1.0e-30, slots[2]),
+            (0.0, slots[3]),
+        ];
 
-        attribs.interpolate_into(target.as_usize(), &[(1.0, source.as_usize())]);
-        assert_eq!(attribs.get_f32(mask, target.as_usize()), Some(1.0));
-        assert_eq!(attribs.sparse_row(family, target.as_usize()), &[(8, 0.8)]);
+        let row = blend(attribs, family, dst, &sources);
 
-        let snapshot = attribs.snapshot_slots(&[source.as_usize()]);
-        attribs.set_f32(mask, target.as_usize(), 0.0);
-        attribs.interpolate_from_snapshot(target.as_usize(), &snapshot, &[1.0]);
-        assert_eq!(attribs.get_f32(mask, target.as_usize()), Some(1.0));
-        assert_eq!(attribs.sparse_row(family, target.as_usize()), &[(8, 0.8)]);
+        // Unnormalised: the weights total 0.75, and normalising would give 0.4
+        // and 0.2. The zero entries, the underflowing product and the
+        // zero-weight source all drop out, as does the destination's own entry.
+        assert_eq!(bits(&row), bits(&[(0, 0.6 * 0.5), (1, 0.6 * 0.25)]));
+        let dense = attribs.get_f32(mask, dst).unwrap();
+        assert!(
+            (dense - 0.6).abs() < 1.0e-6,
+            "the dense layer normalises: {dense}"
+        );
+    }
+
+    #[test]
+    fn summing_blend_sums_each_member_in_source_order() {
+        let (mut mesh, _, family, slots) = rows_mesh(
+            None,
+            &[
+                &[(0, 1.0), (1, 0.1)],
+                &[(0, 1.0e8), (1, 0.2), (2, 0.5)],
+                &[(0, -1.0e8), (1, 0.3), (2, -0.5)],
+            ],
+        );
+        let attribs = mesh.vertex_attribs_mut();
+        let sources = [(0.25, slots[0]), (0.5, slots[1]), (0.5, slots[2])];
+
+        let row = blend(attribs, family, slots[3], &sources);
+
+        let member_0 = (1.0_f32 * 0.25 + 1.0e8_f32 * 0.5) + -1.0e8_f32 * 0.5;
+        let member_0_reversed = (-1.0e8_f32 * 0.5 + 1.0e8_f32 * 0.5) + 1.0_f32 * 0.25;
+        assert_eq!(member_0, 0.0);
+        assert_ne!(
+            member_0, member_0_reversed,
+            "the witness must be order-sensitive"
+        );
+        let member_1 = (0.1_f32 * 0.25 + 0.2_f32 * 0.5) + 0.3_f32 * 0.5;
+        // Member 2 cancels to exactly zero and stays a member.
+        assert_eq!(bits(&row), bits(&[(0, member_0), (1, member_1), (2, 0.0)]));
+        assert_eq!(
+            attribs.get_sparse(SparseMember::new(family, 2), slots[3]),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn summing_blend_clamps_only_the_final_sum() {
+        let (mut mesh, _, family, slots) = rows_mesh(
+            Some(1.0),
+            &[
+                &[
+                    (0, 0.9),
+                    (1, 1.5),
+                    (2, -0.5),
+                    (3, 0.9),
+                    (4, f32::INFINITY),
+                    (5, f32::NAN),
+                ],
+                &[(0, 0.9), (3, 0.9)],
+                &[(3, -0.9)],
+            ],
+        );
+        let attribs = mesh.vertex_attribs_mut();
+        let dst = slots[3];
+
+        let row = blend(
+            attribs,
+            family,
+            dst,
+            &[(1.0, slots[0]), (1.0, slots[1]), (1.0, slots[2])],
+        );
+        // Member 3 would end at 0.1 if the running sum were clamped.
+        let member_3 = (0.9_f32 + 0.9) + -0.9;
+        assert_eq!(
+            bits(&row),
+            bits(&[
+                (0, 1.0),
+                (1, 1.0),
+                (2, -0.5),
+                (3, member_3),
+                (4, 1.0),
+                (5, f32::NAN),
+            ])
+        );
+
+        // The clamp reads the sum, not the stored entry.
+        let row = blend(attribs, family, dst, &[(0.2, slots[0])]);
+        assert_eq!(row[1], (1, 1.5_f32 * 0.2));
+    }
+
+    #[test]
+    fn summing_blend_with_no_surviving_product_empties_the_row() {
+        let (mut mesh, mask, family, slots) = rows_mesh(None, &[&[(0, 0.5)], &[(1, 0.0)]]);
+        let attribs = mesh.vertex_attribs_mut();
+        let dst = slots[2];
+        attribs.set_f32(mask, slots[0], 1.0);
+        attribs.set_f32(mask, slots[1], 1.0);
+        attribs.set_f32(mask, dst, 0.42);
+        let populated: &[(u32, f32)] = &[(7, 0.7)];
+
+        // Weights totalling zero: the dense summing layer is left untouched.
+        fill(attribs, family, dst, populated);
+        assert!(blend(attribs, family, dst, &[(0.0, slots[0]), (0.0, slots[1])]).is_empty());
+        assert_eq!(attribs.get_f32(mask, dst), Some(0.42));
+
+        // No sources at all: still a no-op for the dense layer.
+        fill(attribs, family, dst, populated);
+        assert!(blend(attribs, family, dst, &[]).is_empty());
+        assert_eq!(attribs.get_f32(mask, dst), Some(0.42));
+
+        // Sources holding only zero entries.
+        fill(attribs, family, dst, populated);
+        assert!(blend(attribs, family, dst, &[(1.0, slots[1])]).is_empty());
+
+        // Opposite weights still contribute products, which cancel to a member
+        // at zero.
+        fill(attribs, family, dst, populated);
+        let row = blend(attribs, family, dst, &[(1.0, slots[0]), (-1.0, slots[0])]);
+        assert_eq!(bits(&row), bits(&[(0, 0.0)]));
+    }
+
+    #[test]
+    fn summing_blend_reads_a_destination_source_before_writing() {
+        let (mut mesh, _, family, slots) =
+            rows_mesh(None, &[&[(0, 0.5), (1, 0.25)], &[(1, 0.5), (2, 1.0)]]);
+        let attribs = mesh.vertex_attribs_mut();
+        let dst = slots[0];
+
+        let row = blend(attribs, family, dst, &[(0.5, slots[1]), (0.5, dst)]);
+
+        let member_1 = 0.5_f32 * 0.5 + 0.25_f32 * 0.5;
+        assert_eq!(bits(&row), bits(&[(0, 0.25), (1, member_1), (2, 0.5)]));
+    }
+
+    // ---- No copy shortcuts (requirement 13) ----
+
+    #[test]
+    fn single_unit_weight_blend_drops_a_zero_entry_that_copy_keeps() {
+        let (mut mesh, mask, family, slots) = rows_mesh(None, &[&[(0, 0.0), (3, 0.3)], &[]]);
+        let attribs = mesh.vertex_attribs_mut();
+        let (source, copied, blended) = (slots[0], slots[1], slots[2]);
+        attribs.set_f32(mask, source, 0.3);
+
+        attribs.copy_into(copied, source);
+        assert_eq!(attribs.sparse_row(family, copied), &[(0, 0.0), (3, 0.3)]);
+
+        let row = blend(attribs, family, blended, &[(1.0, source)]);
+        assert_eq!(bits(&row), bits(&[(3, 0.3)]));
+        assert_eq!(attribs.get_f32(mask, blended), Some(0.3));
+    }
+
+    // ---- Cost (requirement 15) ----
+
+    /// The 40 bytes are a 64-bit layout: a pointer-sized length beside four
+    /// inline 8-byte entries.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sparse_row_slot_is_forty_bytes() {
+        assert_eq!(std::mem::size_of::<SparseRow>(), 40);
+
+        let (mesh, _, family, slots) = rows_mesh(
+            None,
+            &[
+                &[(0, 0.1), (1, 0.1), (2, 0.1), (3, 0.1)],
+                &[(0, 0.1), (1, 0.1), (2, 0.1), (3, 0.1), (4, 0.1), (5, 0.1)],
+            ],
+        );
+        let footprint = mesh
+            .vertex_attribs()
+            .sparse_family_footprint(family)
+            .unwrap();
+        assert_eq!(
+            footprint,
+            SparseFamilyFootprint {
+                slots: slots.len(),
+                slot_bytes: slots.len() * 40,
+                heap_rows: 1,
+                heap_bytes: 8 * 8,
+                entries: 11,
+            }
+        );
+    }
+
+    // ---- Export fingerprint ----
+
+    #[test]
+    fn fingerprint_tells_sparse_rows_apart_by_membership_and_family() {
+        let mut mesh = LoopMesh::new();
+        let first = weights_family(&mut mesh);
+        let second = mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::summing("second"))
+            .unwrap();
+        let slots: Vec<usize> = (0..6)
+            .map(|_| mesh.create_vertex(Vec3::ZERO).as_usize())
+            .collect();
+        let attribs = mesh.vertex_attribs_mut();
+        let fingerprint = |attribs: &ElementAttributes, slot: usize| {
+            let mut out = Vec::new();
+            attribs.write_fingerprint(slot, &mut out);
+            out
+        };
+
+        // A member at zero against a non-member.
+        fill(attribs, first, slots[0], &[(0, 0.0)]);
+        assert_ne!(
+            fingerprint(attribs, slots[0]),
+            fingerprint(attribs, slots[1])
+        );
+
+        // The same entries set in different orders.
+        fill(attribs, first, slots[2], &[(3, 0.3), (1, 0.1)]);
+        fill(attribs, first, slots[3], &[(1, 0.1), (3, 0.3)]);
+        assert_eq!(
+            fingerprint(attribs, slots[2]),
+            fingerprint(attribs, slots[3])
+        );
+
+        // One entry in the first family against the same entry in the second.
+        fill(attribs, first, slots[4], &[(2, 0.2)]);
+        fill(attribs, second, slots[5], &[(2, 0.2)]);
+        assert_ne!(
+            fingerprint(attribs, slots[4]),
+            fingerprint(attribs, slots[5])
+        );
     }
 
     #[test]

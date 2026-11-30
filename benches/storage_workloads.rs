@@ -13,7 +13,10 @@
 
 use criterion::{black_box, criterion_group, BatchSize, Criterion};
 use glam::Vec3;
-use loopmesh::loopmesh::{EdgeCreateFlags, FaceCreateFlags, LoopMesh, VertexKey};
+use loopmesh::loopmesh::{
+    EdgeCreateFlags, ElementKey, FaceCreateFlags, LoopMesh, SparseFamilyDesc, SparseMember,
+    VertexKey,
+};
 
 // Install the counting allocator if the feature is on. The bench targets
 // don't read it inline (they'd perturb timings); after `criterion_main!`
@@ -230,6 +233,7 @@ criterion_group!(
 // Custom main so we can report allocation counters after criterion's
 // default `criterion_main` would have returned.
 fn main() {
+    report_sparse_family_memory();
     let allocs_before = allocs_now();
     benches();
     Criterion::default().configure_from_args().final_summary();
@@ -255,4 +259,63 @@ fn allocs_now() -> Option<(usize, usize, usize)> {
 #[cfg(not(feature = "bench-allocs"))]
 fn allocs_now() -> Option<(usize, usize, usize)> {
     None
+}
+
+// ---- Sparse family memory ----
+//
+// Entries per vertex, by `vertex % 20`: 10% hold none, 20% one, 20% two, 20%
+// three, 15% four, 10% six and 5% eight, a mean of 2.8. The six- and
+// eight-entry rows are past the inline capacity of four.
+const INFLUENCES_BY_VERTEX_MOD_20: [usize; 20] =
+    [0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 6, 6, 8];
+
+// BMesh's deform-weight row: a 16-byte slot per vertex, plus 8 bytes per entry
+// in one separate allocation when the row is not empty.
+const BMESH_SLOT_BYTES: f64 = 16.0;
+const BMESH_ENTRY_BYTES: f64 = 8.0;
+
+fn report_sparse_family_memory() {
+    const VERTICES: usize = 10_000;
+    const MEMBERS: u32 = 64;
+    let mut mesh = LoopMesh::new();
+    let family = mesh
+        .register_vertex_sparse_family(SparseFamilyDesc::summing("deform").with_upper_clamp(1.0))
+        .unwrap();
+    let vertices: Vec<VertexKey> = (0..VERTICES)
+        .map(|index| mesh.create_vertex(Vec3::new(index as f32, 0.0, 0.0)))
+        .collect();
+    let attribs = mesh.vertex_attribs_mut();
+    let mut non_empty_rows = 0usize;
+    for (position, vertex) in vertices.iter().enumerate() {
+        let influences = INFLUENCES_BY_VERTEX_MOD_20[position % 20];
+        if influences > 0 {
+            non_empty_rows += 1;
+        }
+        for influence in 0..influences {
+            // 13 is odd, so the members of one row are distinct modulo 64.
+            let member = (position as u32 * 7 + influence as u32 * 13) % MEMBERS;
+            attribs.set_sparse(SparseMember::new(family, member), vertex.as_usize(), 0.1);
+        }
+    }
+    let footprint = attribs.sparse_family_footprint(family).unwrap();
+    let per_vertex = |value: usize| value as f64 / VERTICES as f64;
+    let loopmesh_bytes = per_vertex(footprint.slot_bytes + footprint.heap_bytes);
+    let mean_entries = per_vertex(footprint.entries);
+    let bmesh_bytes = BMESH_SLOT_BYTES + BMESH_ENTRY_BYTES * mean_entries;
+    eprintln!(
+        "[sparse-memory] {VERTICES} vertices, {mean_entries:.2} entries per vertex \
+         (distribution: 10% 0, 20% 1, 20% 2, 20% 3, 15% 4, 10% 6, 5% 8)"
+    );
+    eprintln!(
+        "  loopmesh: {loopmesh_bytes:.2} B/vertex ({:.2} slot + {:.2} heap), \
+         {:.3} allocations/vertex",
+        per_vertex(footprint.slot_bytes),
+        per_vertex(footprint.heap_bytes),
+        per_vertex(footprint.heap_rows),
+    );
+    eprintln!(
+        "  BMesh:    {bmesh_bytes:.2} B/vertex (16 slot + 8 per entry), \
+         {:.3} allocations/vertex",
+        per_vertex(non_empty_rows),
+    );
 }
