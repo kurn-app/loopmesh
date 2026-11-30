@@ -841,6 +841,33 @@ impl ElementAttributes {
         }
     }
 
+    pub fn get_u8(&self, attr: ElementAttributeKey, slot: usize) -> Option<u8> {
+        match self.attributes.get(attr.as_usize())?.storage {
+            AttributeStorage::U8(b) => self
+                .attributes_u8
+                .get(b)
+                .and_then(|v| v.get(slot).copied()),
+            _ => None,
+        }
+    }
+
+    pub fn set_u8(&mut self, attr: ElementAttributeKey, slot: usize, value: u8) -> bool {
+        let storage = match self.attributes.get(attr.as_usize()) {
+            Some(d) => d.storage,
+            None => return false,
+        };
+        match storage {
+            AttributeStorage::U8(b) => match self.attributes_u8.get_mut(b) {
+                Some(v) if slot < v.len() => {
+                    v[slot] = value;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Serialise every attribute's value at `slot` into `out` as a stable
     /// byte sequence. Used to dedup "logically identical" per-corner
     /// attribute tuples during GPU export (seam-split). The exact bytes
@@ -2339,6 +2366,42 @@ mod tests {
         let bogus = ElementAttributeKey(9999);
         assert!(!mesh.vertex_attribs_mut().set_i32(bogus, v0.as_usize(), 1));
         assert_eq!(mesh.vertex_attribs().get_i32(bogus, v0.as_usize()), None);
+    }
+
+    #[test]
+    fn u8_vertex_attrib_round_trips_and_rejects_mismatch() {
+        let mut mesh = LoopMesh::new();
+        let v0 = mesh.create_vertex(Vec3::ZERO);
+        let v1 = mesh.create_vertex(Vec3::X);
+
+        let flags = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric(
+                AttributeKey::custom("flags"),
+                AttrType::U8,
+            ))
+            .unwrap();
+        assert!(mesh.vertex_attribs_mut().set_u8(flags, v0.as_usize(), 3));
+        assert!(mesh.vertex_attribs_mut().set_u8(flags, v1.as_usize(), 250));
+        assert_eq!(mesh.vertex_attribs().get_u8(flags, v0.as_usize()), Some(3));
+        assert_eq!(mesh.vertex_attribs().get_u8(flags, v1.as_usize()), Some(250));
+
+        let weight = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric(
+                AttributeKey::custom("weight"),
+                AttrType::F32,
+            ))
+            .unwrap();
+        assert!(mesh.vertex_attribs_mut().set_f32(weight, v0.as_usize(), 0.5));
+        assert_eq!(mesh.vertex_attribs().get_u8(weight, v0.as_usize()), None);
+        assert!(!mesh.vertex_attribs_mut().set_u8(weight, v0.as_usize(), 9));
+        assert_eq!(
+            mesh.vertex_attribs().get_f32(weight, v0.as_usize()),
+            Some(0.5)
+        );
+
+        let out_of_range = 1_000_000;
+        assert_eq!(mesh.vertex_attribs().get_u8(flags, out_of_range), None);
+        assert!(!mesh.vertex_attribs_mut().set_u8(flags, out_of_range, 9));
     }
 
     // ---- Mint-time default-initialisation (BMESH.md §13 / §10) ----
