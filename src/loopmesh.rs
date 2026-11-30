@@ -91,16 +91,16 @@ pub use ops::{
     DissolveEdgesParams, DissolveEdgesResult, DissolveFacesOptions, DissolveFacesResult,
     DissolveLimitParams, DissolveLimitResult, DissolveVertsParams, DuplicateResult,
     EdgeloopFillParams, EdgeloopFillResult, EdgenetFillParams, EdgenetFillResult,
-    EdgenetPrepareResult, ExtrudeVertIndivResult, FaceStrengthMode, GeomKey, GridFillParams,
-    GridFillResult, HolesFillParams, HolesFillResult, InsetIndividualParams, InsetIndividualResult,
-    InsetRegionParams, InsetRegionResult, JoinTrianglesParams, JoinTrianglesResult, MirrorParams,
-    MirrorResult, MixedSeed, NgonMethod, OffsetEdgeLoopsResult, ProfileShape, QuadCornerType,
-    QuadMethod, RegionExtendOptions, RingInterp, RotateEdgesResult, RotateParams, ScaleParams,
-    SmoothFalloff, SmoothLaplacianParams, SmoothVertParams, SubdivideEdgeRingParams,
-    SubdivideEdgeRingResult, SubdivideGeom, SubdivideParams, SubdivideResult, SubdivideSlot,
-    SymmetrizeDirection, SymmetrizeResult, TransformParams, TranslateParams, TriangleFillParams,
-    TriangleFillResult, WireframeResult, DELIMIT_MATERIAL, DELIMIT_NORMAL, DELIMIT_SEAM,
-    DELIMIT_SHARP, DELIMIT_UV,
+    EdgenetPrepareResult, ExtrudeMixedResult, ExtrudeRegionParams, ExtrudeVertIndivResult,
+    FaceStrengthMode, GeomKey, GridFillParams, GridFillResult, HolesFillParams, HolesFillResult,
+    InsetIndividualParams, InsetIndividualResult, InsetRegionParams, InsetRegionResult,
+    JoinTrianglesParams, JoinTrianglesResult, MirrorParams, MirrorResult, MixedSeed, NgonMethod,
+    OffsetEdgeLoopsResult, ProfileShape, QuadCornerType, QuadMethod, RegionExtendOptions,
+    RingInterp, RotateEdgesResult, RotateParams, ScaleParams, SmoothFalloff, SmoothLaplacianParams,
+    SmoothVertParams, SubdivideEdgeRingParams, SubdivideEdgeRingResult, SubdivideGeom,
+    SubdivideParams, SubdivideResult, SubdivideSlot, SymmetrizeDirection, SymmetrizeResult,
+    TransformParams, TranslateParams, TriangleFillParams, TriangleFillResult, WireframeResult,
+    DELIMIT_MATERIAL, DELIMIT_NORMAL, DELIMIT_SEAM, DELIMIT_SHARP, DELIMIT_UV,
 };
 
 // Shared fixtures for the per-operator unit tests that live in the `euler`,
@@ -505,10 +505,11 @@ pub struct ExtrudeResult {
     /// is one wall per boundary edge; on a non-manifold mesh it can be
     /// more.
     pub wall_faces: Vec<FaceKey>,
-    /// Freshly-built duplicate cap faces, one per input face. Populated only
-    /// in the `use_keep_orig` path (EXTRUDE.md §3.2 shell semantics), where
-    /// the duplicate cap is genuinely new geometry alongside the kept
-    /// original. Empty in the default path, where the original face is
+    /// Freshly-built duplicate cap faces, one per input face. Populated
+    /// whenever the originals are kept: under `use_keep_orig` (EXTRUDE.md
+    /// §3.2 shell semantics) and for a surround-free input without it
+    /// (§3.2.1), where the duplicate cap is new geometry beside the kept
+    /// original. Empty when the delete path runs, where the original face is
     /// re-anchored to *become* the cap and so is not new geometry.
     pub cap_faces: Vec<FaceKey>,
 }

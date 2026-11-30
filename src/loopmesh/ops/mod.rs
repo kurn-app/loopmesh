@@ -110,7 +110,7 @@ pub use duplicate::{DuplicateResult, GeomKey};
 pub use edgeloop_fill::{EdgeloopFillParams, EdgeloopFillResult};
 pub use edgenet_fill::{EdgenetFillParams, EdgenetFillResult};
 pub use edgenet_prepare::EdgenetPrepareResult;
-pub use extrude_mixed::ExtrudeMixedResult;
+pub use extrude_mixed::{ExtrudeMixedResult, ExtrudeRegionParams};
 pub use extrude_vert_indiv::ExtrudeVertIndivResult;
 pub use face_attribute_fill::FaceAttributeFillResult;
 pub use face_poke::{CenterMode, PokeResult};

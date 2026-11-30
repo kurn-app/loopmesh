@@ -2,7 +2,7 @@ use smallvec::SmallVec;
 
 use crate::loopmesh::*;
 
-/// Output of [`LoopMesh::extrude_region_mixed`]. A mixed-input extrude routes
+/// Output of [`LoopMesh::extrude_region_geom`]. A mixed-input extrude routes
 /// each input element by its kind (EXTRUDE.md §1/§2), so its output is the
 /// union of the three per-kind sub-operator results: the region/face pass, the
 /// edge-only pass for genuinely loose input edges, and the per-vertex pass for
@@ -22,14 +22,118 @@ pub struct ExtrudeMixedResult {
     pub side_edges: Vec<EdgeKey>,
     /// Newly-created wall quad faces from the face pass and the edge-only pass.
     pub wall_faces: Vec<FaceKey>,
-    /// Duplicate cap faces (populated only under `use_keep_orig`).
+    /// Duplicate cap faces, populated whenever the region pass keeps its
+    /// originals (`use_keep_orig`, or a surround-free input, §3.2.1).
     pub cap_faces: Vec<FaceKey>,
     /// Fresh wire edges joining each isolated input vert to its duplicate
     /// (§3.5). Empty when the input named no isolated verts.
     pub wire_edges: Vec<EdgeKey>,
 }
 
+impl ExtrudeMixedResult {
+    fn from_region(region: ExtrudeResult) -> Self {
+        Self {
+            vert_map: region.vert_map,
+            edge_map: region.edge_map,
+            side_edges: region.side_edges,
+            wall_faces: region.wall_faces,
+            cap_faces: region.cap_faces,
+            wire_edges: Vec::new(),
+        }
+    }
+
+    /// The faces-only view, for wrappers that name no edges or verts and so
+    /// can never produce a wire edge.
+    pub(super) fn into_region_result(self) -> ExtrudeResult {
+        debug_assert!(self.wire_edges.is_empty());
+        ExtrudeResult {
+            vert_map: self.vert_map,
+            edge_map: self.edge_map,
+            side_edges: self.side_edges,
+            wall_faces: self.wall_faces,
+            cap_faces: self.cap_faces,
+        }
+    }
+}
+
+/// The whole slot set of region extrude (EXTRUDE.md §1) for
+/// [`LoopMesh::extrude_region_geom`], bar the selection-history bookkeeping.
+///
+/// `Default` is the plain call: no input, nothing excluded, every flag clear.
+/// Fill the `geom` slices and set flags with struct-update syntax; every
+/// combination is accepted.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtrudeRegionParams<'a> {
+    /// Faces of `geom`. Routed to the region pass, which also owns each
+    /// face's edges and verts (§2).
+    pub faces: &'a [FaceKey],
+    /// Edges of `geom`. An edge on a named face is owned by the region pass;
+    /// any other gets its own wall from the edge-only pass (§8.3, §10).
+    pub edges: &'a [EdgeKey],
+    /// Verts of `geom`. A vert on no named face and no routed edge is linked
+    /// to its duplicate by a wire edge (§3.5); any other is already covered.
+    pub verts: &'a [VertexKey],
+    /// Edges that get no wall (§4.6). A routed wire edge in this set also has
+    /// its duplicate killed (§8.3); an interior region edge is a no-op (§8.9).
+    pub edges_exclude: &'a [EdgeKey],
+    /// Keep the original faces beside a fresh duplicate cap (§3.2, §6).
+    pub use_keep_orig: bool,
+    /// Reverse every wall's winding (§4.2, §5).
+    pub use_normal_flip: bool,
+    /// Take each wall's winding cue from the original edge's radial entry
+    /// loop as it stands when the wall is built, after the delete pass and
+    /// the kept-original flip, instead of from the duplicate cap's loop; an
+    /// original edge left with no loop gives a fixed reversed cue (§5, §5.1).
+    ///
+    /// loopmesh does not read it that way yet: the region pass reads the first
+    /// unselected face's loop on the edge, captured before any deletion or
+    /// flip, and falls back to the duplicate cap's cue when there is none.
+    /// The two agree on a consistently wound surround but not on deleted
+    /// mesh-boundary edges or kept, unflipped inputs (§5.2), until
+    /// `parity#extrude-region-bmesh-order-alignment` lands.
+    pub use_normal_from_adjacent: bool,
+    /// Absorb each wall whose original edge's lone other face is
+    /// perpendicular to the average cap normal, then collapse the stranded
+    /// edge-pair verts (§7).
+    pub use_dissolve_ortho_edges: bool,
+    /// Leave kept originals unflipped (§6.1).
+    pub skip_input_flip: bool,
+}
+
 impl LoopMesh {
+    /// Region extrude over a mixed `geom` set with every slot of EXTRUDE.md
+    /// §1 exposed at once.
+    ///
+    /// Faces go to the region pass, directly named edges off those faces to
+    /// the edge-only pass, and directly named verts off both to the per-vertex
+    /// pass, sharing a duplicate at any vert two kinds reach (§2, §8.4); see
+    /// [`extrude_region_mixed`](Self::extrude_region_mixed) for the routing.
+    /// `use_keep_orig`, `use_normal_from_adjacent` and `skip_input_flip` act on
+    /// the region pass, `use_normal_flip` and `edges_exclude` on both wall
+    /// passes, and `use_dissolve_ortho_edges` on every wall built (§7).
+    ///
+    /// A call naming no edges and no verts runs the region pass alone, without
+    /// building the routing tables; its result then has no wire edges and
+    /// equals the faces-only wrappers' [`ExtrudeResult`] field for field.
+    pub fn extrude_region_geom(&mut self, params: &ExtrudeRegionParams<'_>) -> ExtrudeMixedResult {
+        let out = if params.edges.is_empty() && params.verts.is_empty() {
+            ExtrudeMixedResult::from_region(self.extrude_region_impl(params))
+        } else {
+            self.extrude_region_routed(params)
+        };
+        if params.use_dissolve_ortho_edges {
+            // Kept originals come back with their duplicate caps listed; the
+            // delete path re-anchors each input face into its own cap.
+            let caps = if out.cap_faces.is_empty() {
+                params.faces
+            } else {
+                out.cap_faces.as_slice()
+            };
+            self.dissolve_ortho_walls(caps, &out);
+        }
+        out
+    }
+
     /// Extrude a **mixed selection** of faces, edges, and verts in one call,
     /// routing each element by its kind (EXTRUDE.md §1, §2).
     ///
@@ -45,8 +149,8 @@ impl LoopMesh {
     ///
     /// Routing after that closure:
     ///
-    /// - **Faces** → the region pass ([`extrude_region`](Self::extrude_region)),
-    ///   which lifts the selected patch, walls its open boundary, and (here)
+    /// - **Faces** → the region pass (as in
+    ///   [`extrude_region_exclude`](Self::extrude_region_exclude)), which lifts the selected patch, walls its open boundary, and (here)
     ///   already covers every edge and vert implied by those faces.
     /// - **Edges named directly that are not on any input face** → the
     ///   edge-only pass ([`extrude_edge_only`](Self::extrude_edge_only)): each
@@ -69,35 +173,20 @@ impl LoopMesh {
         edges: &[EdgeKey],
         verts: &[VertexKey],
     ) -> ExtrudeMixedResult {
-        self.extrude_region_mixed_ex(faces, edges, verts, false, false)
-    }
-
-    /// [`extrude_region_mixed`](Self::extrude_region_mixed) with the
-    /// `use_keep_orig` and `use_normal_flip` flags exposed. The flags apply to
-    /// the face/region pass exactly as in
-    /// [`extrude_region_exclude`](Self::extrude_region_exclude); the edge-only
-    /// and per-vertex passes honour `use_normal_flip` (edge walls) and are
-    /// otherwise unaffected (neither has an interior to keep).
-    pub fn extrude_region_mixed_ex(
-        &mut self,
-        faces: &[FaceKey],
-        edges: &[EdgeKey],
-        verts: &[VertexKey],
-        use_keep_orig: bool,
-        use_normal_flip: bool,
-    ) -> ExtrudeMixedResult {
-        self.extrude_region_mixed_ex_exclude(
+        self.extrude_region_geom(&ExtrudeRegionParams {
             faces,
             edges,
             verts,
-            &[],
-            use_keep_orig,
-            use_normal_flip,
-        )
+            ..Default::default()
+        })
     }
 
-    /// [`extrude_region_mixed_ex`](Self::extrude_region_mixed_ex) with an
-    /// `edges_exclude` set (EXTRUDE.md §4.6 / §8.3).
+    /// [`extrude_region_mixed`](Self::extrude_region_mixed) with
+    /// `edges_exclude`, `use_keep_orig` and `use_normal_flip` (EXTRUDE.md §4.6
+    /// / §8.3). The flags apply to the face/region pass exactly as in
+    /// [`extrude_region_exclude`](Self::extrude_region_exclude); the edge-only
+    /// pass honours `use_normal_flip`, and neither it nor the per-vertex pass
+    /// has an interior to keep.
     ///
     /// An edge in `edges_exclude` gets no side wall built between its original
     /// and its duplicate. For a **wire** excluded edge — one routed to the
@@ -111,8 +200,8 @@ impl LoopMesh {
     /// duplicate pair and merely skips the wall.
     ///
     /// An excluded edge that belongs to an input face's boundary is owned by
-    /// the region pass; the exclusion is forwarded there as a wall-suppression
-    /// (`extrude_region_exclude`), so a boundary edge of the lifted region gets
+    /// the region pass; the exclusion is forwarded there as a wall-suppression,
+    /// so a boundary edge of the lifted region gets
     /// no wall. An excluded edge naming an interior region edge is a silent
     /// no-op (§8.9). An excluded edge that is *not* wire and *not* on an input
     /// face (a face-bounded loose edge routed to the edge-only pass) keeps its
@@ -126,6 +215,28 @@ impl LoopMesh {
         use_keep_orig: bool,
         use_normal_flip: bool,
     ) -> ExtrudeMixedResult {
+        self.extrude_region_geom(&ExtrudeRegionParams {
+            faces,
+            edges,
+            verts,
+            edges_exclude,
+            use_keep_orig,
+            use_normal_flip,
+            ..Default::default()
+        })
+    }
+
+    /// Mixed routing for [`extrude_region_geom`](Self::extrude_region_geom)
+    /// once `geom` names an edge or a vert.
+    fn extrude_region_routed(&mut self, params: &ExtrudeRegionParams<'_>) -> ExtrudeMixedResult {
+        let ExtrudeRegionParams {
+            faces,
+            edges,
+            verts,
+            edges_exclude,
+            use_normal_flip,
+            ..
+        } = *params;
         let vert_watermark = self.vertices.key_watermark();
         let edge_watermark = self.edges.key_watermark();
 
@@ -207,8 +318,10 @@ impl LoopMesh {
         let mut ledger = ExtrudeVertDupLedger::new(vert_watermark);
 
         if !faces.is_empty() {
-            let region =
-                self.extrude_region_exclude(faces, &face_excluded, use_keep_orig, use_normal_flip);
+            let region = self.extrude_region_impl(&ExtrudeRegionParams {
+                edges_exclude: &face_excluded,
+                ..*params
+            });
             // Seed the ledger from the region result: each duplicated source
             // vert, plus the vertical edge the region lifted at it (if any —
             // an interior region vert has no wall and thus no vertical edge,
@@ -227,6 +340,13 @@ impl LoopMesh {
             out.cap_faces.extend(region.cap_faces);
         }
 
+        // The edge-only pass needs no `use_normal_from_adjacent`: its cue is
+        // already §5's adjacent arm for every routed edge (the entry loop on a
+        // faced edge, the fixed reversed cue on a wire edge, §10). With the
+        // flag clear §8.3 gives a named wire edge the unreversed cue instead,
+        // which this pass does not yet follow; that is part of
+        // `parity#extrude-region-bmesh-order-alignment`. Nor does the pass see
+        // `use_keep_orig` or `skip_input_flip`, which only touch input faces.
         if !routed_edges.is_empty() {
             let edge_res = self.extrude_edge_only_seeded_exclude(
                 &routed_edges,
