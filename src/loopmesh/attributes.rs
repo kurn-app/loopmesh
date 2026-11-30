@@ -1,5 +1,8 @@
 use super::*;
 
+mod sparse;
+pub use sparse::*;
+
 /// Where an attribute's per-element values live inside [`ElementAttributes`].
 /// Indexes into one of the typed buckets; the `Slab<ElementAttributeDesc>`
 /// remembers which. One variant per [`AttrType`].
@@ -261,6 +264,7 @@ pub struct ElementAttributes {
     attributes_vec4: Vec<Vec<[f32; 4]>>,
     attributes_vec4u8: Vec<Vec<[u8; 4]>>,
     attributes_string: Vec<Vec<Option<String>>>,
+    sparse_families: Vec<SparseFamily>,
 }
 
 impl ElementAttributes {
@@ -275,8 +279,8 @@ impl ElementAttributes {
     /// hold the dead element's values. Callers that mean to inherit data write it
     /// explicitly after the mint, so the reset never destroys wanted state.
     ///
-    /// Cost is O(the layer slab's capacity on this domain); zero-layer domains
-    /// return without touching memory.
+    /// Cost is O(the layer slab's capacity + the sparse families on this
+    /// domain); a domain with neither returns without touching memory.
     ///
     /// Argument order matches `OpFlagPool`'s `mint_*_slot`: the two are called
     /// back-to-back at every creation site with the same pair, and a
@@ -289,7 +293,7 @@ impl ElementAttributes {
             "mint_slot: slot {slot} is not below the post-creation key watermark \
              {key_watermark} (arguments transposed?)"
         );
-        if self.attributes.is_empty() {
+        if self.is_empty() {
             return;
         }
         self.grow_all(key_watermark);
@@ -337,6 +341,9 @@ impl ElementAttributes {
         for v in &mut self.attributes_string {
             v.resize(key_watermark, None);
         }
+        for family in &mut self.sparse_families {
+            family.rows.resize_with(key_watermark, SparseRow::new);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -352,6 +359,7 @@ impl ElementAttributes {
         self.attributes_vec4.clear();
         self.attributes_vec4u8.clear();
         self.attributes_string.clear();
+        self.sparse_families.clear();
     }
 
     /// Reserve a new attribute slot in the matching typed bucket and
@@ -452,12 +460,12 @@ impl ElementAttributes {
             .map(|(i, d)| (ElementAttributeKey(i as u32), d))
     }
 
-    /// True if no attributes have been registered on this domain. Used by
-    /// mid-level ops to skip the snapshot+interp work when no per-element
-    /// attribute layers exist (the common case for the mesh-without-attribs
-    /// workflow).
+    /// True if no dense layer and no sparse family has been registered on
+    /// this domain. Used by mid-level ops to skip the snapshot+interp work
+    /// when no per-element attribute data exists (the common case for the
+    /// mesh-without-attribs workflow).
     pub fn is_empty(&self) -> bool {
-        self.attributes.is_empty()
+        self.attributes.is_empty() && self.sparse_families.is_empty()
     }
 
     // ---- Typed per-slot accessors. The element-slab key supplies the slot
@@ -913,6 +921,17 @@ impl ElementAttributes {
                 }
             }
         }
+        // A row is one value: membership counts, so `Some(0.0)` and `None`
+        // must fingerprint apart. Rows are sorted, so equal rows give equal
+        // bytes, and the length prefix keeps adjacent families apart.
+        for family in &self.sparse_families {
+            let row = family.rows.get(slot).map_or(&[][..], |row| row.as_slice());
+            out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+            for &(index, value) in row {
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
     }
 
     /// **The** equality predicate of the blendable class (`BEVEL.md` §6.6.1.4.0(b),
@@ -1066,7 +1085,21 @@ impl ElementAttributes {
             };
             layers.push((desc.storage, desc.interp, values));
         }
-        SlotSnapshot { layers }
+        let sparse_rows = self
+            .sparse_families
+            .iter()
+            .map(|family| {
+                slots
+                    .iter()
+                    .map(|&slot| family.rows.get(slot).cloned().unwrap_or_default())
+                    .collect()
+            })
+            .collect();
+        SlotSnapshot {
+            layers,
+            sparse_rows,
+            slot_count: slots.len(),
+        }
     }
 
     /// Blend a [`SlotSnapshot`]'s captured corners into `dst_slot` by
@@ -1099,8 +1132,8 @@ impl ElementAttributes {
     /// Write a [`SlotSnapshot`]'s captured slot `index` verbatim onto
     /// `dst_slot`: the 1:1 [`copy_into`](Self::copy_into) with a **detached**
     /// source, so it outlives the element it was captured from. Every layer is
-    /// written, [`NoInterp`](InterpPolicy::NoInterp) included — this is a block
-    /// copy, not a blend.
+    /// written, [`NoInterp`](InterpPolicy::NoInterp) included, and every sparse
+    /// family's row is duplicated exactly — this is a block copy, not a blend.
     ///
     /// The primitive a *rebuild* needs: an op that kills an element and
     /// re-creates it over a new cycle must capture the block **before** the kill,
@@ -1156,12 +1189,19 @@ impl ElementAttributes {
                 ),
             }
         }
+        for (family, captured) in self.sparse_families.iter_mut().zip(&snapshot.sparse_rows) {
+            if let (Some(row), Some(source)) = (family.rows.get_mut(dst_slot), captured.get(index))
+            {
+                row.clone_from(source);
+            }
+        }
     }
 
     /// 1:1 attribute copy: every attribute's `dst_slot` receives `src_slot`'s
-    /// value. Useful for ops that duplicate an element without blending
-    /// (e.g. `euler_vert_separate`, `face_split` inheriting the source
-    /// face's attribute values).
+    /// value, and every sparse family's row is duplicated exactly. Useful for
+    /// ops that duplicate an element without blending (e.g.
+    /// `euler_vert_separate`, `face_split` inheriting the source face's
+    /// attribute values).
     pub fn copy_into(&mut self, dst_slot: usize, src_slot: usize) {
         if dst_slot == src_slot {
             return;
@@ -1171,6 +1211,9 @@ impl ElementAttributes {
 
         for storage in plan {
             apply_copy(self, dst_slot, src_slot, storage);
+        }
+        for family in &mut self.sparse_families {
+            copy_row_within(&mut family.rows, dst_slot, src_slot);
         }
     }
 
@@ -1228,6 +1271,12 @@ impl ElementAttributes {
     /// [`apply_remap_from`](Self::apply_remap_from). The same-mesh path is the
     /// degenerate plan where every layer matches itself — i.e. the verbatim
     /// copy of §4.
+    ///
+    /// Sparse families pair the same way, by name and value type, as
+    /// [`SparseCopy`](RemapStep::SparseCopy) or
+    /// [`SparseEmpty`](RemapStep::SparseEmpty). Member indices are carried
+    /// as they are, whatever the destination's name table says they mean,
+    /// and the plan never registers a family or a name in the destination.
     pub(crate) fn build_remap_from(&self, src: &ElementAttributes) -> RemapPlan {
         let mut plan = RemapPlan::new();
         for (_, dst_desc) in self.iter_descriptors() {
@@ -1243,6 +1292,19 @@ impl ElementAttributes {
                     dst: dst_desc.storage,
                 }),
             }
+        }
+        for (dst_family, dst_sparse) in self.sparse_families.iter().enumerate() {
+            let matched = src.sparse_families.iter().position(|src_sparse| {
+                src_sparse.desc.ty == dst_sparse.desc.ty
+                    && src_sparse.desc.key == dst_sparse.desc.key
+            });
+            plan.push(match matched {
+                Some(src_family) => RemapStep::SparseCopy {
+                    dst: dst_family,
+                    src: src_family,
+                },
+                None => RemapStep::SparseEmpty { dst: dst_family },
+            });
         }
         plan
     }
@@ -1271,6 +1333,31 @@ impl ElementAttributes {
                     apply_copy_cross(self, dst, dst_slot, src, src_storage, src_slot);
                 }
                 RemapStep::SetDefault { dst } => set_storage_default(self, dst, dst_slot),
+                RemapStep::SparseCopy {
+                    dst,
+                    src: src_family,
+                } => {
+                    let source = src
+                        .sparse_families
+                        .get(src_family)
+                        .and_then(|family| family.rows.get(src_slot));
+                    let destination = self
+                        .sparse_families
+                        .get_mut(dst)
+                        .and_then(|family| family.rows.get_mut(dst_slot));
+                    if let (Some(destination), Some(source)) = (destination, source) {
+                        destination.clone_from(source);
+                    }
+                }
+                RemapStep::SparseEmpty { dst } => {
+                    if let Some(row) = self
+                        .sparse_families
+                        .get_mut(dst)
+                        .and_then(|family| family.rows.get_mut(dst_slot))
+                    {
+                        row.clear();
+                    }
+                }
             }
         }
     }
@@ -1292,6 +1379,11 @@ impl ElementAttributes {
                 continue;
             };
             set_storage_default(self, storage, slot);
+        }
+        for family in &mut self.sparse_families {
+            if let Some(row) = family.rows.get_mut(slot) {
+                row.clear();
+            }
         }
     }
 }
@@ -1388,18 +1480,25 @@ fn set_storage_default(attrs: &mut ElementAttributes, storage: AttributeStorage,
 /// captured from.
 pub(crate) struct SlotSnapshot {
     layers: Vec<(AttributeStorage, InterpPolicy, SnapshotValues)>,
+    /// Per sparse family, in domain order: the captured slots' rows.
+    sparse_rows: Vec<Vec<SparseRow>>,
+    slot_count: usize,
 }
 
 impl SlotSnapshot {
     /// A snapshot of a domain that carries no layers: every read of it is a no-op,
     /// so a caller with nothing to blend can skip both the slot list and the gather.
     pub(crate) fn empty() -> Self {
-        Self { layers: Vec::new() }
+        Self {
+            layers: Vec::new(),
+            sparse_rows: Vec::new(),
+            slot_count: 0,
+        }
     }
 
     /// Number of captured slots (snapshot corners).
     pub(crate) fn len(&self) -> usize {
-        self.layers.first().map_or(0, |(_, _, v)| v.len())
+        self.slot_count
     }
 
     #[allow(dead_code)]
@@ -1420,24 +1519,6 @@ enum SnapshotValues {
     Vec4(Vec<[f32; 4]>),
     Vec4U8(Vec<[u8; 4]>),
     String(Vec<Option<String>>),
-}
-
-impl SnapshotValues {
-    fn len(&self) -> usize {
-        match self {
-            SnapshotValues::Bool(v) => v.len(),
-            SnapshotValues::U8(v) => v.len(),
-            SnapshotValues::I32(v) => v.len(),
-            SnapshotValues::U32(v) => v.len(),
-            SnapshotValues::F32(v) => v.len(),
-            SnapshotValues::F64(v) => v.len(),
-            SnapshotValues::Vec2(v) => v.len(),
-            SnapshotValues::Vec3(v) => v.len(),
-            SnapshotValues::Vec4(v) => v.len(),
-            SnapshotValues::Vec4U8(v) => v.len(),
-            SnapshotValues::String(v) => v.len(),
-        }
-    }
 }
 
 /// Write one captured value into a bucket slot, tolerating a missing bucket or
@@ -1918,11 +1999,16 @@ pub(crate) enum RemapStep {
     },
     /// Destination-only layer: stamp the layer type's default onto `dst`.
     SetDefault { dst: AttributeStorage },
+    /// Sparse family matched by name and value type: copy the row, member
+    /// indices unchanged. `dst` and `src` index each side's families.
+    SparseCopy { dst: usize, src: usize },
+    /// Destination-only sparse family: the clone's row is emptied.
+    SparseEmpty { dst: usize },
 }
 
 /// A destination-driven customdata remap plan (DUPLICATE.md §8.5.2): one
-/// [`RemapStep`] per destination layer, built once per domain and replayed per
-/// cloned element across two meshes.
+/// [`RemapStep`] per destination layer and per destination sparse family,
+/// built once per domain and replayed per cloned element across two meshes.
 pub(crate) type RemapPlan = Vec<RemapStep>;
 
 /// Cross-layout single-layer copy (DUPLICATE.md §8.5.2): copy the value at

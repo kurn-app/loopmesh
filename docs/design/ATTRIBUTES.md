@@ -81,9 +81,9 @@ Out of scope:
 
 ## Current Design
 
-The dense layers and their policies (requirements 1 to 6) are built and described as they are. The
-remaining requirements describe settled design that the code does not have yet; the status map
-records which are met.
+The dense layers and their policies (requirements 1 to 6) are built and described as they are. Sparse
+families are built as far as their storage, member interface and copy paths go; their blend is not.
+The status map records which requirements are met.
 
 ### Dense layers
 
@@ -138,6 +138,14 @@ one merge into several. A different policy means a different family.
 A domain's sparse families sit beside its dense buckets in `ElementAttributes`. Minting, copying,
 blending, snapshotting and cross-mesh copy visit each family once, alongside the dense layers, so
 operators never need to know a layer is sparse (requirement 11).
+
+A family is registered on one domain from a descriptor that gives its name, value type and policy.
+Family names are unique among one domain's families: registering a second family under a name a
+family already holds is an error. The families' names are a namespace separate from the dense
+layers', so a family and a dense layer may share a name; cross-mesh copy pairs the two kinds
+separately, and only a duplicate within one kind would make its pairing ambiguous. Dense
+registration does not deduplicate names. The deform preset overrides the rule for itself:
+registering it again returns the existing family (requirement 14).
 
 #### Optional values
 
