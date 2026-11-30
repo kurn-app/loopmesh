@@ -277,7 +277,23 @@ fn adj_grid_cap_winds_against_an_inward_wound_shell() {
 /// The cube with **one** face — the `z = −1` front — wound backwards, the rest left
 /// alone: an inconsistently wound input (BEVEL.md §7.8), and the smallest mesh on which
 /// a cap's rim edges genuinely disagree about which way the cap should run.
+///
+/// The reversed face is attached **first**, so a later neighbour displaces it from the
+/// radial entry of each of its four edges (RADIAL_EDGE_STRUCTURE.md §6.5): every mis-wound
+/// edge reads its §8.5.1 fold sign off the clean face.
 fn mesh_add_cube_with_front_inverted(mesh: &mut LoopMesh) {
+    add_cube_with_front_inverted(mesh, false);
+}
+
+/// [`mesh_add_cube_with_front_inverted`]'s attachment-order twin: the same positions and
+/// the same six face cycles, with the reversed front attached **last**, so it is the
+/// radial entry of all four of its own edges and every mis-wound edge reads its §8.5.1 fold
+/// sign off the dissenting face.
+fn mesh_add_cube_with_front_inverted_attached_last(mesh: &mut LoopMesh) {
+    add_cube_with_front_inverted(mesh, true);
+}
+
+fn add_cube_with_front_inverted(mesh: &mut LoopMesh, reversed_face_attached_last: bool) {
     let coords = [
         Vec3::new(1.0, -1.0, -1.0),
         Vec3::new(-1.0, -1.0, -1.0),
@@ -289,14 +305,18 @@ fn mesh_add_cube_with_front_inverted(mesh: &mut LoopMesh) {
         Vec3::new(1.0, 1.0, 1.0),
     ];
     let verts: Vec<VertexKey> = coords.iter().map(|&c| mesh.create_vertex(c)).collect();
-    for ring in [
+    let mut rings = [
         [3usize, 2, 1, 0],
         [1, 5, 6, 2],
         [5, 4, 7, 6],
         [4, 0, 3, 7],
         [3, 2, 6, 7],
         [0, 4, 5, 1],
-    ] {
+    ];
+    if reversed_face_attached_last {
+        rings.rotate_left(1);
+    }
+    for ring in rings {
         let face: Vec<VertexKey> = ring.iter().map(|&i| verts[i]).collect();
         mesh.face_create_verts(&face, FaceCreateFlags::NONE);
     }
@@ -313,9 +333,10 @@ fn mesh_add_cube_with_front_inverted(mesh: &mut LoopMesh) {
 /// one whole chain's worth (`segments` edges). A minority choice would leave twice that.
 ///
 /// **The profile loop sweeps `r`, not the dispatch.** This corner reaches the *general*
-/// grid at every one of these profiles, the square-in sentinel included: §8.5.1's band
-/// refuses a junction with a dissenting face, so `r = 0` lands on (f.4b) rather than on
-/// (f.4a)'s weld (`adj_square_in_weld_declines_at_a_miswound_junction`). What the loop does
+/// grid at every one of these profiles, the square-in sentinel included: the inverted face
+/// is attached first, so its edges read their §8.5.1 fold signs off the clean faces and the
+/// band refuses, landing `r = 0` on (f.4b) rather than on (f.4a)'s weld
+/// (`adj_square_in_weld_declines_at_a_miswound_junction`). What the loop does
 /// vary is the fill — the §8.5.3 pinwheel at `segments = 2` and the subdivided grid above
 /// it — and [`LoopMesh::debug_assert_rim_agrees_within_each_sector`] is live throughout.
 /// Everywhere else in the suite that guard holds trivially, on winding-consistent input;
@@ -410,11 +431,16 @@ fn adj_cap_winding_takes_the_majority_on_an_inconsistently_wound_input() {
     }
 }
 
-/// Bevel the three spokes of one corner of the front-inverted cube at the square-in
-/// sentinel, and report the shell's face count and its cap.
-fn miswound_cube_corner_square_in(corner: Vec3, segments: u32) -> (usize, usize) {
+/// Bevel the three spokes of one corner of a front-inverted cube (`build`, either
+/// attachment order) at the square-in sentinel, and report the shell's face count and its
+/// cap.
+fn miswound_cube_corner_square_in(
+    build: fn(&mut LoopMesh),
+    corner: Vec3,
+    segments: u32,
+) -> (usize, usize) {
     let mut mesh = LoopMesh::new();
-    mesh_add_cube_with_front_inverted(&mut mesh);
+    build(&mut mesh);
     let vertex = vert_at(&mesh, corner);
     let geom: Vec<GeomKey> = mesh
         .vert_edge_keys(vertex)
@@ -453,13 +479,16 @@ fn miswound_cube_corner_square_in(corner: Vec3, segments: u32) -> (usize, usize)
 }
 
 /// BEVEL.md §8.5.5.5(f.1) step 3 admits a corner only where §8.5.1's tri-corner test
-/// *fires*, and that test's dihedral band is a **signed** sum — so the one face whose
-/// winding dissents from its neighbours (§7.8.1(b)) folds the two edges it flanks the
-/// other way and drops the total to `π/2`, a whole `π` short of the `3·π/2` the band
-/// centres on. Each of the four corners of the reversed face is therefore *refused*, and a
-/// refusal routes the junction to step 4's general fullness grid — (f.4b) — even though its
+/// *fires*, and that test's dihedral band is a **signed** sum whose sign at a mis-wound
+/// edge is read off the edge's radial entry. Here the reversed face is attached first, so
+/// the clean face is the entry of every edge it flanks: those two folds turn against the
+/// third and drop the total to `π/2`, a whole `π` short of the `3·π/2` the band centres
+/// on. Each of the four corners of the reversed face is therefore *refused*, and a refusal
+/// routes the junction to step 4's general fullness grid — (f.4b) — even though its
 /// boundvert ring is a perfect octant by position and the position-only meet geometry
-/// cannot tell it from the four clear corners, which still take (f.4a)'s weld.
+/// cannot tell it from the four clear corners, which still take (f.4a)'s weld. The
+/// attachment-order twin, which welds, is
+/// `adj_square_in_weld_at_a_miswound_junction_follows_the_radial_entry`.
 ///
 /// The census separates the two fills without reading a coordinate: the weld emits no ring
 /// quads and at most one centre `s`-gon, so it lands far below the grid's count.
@@ -486,7 +515,8 @@ fn adj_square_in_weld_declines_at_a_miswound_junction() {
 
     for (index, segments) in (2u32..=7).enumerate() {
         for corner in straddling {
-            let (faces, cap) = miswound_cube_corner_square_in(corner, segments);
+            let (faces, cap) =
+                miswound_cube_corner_square_in(mesh_add_cube_with_front_inverted, corner, segments);
             assert_eq!(
                 faces, grid_census[index],
                 "corner {corner:?}, segments = {segments}: the general grid's census",
@@ -498,7 +528,8 @@ fn adj_square_in_weld_declines_at_a_miswound_junction() {
             );
         }
         for corner in clear {
-            let (faces, cap) = miswound_cube_corner_square_in(corner, segments);
+            let (faces, cap) =
+                miswound_cube_corner_square_in(mesh_add_cube_with_front_inverted, corner, segments);
             assert_eq!(
                 faces, weld_census[index],
                 "corner {corner:?}, segments = {segments}: clear of the reversed face, so \
@@ -514,14 +545,123 @@ fn adj_square_in_weld_declines_at_a_miswound_junction() {
     }
 }
 
-/// The §8.5.1 band's total-angle deviation itself, corner by corner, which is what the
-/// dispatch above reads. Three claims:
+/// BEVEL.md §8.5.1's walk-direction box: at a **mis-wound** edge the fold's sign is read
+/// off the edge's radial entry, so the band's verdict follows attachment order. The two
+/// twins carry the same positions and the same face cycles; only the order the reversed
+/// front was attached in differs (RADIAL_EDGE_STRUCTURE.md §6.5: the entry is the
+/// last-attached face).
 ///
-/// - a dissenting face costs the sum `π` — its two edges fold against the other one
-///   (`π/2 − π/2 − π/2`), so the deviation is `π`, outside both the `π/4` smooth window
-///   and the `π/16` square one;
-/// - the four corners clear of it read `0` — the band is not a blanket decline on a shell
-///   that happens to carry a reversed face somewhere;
+/// - Attached **first**, the clean faces are the entries, the flanked folds turn against
+///   the third, and every straddling corner is refused onto the general grid.
+/// - Attached **last**, the reversed face is the entry of all four of its edges, each
+///   flanked fold keeps its sign with its neighbours', `Σ` stays `3·π/2`, and every
+///   straddling corner takes (f.4a)'s weld.
+///
+/// The corners clear of the reversed face never touch a mis-wound edge and weld on both.
+/// Both censuses are the measured ones of `adj_square_in_weld_declines_at_a_miswound_junction`.
+#[test]
+fn adj_square_in_weld_at_a_miswound_junction_follows_the_radial_entry() {
+    let straddling = [
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+    ];
+    let clear = [
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+    ];
+    let grid_census = [15usize, 22, 30, 40, 51, 64];
+    let weld_census = [12usize, 16, 18, 22, 24, 28];
+
+    let attached_first = mesh_add_cube_with_front_inverted as fn(&mut LoopMesh);
+    let attached_last = mesh_add_cube_with_front_inverted_attached_last as fn(&mut LoopMesh);
+
+    {
+        let mut mesh = LoopMesh::new();
+        attached_last(&mut mesh);
+        let reversed_front = mesh
+            .face_keys()
+            .into_iter()
+            .find(|&face| {
+                mesh.face_vert_keys(face)
+                    .iter()
+                    .all(|&v| mesh.vertex_position(v).z == -1.0)
+            })
+            .expect("the front face");
+        for corner in straddling {
+            let vertex = vert_at(&mesh, corner);
+            for edge in mesh.vert_edge_keys(vertex) {
+                let carries_front = mesh.edge_face_keys(edge).contains(&reversed_front);
+                if carries_front {
+                    let entry = mesh.edge_radial_entry(edge).expect("a faced edge");
+                    assert_eq!(
+                        mesh.loop_face(entry),
+                        reversed_front,
+                        "attached last, the reversed face is the radial entry of its edges",
+                    );
+                }
+            }
+        }
+    }
+
+    for (index, segments) in (2u32..=7).enumerate() {
+        for corner in straddling {
+            let (first_faces, first_cap) =
+                miswound_cube_corner_square_in(attached_first, corner, segments);
+            assert_eq!(
+                first_faces, grid_census[index],
+                "corner {corner:?}, segments = {segments}: attached first, the clean faces \
+                 are the entries and the band refuses onto the general grid",
+            );
+            assert!(
+                first_cap > 1,
+                "corner {corner:?}, segments = {segments}: attached first, a whole grid \
+                 (cap held {first_cap} face(s))",
+            );
+
+            let (last_faces, last_cap) =
+                miswound_cube_corner_square_in(attached_last, corner, segments);
+            assert_eq!(
+                last_faces, weld_census[index],
+                "corner {corner:?}, segments = {segments}: attached last, the reversed face \
+                 is the entry, the band admits, and the weld fires",
+            );
+            assert_eq!(
+                last_cap,
+                usize::from(segments % 2 == 1),
+                "corner {corner:?}, segments = {segments}: attached last, the weld's one \
+                 centre `s`-gon at odd parity and nothing at even",
+            );
+        }
+        for corner in clear {
+            for build in [attached_first, attached_last] {
+                let (faces, cap) = miswound_cube_corner_square_in(build, corner, segments);
+                assert_eq!(
+                    faces, weld_census[index],
+                    "corner {corner:?}, segments = {segments}: clear of the reversed face, so \
+                     the weld fires whichever order it was attached in",
+                );
+                assert_eq!(cap, usize::from(segments % 2 == 1));
+            }
+        }
+    }
+}
+
+/// The §8.5.1 band's total-angle deviation itself, corner by corner, which is what the
+/// dispatch above reads. Four claims:
+///
+/// - a dissenting face that is **not** the radial entry of its edges (attached first) costs
+///   the sum `π` — its two edges fold against the other one (`π/2 − π/2 − π/2`), so the
+///   deviation is `π`, outside both the `π/4` smooth window and the `π/16` square one;
+/// - the same face as the radial entry (attached last) costs nothing: each flanked fold
+///   is read with the dissenting face's own walk and normal first, keeps its sign with
+///   its neighbours', and at a right angle its supplemented magnitude is unchanged, so
+///   the deviation is `0` (BEVEL.md §8.5.1, the per-fold arithmetic);
+/// - the four corners clear of it read `0` on both twins — the band is not a blanket
+///   decline on a shell that happens to carry a reversed face somewhere;
 /// - **turning the whole shell inside out changes nothing.** Inverting every face reverses
 ///   the disk walk and negates every term, and the two shells carry identical local data at
 ///   a corner, so only the sum's magnitude is a property of the corner. This is the claim a
@@ -550,12 +690,18 @@ fn tri_corner_band_refuses_a_junction_with_a_dissenting_face() {
         let deviation = band_deviation(mesh_add_cube_with_front_inverted, corner);
         assert!(
             (deviation - std::f32::consts::PI).abs() <= 1.0e-4,
-            "corner {corner:?}: the dissenting face costs the signed sum a whole π \
-             (deviation was {deviation})",
+            "corner {corner:?}: the dissenting face, displaced from the radial entry, costs \
+             the signed sum a whole π (deviation was {deviation})",
         );
         assert!(
             deviation > quarter,
             "corner {corner:?}: outside the smooth band"
+        );
+        let deviation = band_deviation(mesh_add_cube_with_front_inverted_attached_last, corner);
+        assert!(
+            deviation <= 1.0e-4,
+            "corner {corner:?}: the dissenting face as radial entry leaves the signed sum at \
+             3·π/2 (deviation was {deviation})",
         );
     }
 
@@ -567,6 +713,7 @@ fn tri_corner_band_refuses_a_junction_with_a_dissenting_face() {
     ] {
         for build in [
             mesh_add_cube_with_front_inverted as fn(&mut LoopMesh),
+            mesh_add_cube_with_front_inverted_attached_last,
             mesh_add_inward_wound_cube,
             mesh_add_cube,
         ] {

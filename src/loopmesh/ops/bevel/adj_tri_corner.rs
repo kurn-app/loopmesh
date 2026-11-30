@@ -328,8 +328,10 @@ impl LoopMesh {
     ///   (an open fan or a wire leaves a dihedral undefined and declines);
     /// - **no** edge is too-folded: `|signed dihedral| < 3·π/4`;
     /// - **exactly `edgecount − 3`** edges are near-flat (`|signed dihedral| ≤ π/4`);
-    /// - the signed dihedrals — signed *relative to each other* in §7.6.2's disk-walk sense —
-    ///   sum to within `π/4` of `3·π/2` in magnitude; see
+    /// - the signed dihedrals — signed *relative to each other* in §7.6.2's disk-walk sense,
+    ///   except at a mis-wound edge, whose sign comes off its radial entry
+    ///   ([`Self::miswound_fold_orientation`]) — sum to within `π/4` of `3·π/2` in
+    ///   magnitude; see
     ///   [`Self::junction_dihedral_band`] for why the sum's own overall sign is not part
     ///   of the corner.
     ///
@@ -405,7 +407,14 @@ impl LoopMesh {
                 None => return DihedralBand::Unmeasurable,
             };
             let magnitude = normal_a.dot(normal_b).clamp(-1.0, 1.0).acos();
-            let orientation = normal_a.cross(normal_b).dot(edge_direction);
+            let orientation = self
+                .miswound_fold_orientation(
+                    edge,
+                    vertex,
+                    edge_direction,
+                    [(corner_a.face, normal_a), (corner_b.face, normal_b)],
+                )
+                .unwrap_or_else(|| normal_a.cross(normal_b).dot(edge_direction));
             let signed = magnitude * if orientation >= 0.0 { 1.0 } else { -1.0 };
 
             // §8.5.1: one hard crease at the vertex disqualifies the whole corner.
@@ -431,9 +440,65 @@ impl LoopMesh {
         // What the fold does **not** discard is each edge's sign *relative to its
         // neighbours*, which is the whole content of the test: a fold that creases the other
         // way (a concave leg among convex ones reads `|Σ| = π/2`, a whole `π` off target), or
-        // a §7.8 mis-wound face flipping the two edges it flanks, still pulls the sum off
-        // `3·π/2` and refuses the corner. A sum of *magnitudes* would pass both.
+        // a §7.8 mis-wound edge whose radial entry is the clean face, still pulls the sum off
+        // `3·π/2` and refuses the corner. A sum of *magnitudes* would pass both. With the
+        // dissenting face as entry each flanked fold shifts by `s·(π − 2·θ)` instead, which
+        // at the cube's right angles leaves `3·π/2` and admits the corner, so the verdict at
+        // a mis-wound junction follows the order its faces were attached in.
         DihedralBand::Deviation((signed_sum.abs() - target).abs())
+    }
+
+    /// The orientation of a §8.5.1 fold at a **mis-wound** edge — one both faces walk in the
+    /// same direction — read off the edge's **radial entry** (BEVEL.md §8.5.1's
+    /// walk-direction box, RADIAL_EDGE_STRUCTURE.md §6.5): the entry face's normal crossed
+    /// with the other face's, in that order, dotted with the direction the entry face's own
+    /// loop walks the edge. Only the sign is meaningful. `None` on any other edge, which
+    /// keeps the ring-relative reading.
+    ///
+    /// The entry decides only a mis-wound edge (on a consistently wound one either face
+    /// gives the same sign), and there it decides the band: the dissenting face as entry
+    /// keeps the fold's sign with its neighbours', the clean face as entry turns it against
+    /// them. So the verdict follows attachment order at a mis-wound edge, as the reference's
+    /// does.
+    ///
+    /// `flanks` are the edge's two faces at the junction with their band normals, the first
+    /// being the corner the ring leaves along `edge`. The result is negated because the
+    /// ring-relative reading (`first × second` dotted with the direction away from the
+    /// junction) is the entry rule's negation on every edge whose faces both agree with the
+    /// ring; the two readings must share one convention for the sum to mean anything.
+    fn miswound_fold_orientation(
+        &self,
+        edge: EdgeKey,
+        vertex: VertexKey,
+        direction_from_vertex: Vec3,
+        flanks: [(FaceKey, Vec3); 2],
+    ) -> Option<f32> {
+        let entry = self.edge_radial_entry(edge)?;
+        let other = self.loop_radial_next(entry);
+        if other == entry || self.loop_radial_next(other) != entry {
+            return None;
+        }
+        if self.loop_vertex(entry) != self.loop_vertex(other) {
+            return None;
+        }
+        let [(first_face, first_normal), (second_face, second_normal)] = flanks;
+        let entry_face = self.loop_face(entry);
+        let other_face = self.loop_face(other);
+        let (entry_normal, other_normal) = if entry_face == first_face && other_face == second_face
+        {
+            (first_normal, second_normal)
+        } else if entry_face == second_face && other_face == first_face {
+            (second_normal, first_normal)
+        } else {
+            // Unreachable on a two-loop edge, whose two radial faces are the two flanks.
+            return None;
+        };
+        let walk = if self.loop_vertex(entry) == vertex {
+            direction_from_vertex
+        } else {
+            -direction_from_vertex
+        };
+        Some(-entry_normal.cross(other_normal).dot(walk))
     }
 }
 
@@ -471,9 +536,12 @@ pub(super) enum DihedralBand {
 /// near-flat count). Only [`DihedralBand::Unmeasurable`] reaches the geometry, which is why
 /// the verdict is three-valued rather than an `Option`.
 ///
-/// That is what keeps a §7.8 mis-wound junction off the tri-corner family: its ring is
-/// a perfect octant by position and says nothing about the incident faces' sense, while the
-/// band's *signed* sum sees the dissenting face and pulls the total a whole `π` off `3·π/2`.
+/// That is what keeps a §7.8 mis-wound junction off the tri-corner family when its edges'
+/// radial entries are the clean faces: its ring is a perfect octant by position and says
+/// nothing about the incident faces' sense, while the band's *signed* sum pulls the total a
+/// whole `π` off `3·π/2`. With the dissenting face as entry each flanked fold shifts by
+/// `s·(π − 2·θ)` instead, so at right-angled folds the sum is untouched and the corner is
+/// admitted (§8.5.1's per-fold arithmetic).
 ///
 /// Taken on positions rather than on a [`JunctionCut`] because the §8.5.5.5(f.4a) weld has
 /// to ask the same question during chain layout, one phase before any cut exists.

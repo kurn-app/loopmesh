@@ -17,8 +17,9 @@ impl LoopMesh {
     /// read for one corner, the `−1` term — and such a face contributes its plane upside down
     /// relative to its neighbours, so [`Self::corner_walk_normal_dissents`] negates it. On a
     /// consistently wound fan nothing dissents and the flip never fires; on the
-    /// inconsistently wound fans of §7.8 it is the whole of what makes §8.5.1's dihedral sum
-    /// a genuinely *signed* quantity rather than a sum of magnitudes.
+    /// inconsistently wound fans of §7.8 it puts the dissenting face's plane back on its
+    /// own winding's side, which is what supplements the two folds it flanks. Those folds'
+    /// *signs* are not settled here: §8.5.1 reads each from the edge's radial entry.
     ///
     /// That ballot flip is what makes this the **band's** normal rather than a general-purpose
     /// oriented corner normal: it is chosen so that folding one corner's normal against its
