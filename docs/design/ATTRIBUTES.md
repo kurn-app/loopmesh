@@ -33,6 +33,9 @@ Out of scope:
   keyed rows for a state the format itself rules out.
 - The multires displacement layer and shape-key coordinate layers (`bmesh-guides/BMESH.md` §10.2,
   §10.3).
+- **The deform preset off the vertex domain.** BMesh's deform layer could be added to an edge,
+  loop or face layer set, but nothing creates or reads it there (§10.4.1). loopmesh refuses the
+  preset on those domains (*The deform preset*).
 
 ## Requirements
 
@@ -82,8 +85,8 @@ Out of scope:
 ## Current Design
 
 The dense layers and their policies (requirements 1 to 6) are built and described as they are. Sparse
-families are built as described, with the inline row store; the deform preset and the vertex-pair
-blend's end copies are not. The status map records which requirements are met.
+families, the deform preset and the vertex-pair blend are built as described, with the inline row
+store. The status map records which requirements are met.
 
 ### Dense layers
 
@@ -117,9 +120,16 @@ resample of requirement 5. `copy_into` copies every layer, and `build_remap_from
 
 The mean-value resample (§10.1) turns a query point into a weight vector, including its on-corner
 and on-edge cases, and then blends with it, so a sparse family is blended even on a corner. That
-satisfies requirement 13. Edge split always blends at its factor, so requirement 7 is not met; for
-dense layers the difference shows only with non-finite values, but for a sparse family it decides
-whether zero entries survive.
+satisfies requirement 13.
+
+Edge split's new vertex and the bridge-loops merge both go through one vertex-pair helper,
+`LoopMesh::interpolate_vertex_pair` (requirement 7). It copies the near vertex's whole vertex
+block at `t <= 0` and the far vertex's at `t >= 1`, and blends only strictly between; a copy onto
+the vertex itself does nothing. Edge split's new corners still blend at every factor. The copy
+and the blend differ for a dense layer only when a value is non-finite, when a value is `-0.0`
+(a `Linear` blend at weights `(1, 0)` gives `+0.0`, the copy keeps `-0.0`), or when the layer is
+one a blend leaves untouched (`NoInterp`), which the copy writes. For a sparse family the copy keeps
+zero entries that a blend drops.
 
 ### Sparse families
 
@@ -146,7 +156,8 @@ family already holds is an error. The families' names are a namespace separate f
 layers', so a family and a dense layer may share a name; cross-mesh copy pairs the two kinds
 separately, and only a duplicate within one kind would make its pairing ambiguous. Dense
 registration does not deduplicate names. The deform preset overrides the rule for itself:
-registering it again returns the existing family (requirement 14).
+registering it again returns the existing family (requirement 14). An ordinary family holding the
+preset's name still blocks the preset, as the preset blocks it.
 
 #### Optional values
 
@@ -206,6 +217,7 @@ path copies the rows it needs into scratch first, as it does for dense layers.
 - **Mint.** A new element has an empty row in every family.
 - **Copy.** Duplicates the row exactly.
 - **Cross-mesh copy.** Pairs families by name and value type, copying rows with indices unchanged.
+  The deform preset pairs only with a deform preset, never with an ordinary family of its name.
   A family only the destination has gives the new element an empty row; one only the source has is
   dropped. The copy never registers a family in the destination.
 
@@ -225,8 +237,17 @@ let row: &[(u32, f32)] = mesh.vertex_attribs().sparse_row(deform, slot);
 ### The deform preset
 
 `SparseFamilyDesc::deform()` is a vertex-domain `f32` family that uses the summing policy with an
-upper clamp of `1.0`. A domain holds at most one deform family, and registering it again returns
-the one already there (§10.4.1). Beyond the preset, BMesh's behaviour comes from requirements 7,
+upper clamp of `1.0`, registered under the fixed name `deform_weight`
+(`SparseFamilyDesc::DEFORM_NAME`). Cross-mesh copy pairs families by name, so that name is what
+pairs two meshes' deform weights. A domain holds at most one deform family, and registering it
+again returns the one already there (§10.4.1). An ordinary family is never the preset, even with
+the same name and policy: registering an ordinary family under `deform_weight` while the preset is
+present is an error, and so is registering the preset while an ordinary family holds the name.
+
+The preset registers on the vertex domain only; on the edge, loop and face domains registering it
+is an error. This is deliberate. BMesh's layer type could sit in another domain's layer set, but
+nothing creates or reads it there (§10.4.1), so loopmesh refuses it rather than support a layer
+with no BMesh behaviour to match. Beyond the preset, BMesh's behaviour comes from requirements 7,
 10, 12 and 13, which apply to every family, so nothing else about the layer needs special-casing.
 The A/B scaffolds in `bmesh-compat-tests` (`tests/op_cd_interp_deform.rs`) pin BMesh's side of
 each case: edge split, subdivide, inset's interpolation, poke on concave faces, and collapse. Each

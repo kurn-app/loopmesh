@@ -19,16 +19,38 @@ pub struct SparseFamilyDesc {
     pub key: AttributeKey,
     pub ty: AttrType,
     pub policy: SparsePolicy,
+    deform_preset: bool,
 }
 
 impl SparseFamilyDesc {
+    /// The name the deform preset registers under. Cross-mesh copy pairs
+    /// families by name, so this is what pairs two meshes' deform weights.
+    pub const DEFORM_NAME: &'static str = "deform_weight";
+
     /// An `f32` family under the summing policy, with no clamp.
     pub fn summing(key: impl Into<AttributeKey>) -> Self {
         Self {
             key: key.into(),
             ty: AttrType::F32,
             policy: SparsePolicy::Summing { upper_clamp: None },
+            deform_preset: false,
         }
+    }
+
+    /// The deform-weight preset: a vertex-domain `f32` family under the
+    /// summing policy, clamped at `1.0` from above, named
+    /// [`DEFORM_NAME`](Self::DEFORM_NAME). A vertex domain holds at most one,
+    /// and registering it again returns the one already there.
+    pub fn deform() -> Self {
+        let mut desc = Self::summing(Self::DEFORM_NAME).with_upper_clamp(1.0);
+        desc.deform_preset = true;
+        desc
+    }
+
+    /// Whether this descriptor came from [`deform`](Self::deform). An
+    /// ordinary family with the same name and policy is not the preset.
+    pub fn is_deform_preset(&self) -> bool {
+        self.deform_preset
     }
 
     /// Cap each blended sum at `clamp`.
@@ -151,12 +173,31 @@ pub(crate) fn copy_row_within(rows: &mut [SparseRow], dst: usize, src: usize) {
 impl ElementAttributes {
     /// Register a sparse family, giving every existing slot an empty row.
     /// Family names are unique among this domain's families, a namespace
-    /// separate from the dense layers'.
+    /// separate from the dense layers'. The deform preset is the exception to
+    /// the duplicate-name error: registering it again returns the preset
+    /// family already there. Which domains accept the preset is the caller's
+    /// rule.
     pub(crate) fn insert_sparse_family(
         &mut self,
         desc: SparseFamilyDesc,
         key_watermark: usize,
     ) -> Result<SparseFamilyKey> {
+        if desc.deform_preset {
+            if desc != SparseFamilyDesc::deform() {
+                return Err(anyhow!(
+                    "a deform preset descriptor must not be altered from SparseFamilyDesc::deform()"
+                ));
+            }
+            if let Some(existing) = self.find_sparse_family(&desc.key) {
+                if self.sparse_families[existing.as_usize()].desc.deform_preset {
+                    return Ok(existing);
+                }
+                return Err(anyhow!(
+                    "an ordinary sparse family already holds the deform preset's name {:?}",
+                    desc.key.name()
+                ));
+            }
+        }
         if desc.ty != AttrType::F32 {
             return Err(anyhow!(
                 "sparse families support only f32 values, not {:?}",
@@ -398,6 +439,7 @@ impl LoopMesh {
         &mut self,
         desc: SparseFamilyDesc,
     ) -> Result<SparseFamilyKey> {
+        refuse_deform_off_vertices(&desc)?;
         let watermark = self.edges.key_watermark();
         self.edge_attribs.insert_sparse_family(desc, watermark)
     }
@@ -406,6 +448,7 @@ impl LoopMesh {
         &mut self,
         desc: SparseFamilyDesc,
     ) -> Result<SparseFamilyKey> {
+        refuse_deform_off_vertices(&desc)?;
         let watermark = self.loops.key_watermark();
         self.loop_attribs.insert_sparse_family(desc, watermark)
     }
@@ -414,9 +457,21 @@ impl LoopMesh {
         &mut self,
         desc: SparseFamilyDesc,
     ) -> Result<SparseFamilyKey> {
+        refuse_deform_off_vertices(&desc)?;
         let watermark = self.faces.key_watermark();
         self.face_attribs.insert_sparse_family(desc, watermark)
     }
+}
+
+/// Deform weights are vertex data: no operator creates or reads them on
+/// another domain, so the preset is refused there rather than half-supported.
+fn refuse_deform_off_vertices(desc: &SparseFamilyDesc) -> Result<()> {
+    if desc.deform_preset {
+        return Err(anyhow!(
+            "the deform preset registers on the vertex domain only"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -567,6 +622,145 @@ mod tests {
             .vertex_attribs()
             .sparse_row(family, recycled.as_usize())
             .is_empty());
+    }
+
+    // ---- The deform preset (requirement 14) ----
+
+    #[test]
+    fn deform_preset_is_a_clamped_summing_f32_family() {
+        let desc = SparseFamilyDesc::deform();
+        assert!(desc.is_deform_preset());
+        assert_eq!(desc.key.name(), SparseFamilyDesc::DEFORM_NAME);
+        assert_eq!(desc.ty, AttrType::F32);
+        assert_eq!(
+            desc.policy,
+            SparsePolicy::Summing {
+                upper_clamp: Some(1.0)
+            }
+        );
+        let lookalike =
+            SparseFamilyDesc::summing(SparseFamilyDesc::DEFORM_NAME).with_upper_clamp(1.0);
+        assert!(!lookalike.is_deform_preset());
+    }
+
+    #[test]
+    fn deform_preset_registers_once_per_vertex_domain() {
+        let mut mesh = LoopMesh::new();
+        let deform = mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::deform())
+            .unwrap();
+        let other = weights_family(&mut mesh);
+        assert_ne!(other, deform);
+
+        let again = mesh.register_vertex_sparse_family(SparseFamilyDesc::deform());
+        assert_eq!(again.ok(), Some(deform));
+        assert_eq!(mesh.vertex_attribs().iter_sparse_families().count(), 2);
+        assert!(mesh
+            .vertex_attribs()
+            .sparse_family_descriptor(deform)
+            .unwrap()
+            .is_deform_preset());
+    }
+
+    #[test]
+    fn deform_preset_name_clashes_are_errors() {
+        let name = SparseFamilyDesc::DEFORM_NAME;
+
+        // The preset holds the name: an ordinary family under it is refused,
+        // even one with the preset's policy.
+        let mut mesh = LoopMesh::new();
+        mesh.register_vertex_sparse_family(SparseFamilyDesc::deform())
+            .unwrap();
+        assert!(mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::summing(name))
+            .is_err());
+        assert!(mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::summing(name).with_upper_clamp(1.0))
+            .is_err());
+        assert_eq!(mesh.vertex_attribs().iter_sparse_families().count(), 1);
+
+        // An ordinary family holds the name: the preset is refused, never
+        // handed that family.
+        for ordinary in [
+            SparseFamilyDesc::summing(name),
+            SparseFamilyDesc::summing(name).with_upper_clamp(0.5),
+            SparseFamilyDesc::summing(name).with_upper_clamp(1.0),
+        ] {
+            let mut mesh = LoopMesh::new();
+            mesh.register_vertex_sparse_family(ordinary).unwrap();
+            assert!(mesh
+                .register_vertex_sparse_family(SparseFamilyDesc::deform())
+                .is_err());
+            assert_eq!(mesh.vertex_attribs().iter_sparse_families().count(), 1);
+        }
+    }
+
+    #[test]
+    fn altered_deform_preset_is_refused() {
+        let mut mesh = LoopMesh::new();
+        let loose_clamp = SparseFamilyDesc::deform().with_upper_clamp(0.5);
+        assert!(loose_clamp.is_deform_preset());
+        assert!(mesh.register_vertex_sparse_family(loose_clamp).is_err());
+        let mut renamed = SparseFamilyDesc::deform();
+        renamed.key = AttributeKey::custom("renamed");
+        assert!(mesh.register_vertex_sparse_family(renamed).is_err());
+        assert_eq!(mesh.vertex_attribs().iter_sparse_families().count(), 0);
+    }
+
+    #[test]
+    fn cross_mesh_copy_pairs_the_deform_preset_only_with_the_preset() {
+        let mut source_mesh = LoopMesh::new();
+        let source_deform = source_mesh
+            .register_vertex_sparse_family(SparseFamilyDesc::deform())
+            .unwrap();
+        let vertex = source_mesh.create_vertex(Vec3::ZERO);
+        assert!(source_mesh.vertex_attribs_mut().set_sparse(
+            SparseMember::new(source_deform, 1),
+            vertex.as_usize(),
+            0.5
+        ));
+
+        let mut ordinary_dest = LoopMesh::new();
+        let ordinary = ordinary_dest
+            .register_vertex_sparse_family(SparseFamilyDesc::summing(SparseFamilyDesc::DEFORM_NAME))
+            .unwrap();
+        let result =
+            source_mesh.duplicate_into(&[GeomKey::Vert(vertex)], false, &mut ordinary_dest);
+        let clone = result.vert_map[&vertex];
+        assert!(ordinary_dest
+            .vertex_attribs()
+            .sparse_row(ordinary, clone.as_usize())
+            .is_empty());
+
+        let mut preset_dest = LoopMesh::new();
+        let preset = preset_dest
+            .register_vertex_sparse_family(SparseFamilyDesc::deform())
+            .unwrap();
+        let result = source_mesh.duplicate_into(&[GeomKey::Vert(vertex)], false, &mut preset_dest);
+        let clone = result.vert_map[&vertex];
+        assert_eq!(
+            preset_dest
+                .vertex_attribs()
+                .sparse_row(preset, clone.as_usize()),
+            &[(1, 0.5)]
+        );
+    }
+
+    #[test]
+    fn deform_preset_is_refused_off_the_vertex_domain() {
+        let mut mesh = LoopMesh::new();
+        assert!(mesh
+            .register_edge_sparse_family(SparseFamilyDesc::deform())
+            .is_err());
+        assert!(mesh
+            .register_loop_sparse_family(SparseFamilyDesc::deform())
+            .is_err());
+        assert!(mesh
+            .register_face_sparse_family(SparseFamilyDesc::deform())
+            .is_err());
+        assert_eq!(mesh.edge_attribs().iter_sparse_families().count(), 0);
+        assert_eq!(mesh.loop_attribs().iter_sparse_families().count(), 0);
+        assert_eq!(mesh.face_attribs().iter_sparse_families().count(), 0);
     }
 
     // ---- Optional values (requirement 9) ----

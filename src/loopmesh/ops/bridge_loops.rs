@@ -766,8 +766,9 @@ impl LoopMesh {
     }
 
     /// §8 — weld each A vertex onto its B partner. Each B vertex is first moved
-    /// to `interp(A, B, merge_factor)` and its customdata blended from A by the
-    /// same fraction, then the accumulated `(A → B)` map is welded.
+    /// to `interp(A, B, merge_factor)` and its vertex data set by the
+    /// vertex-pair blend at the same fraction (a copy of A at 0, B's own at 1),
+    /// then the accumulated `(A → B)` map is welded.
     fn bridge_merge_pair(&mut self, loop_a: &EdgeLoop, loop_b: &EdgeLoop, merge_factor: f32) {
         let count = loop_a.len().min(loop_b.len());
         let mut pairs: Vec<(VertexKey, VertexKey)> = Vec::with_capacity(count);
@@ -785,12 +786,7 @@ impl LoopMesh {
             self.set_vertex_position(v_b, lerp_one_term(pos_a, pos_b, merge_factor));
 
             if !self.vertex_attribs.is_empty() {
-                let sources = [
-                    (1.0 - merge_factor, v_a.as_usize()),
-                    (merge_factor, v_b.as_usize()),
-                ];
-                self.vertex_attribs
-                    .interpolate_into(v_b.as_usize(), &sources);
+                self.interpolate_vertex_pair(v_b, v_a, v_b, merge_factor);
             }
 
             pairs.push((v_a, v_b));
@@ -1243,6 +1239,52 @@ mod tests {
             (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
             (v0, e0, f0)
         );
+    }
+
+    /// §8 — the weld's customdata step is the vertex-pair blend: factor 0
+    /// gives each survivor B its partner A's vertex data verbatim, factor 1
+    /// leaves B's own, and anything strictly between blends.
+    #[test]
+    fn merge_copies_vertex_data_at_the_ends_of_the_factor_range() {
+        const A_ROW: [(u32, f32); 2] = [(0, 0.0), (1, 0.5)];
+        const B_ROW: [(u32, f32); 2] = [(2, 0.0), (3, 0.75)];
+        let survivor_row = |factor: f32| -> Vec<(u32, f32)> {
+            let mut mesh = LoopMesh::new();
+            let (a, _) = open_chain(
+                &mut mesh,
+                &[Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
+            );
+            let (b, _) = open_chain(
+                &mut mesh,
+                &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)],
+            );
+            let deform = mesh
+                .register_vertex_sparse_family(SparseFamilyDesc::deform())
+                .unwrap();
+            for (vertex, row) in [(a[0], A_ROW), (b[0], B_ROW)] {
+                for (index, value) in row {
+                    assert!(mesh.vertex_attribs_mut().set_sparse(
+                        SparseMember::new(deform, index),
+                        vertex.as_usize(),
+                        value
+                    ));
+                }
+            }
+            let as_loop = |verts: &[VertexKey]| super::EdgeLoop {
+                verts: verts.to_vec(),
+                closed: false,
+                centre: Vec3::ZERO,
+            };
+            mesh.bridge_merge_pair(&as_loop(&a), &as_loop(&b), factor);
+            assert!(mesh.vertices.try_get(b[0]).is_some(), "B survives the weld");
+            mesh.vertex_attribs()
+                .sparse_row(deform, b[0].as_usize())
+                .to_vec()
+        };
+
+        assert_eq!(survivor_row(0.0), A_ROW);
+        assert_eq!(survivor_row(1.0), B_ROW);
+        assert_eq!(survivor_row(0.5), [(1, 0.25), (3, 0.375)]);
     }
 
     /// §3.1 — unequal loop lengths under `use_merge` cancel, mesh unchanged.

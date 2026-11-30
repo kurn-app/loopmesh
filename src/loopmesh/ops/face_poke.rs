@@ -1,5 +1,6 @@
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
+use super::mean_value::{mean_value_weights, PlaneProjection};
 use crate::loopmesh::*;
 
 /// Selects the formula that computes the poke centre vertex's base position
@@ -261,25 +262,45 @@ impl LoopMesh {
         // `face`) plus the new triangle's. face_kill at the end removes
         // the originals.
 
+        let do_vertex_interp = !self.vertex_attribs.is_empty();
+
+        // §6.1 — one mean-value weight vector at the base centre's projection
+        // into the face's plane, shared by the centre vertex and the apex
+        // corners. Uniform weights would be exact only on a regular polygon.
+        let resample_weights: Vec<f32> = if do_vertex_interp || do_loop_interp {
+            self.face_normal_update(face);
+            let projection = PlaneProjection::from_normal(self.face_normal(face));
+            let projected: smallvec::SmallVec<[Vec2; 8]> =
+                positions.iter().map(|&p| projection.project(p)).collect();
+            mean_value_weights(&projected, projection.project(center))
+        } else {
+            Vec::new()
+        };
+
         // Build the center vertex.
         let v_center = self.create_vertex(center);
 
-        // Customdata: the centre vertex is the uniform average of every
-        // corner.
-        let w = 1.0_f32 / n as f32;
-        let vert_sources: smallvec::SmallVec<[(f32, usize); 8]> =
-            verts.iter().map(|v| (w, v.as_usize())).collect();
-        self.vertex_attribs
-            .interpolate_into(v_center.as_usize(), &vert_sources);
+        if do_vertex_interp {
+            let vert_sources: smallvec::SmallVec<[(f32, usize); 8]> = resample_weights
+                .iter()
+                .zip(&verts)
+                .map(|(&weight, vertex)| (weight, vertex.as_usize()))
+                .collect();
+            self.vertex_attribs
+                .interpolate_into(v_center.as_usize(), &vert_sources);
+        }
 
-        // Pre-compute the loop-average source list (one entry per original
-        // corner-loop, uniform weight). Reused per spawned triangle for the
-        // centre-vertex loop's interp.
-        let loop_avg_sources: smallvec::SmallVec<[(f32, usize); 8]> = if do_loop_interp {
-            orig_loops.iter().map(|l| (w, l.as_usize())).collect()
+        let apex_sources: smallvec::SmallVec<[(f32, usize); 8]> = if do_loop_interp {
+            resample_weights
+                .iter()
+                .zip(&orig_loops)
+                .map(|(&weight, corner)| (weight, corner.as_usize()))
+                .collect()
         } else {
             smallvec::SmallVec::new()
         };
+        // §6.3 — the first apex corner is resampled; the rest copy it.
+        let mut apex_template: Option<LoopKey> = None;
 
         // Create the N center→perimeter edges (stack-allocated for small faces).
         let mut center_edges: smallvec::SmallVec<[EdgeKey; 8]> = smallvec::SmallVec::new();
@@ -292,7 +313,7 @@ impl LoopMesh {
         // Each fan face inherits the source face's CD (any custom face
         // attribs). Loop-level CD: the two perimeter corners
         // copy from the original loops at the same vertices; the centre
-        // corner takes the uniform average.
+        // corner takes the mean-value resample.
         for i in 0..n {
             let j = (i + 1) % n;
             let tri_verts = [verts[i], verts[j], v_center];
@@ -314,8 +335,16 @@ impl LoopMesh {
                     .copy_into(l_i.as_usize(), orig_loops[i].as_usize());
                 self.loop_attribs
                     .copy_into(l_j.as_usize(), orig_loops[j].as_usize());
-                self.loop_attribs
-                    .interpolate_into(l_c.as_usize(), &loop_avg_sources);
+                match apex_template {
+                    Some(template) => self
+                        .loop_attribs
+                        .copy_into(l_c.as_usize(), template.as_usize()),
+                    None => {
+                        self.loop_attribs
+                            .interpolate_into(l_c.as_usize(), &apex_sources);
+                        apex_template = Some(l_c);
+                    }
+                }
             }
         }
 
@@ -778,5 +807,80 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let result = mesh.poke(&[], CenterMode::Mean, 0.0, false);
         assert!(result.verts.is_empty() && result.faces.is_empty());
+    }
+
+    /// §6.1 / §6.3 — the centre vertex and every apex corner are resampled by
+    /// the mean-value weights at the centre's projection, in `MEAN` mode too.
+    /// On this concave quad those weights are far from uniform.
+    #[test]
+    fn mean_centre_resamples_by_mean_value_weights_on_an_irregular_face() {
+        use super::super::mean_value::{mean_value_weights, PlaneProjection};
+
+        let corners = irregular_corners();
+        let mut mesh = LoopMesh::new();
+        let face = create_face_from_verts(&mut mesh, &corners);
+        let mask = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
+            .unwrap();
+        let corner_mask = mesh
+            .register_loop_attribute(ElementAttributeDesc::numeric("corner_mask", AttrType::F32))
+            .unwrap();
+        let corner_loops: Vec<LoopKey> = mesh.iter_face_loops(face).collect();
+        let vertex_values = [0.0_f32, 1.0, 4.0, 9.0];
+        let loop_values = [2.0_f32, -1.0, 0.5, 3.0];
+        let mut positions = Vec::new();
+        for (index, &corner) in corner_loops.iter().enumerate() {
+            let vertex = mesh.loop_vertex(corner);
+            positions.push(mesh.vertex_position(vertex));
+            mesh.vertex_attribs_mut()
+                .set_f32(mask, vertex.as_usize(), vertex_values[index]);
+            mesh.loop_attribs_mut()
+                .set_f32(corner_mask, corner.as_usize(), loop_values[index]);
+        }
+
+        let center = uniform_mean(&positions);
+        let projection = PlaneProjection::from_normal(Vec3::Z);
+        let projected: Vec<_> = positions.iter().map(|&p| projection.project(p)).collect();
+        let weights = mean_value_weights(&projected, projection.project(center));
+        let resample = |values: &[f32]| -> f32 {
+            let total: f32 = weights.iter().sum();
+            weights.iter().zip(values).map(|(w, v)| w * v).sum::<f32>() / total
+        };
+        let uniform = |values: &[f32]| values.iter().sum::<f32>() / values.len() as f32;
+        let expected_vertex = resample(&vertex_values);
+        let expected_apex = resample(&loop_values);
+        assert!(
+            (expected_vertex - uniform(&vertex_values)).abs() > 0.1,
+            "the witness must tell the weights from uniform"
+        );
+
+        let v_center = mesh.face_poke_mode(face, CenterMode::Mean);
+
+        let got = mesh
+            .vertex_attribs()
+            .get_f32(mask, v_center.as_usize())
+            .unwrap();
+        assert!(
+            (got - expected_vertex).abs() < 1e-5,
+            "centre {got} != mean-value resample {expected_vertex}"
+        );
+        let mut apex_corners = 0;
+        for triangle in mesh.face_keys() {
+            for corner in mesh.iter_face_loops(triangle).collect::<Vec<_>>() {
+                if mesh.loop_vertex(corner) != v_center {
+                    continue;
+                }
+                apex_corners += 1;
+                let got = mesh
+                    .loop_attribs()
+                    .get_f32(corner_mask, corner.as_usize())
+                    .unwrap();
+                assert!(
+                    (got - expected_apex).abs() < 1e-5,
+                    "apex corner {got} != mean-value resample {expected_apex}"
+                );
+            }
+        }
+        assert_eq!(apex_corners, 4);
     }
 }

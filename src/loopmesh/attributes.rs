@@ -1280,7 +1280,8 @@ impl ElementAttributes {
     /// degenerate plan where every layer matches itself — i.e. the verbatim
     /// copy of §4.
     ///
-    /// Sparse families pair the same way, by name and value type, as
+    /// Sparse families pair the same way, by name and value type, and the
+    /// deform preset pairs only with the deform preset, as
     /// [`SparseCopy`](RemapStep::SparseCopy) or
     /// [`SparseEmpty`](RemapStep::SparseEmpty). Member indices are carried
     /// as they are, whatever the destination's name table says they mean,
@@ -1305,6 +1306,7 @@ impl ElementAttributes {
             let matched = src.sparse_families.iter().position(|src_sparse| {
                 src_sparse.desc.ty == dst_sparse.desc.ty
                     && src_sparse.desc.key == dst_sparse.desc.key
+                    && src_sparse.desc.is_deform_preset() == dst_sparse.desc.is_deform_preset()
             });
             plan.push(match matched {
                 Some(src_family) => RemapStep::SparseCopy {
@@ -2195,6 +2197,32 @@ impl LoopMesh {
 
     pub fn vertex_attribs(&self) -> &ElementAttributes {
         &self.vertex_attribs
+    }
+
+    /// The vertex-pair blend used by edge split and the bridge-loops merge
+    /// (`bmesh-guides/BMESH.md` §10.4.2). At `factor <= 0` `dst` takes a copy
+    /// of `near`'s vertex data and at `factor >= 1` a copy of `far`'s; only
+    /// strictly between does it blend. A copy onto the vertex itself does
+    /// nothing. The ends copy rather than blend so that a sparse member at
+    /// zero, which any blend drops, survives a split at an endpoint.
+    pub(crate) fn interpolate_vertex_pair(
+        &mut self,
+        dst: VertexKey,
+        near: VertexKey,
+        far: VertexKey,
+        factor: f32,
+    ) {
+        if factor <= 0.0 {
+            self.vertex_attribs
+                .copy_into(dst.as_usize(), near.as_usize());
+        } else if factor >= 1.0 {
+            self.vertex_attribs
+                .copy_into(dst.as_usize(), far.as_usize());
+        } else {
+            let sources = [(1.0 - factor, near.as_usize()), (factor, far.as_usize())];
+            self.vertex_attribs
+                .interpolate_into(dst.as_usize(), &sources);
+        }
     }
 
     pub fn edge_attribs(&self) -> &ElementAttributes {
