@@ -438,9 +438,9 @@ impl LoopMesh {
                 &mut ledger,
             );
             // The seeded pass reuses any cross-kind shared corner's duplicate
-            // and vertical edge, so its vert_map / side_edges already exclude
-            // the doubly-counted entries. A shared corner therefore appears in
-            // the region pass's vert_map only.
+            // and vertical edge, so its side_edges already exclude the
+            // doubly-counted entries. Its vert_map still lists a shared corner,
+            // which the merge below drops: the region pass's entry stands.
             // The pass's §8.3 kill can take a region corner the region pass
             // mapped: one left only on the excluded wire once its own edges
             // were excluded. Nothing mints a vert between that kill and here,
@@ -449,8 +449,19 @@ impl LoopMesh {
             // killed and `edge_map` needs no filter.
             out.vert_map
                 .retain(|&(original, _)| self.vertices.try_get(original).is_some());
+            // Both maps' sources are originals, below the pre-pass watermark,
+            // so `vert_seen` can serve as the merge's membership once the
+            // isolated-vert bits it holds are cleared.
+            let mut vert_mapped = vert_seen;
+            for &v in &routed_verts {
+                vert_mapped[v.as_usize()] = false;
+            }
+            for &(src, _) in &out.vert_map {
+                vert_mapped[src.as_usize()] = true;
+            }
             for (src, dup) in edge_res.vert_map {
-                if !out.vert_map.iter().any(|&(s, _)| s == src) {
+                if !vert_mapped[src.as_usize()] {
+                    vert_mapped[src.as_usize()] = true;
                     out.vert_map.push((src, dup));
                 }
             }
@@ -548,6 +559,40 @@ mod tests {
             .filter(|&&(s, _)| s == corner)
             .count();
         assert_eq!(corner_entries, 1, "corner has a single duplicate entry");
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn mixed_vert_map_merge_keeps_order_and_uniqueness() {
+        // Two wire edges {c1, tip} and {c2, tip} meet the quad at corners c1
+        // and c2, so both corners reach the merge from the region pass and
+        // again from the edge pass, and the tip reaches the edge pass twice.
+        // The region's entries come first in its own order, then the edge
+        // pass's new source, then the isolated vert; each source once.
+        let mut mesh = LoopMesh::new();
+        let face = unit_quad(&mut mesh);
+        let corners = mesh.face_vert_keys(face);
+        let tip = mesh.create_vertex(Vec3::new(2.0, 2.0, 0.0));
+        let wire_a = mesh.create_edge([corners[1], tip], EdgeCreateFlags::NONE);
+        let wire_b = mesh.create_edge([corners[2], tip], EdgeCreateFlags::NONE);
+        let loose = mesh.create_vertex(Vec3::new(5.0, 5.0, 0.0));
+
+        let result =
+            mesh.extrude_region_mixed(&[face], &[wire_a, wire_b], &[corners[1], tip, loose]);
+
+        let sources: Vec<VertexKey> = result.vert_map.iter().map(|&(s, _)| s).collect();
+        let mut expected = corners.to_vec();
+        expected.extend([tip, loose]);
+        assert_eq!(sources, expected);
+
+        let duplicates: std::collections::HashSet<VertexKey> =
+            result.vert_map.iter().map(|&(_, d)| d).collect();
+        assert_eq!(
+            duplicates.len(),
+            result.vert_map.len(),
+            "one duplicate each"
+        );
+        assert_eq!(mesh.vertex_count(), 12);
         mesh.validate_topology();
     }
 

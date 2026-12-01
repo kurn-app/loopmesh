@@ -598,14 +598,17 @@ impl ExtrudeVertDupLedger {
     }
 
     pub(crate) fn record_dup(&mut self, source: VertexKey, dup: VertexKey) {
-        if self.in_range(source) {
-            debug_assert!(
-                self.dup[source.as_usize()].map_or(true, |existing| existing == dup),
-                "two different duplicates claim ledger slot {source} — the source key was \
-                 recycled under the ledger",
-            );
-            self.dup[source.as_usize()] = Some(dup);
-        }
+        debug_assert!(
+            self.in_range(source),
+            "ledger source {source} is not below the pre-pass watermark — only originals \
+             may key the ledger",
+        );
+        debug_assert!(
+            self.dup[source.as_usize()].map_or(true, |existing| existing == dup),
+            "two different duplicates claim ledger slot {source} — the source key was \
+             recycled under the ledger",
+        );
+        self.dup[source.as_usize()] = Some(dup);
     }
 
     /// Drop `source`'s entries. The §8.3 wire-boundary kill destroys an
@@ -631,9 +634,12 @@ impl ExtrudeVertDupLedger {
     }
 
     pub(crate) fn record_side_edge(&mut self, source: VertexKey, edge: EdgeKey) {
-        if self.in_range(source) {
-            self.side_edge[source.as_usize()] = edge;
-        }
+        debug_assert!(
+            self.in_range(source),
+            "ledger source {source} is not below the pre-pass watermark — only originals \
+             may key the ledger",
+        );
+        self.side_edge[source.as_usize()] = edge;
     }
 }
 
