@@ -127,6 +127,13 @@ impl Ord for Candidate {
     }
 }
 
+/// One loop's stored value on a §4.2 island-gate layer, compared per component.
+#[derive(Clone, Copy, PartialEq)]
+enum LoopCdValue {
+    Float([f32; 4]),
+    Byte([u8; 4]),
+}
+
 /// The precomputed delimit-gate configuration for one operator run (§4).
 struct DelimitConfig {
     cmp_seam: bool,
@@ -141,7 +148,9 @@ struct DelimitConfig {
     angle_shape_threshold: Option<f32>,
     /// The UV (Vec2) loop layers consulted by the §4.2 `cmp_uvs` gate.
     uv_layers: Vec<crate::loopmesh::ElementAttributeKey>,
-    /// The colour (Vec4) loop layers consulted by the §4.2 `cmp_vcols` gate.
+    /// The colour loop layers consulted by the §4.2 `cmp_vcols` gate: every
+    /// float-colour (Vec4) and byte-colour (Vec4U8) layer, keyed on storage
+    /// alone so a byte layer without the colour role is still consulted.
     vcol_layers: Vec<crate::loopmesh::ElementAttributeKey>,
     /// The resolved per-face `material_index` layer key consulted by the §4.1
     /// `cmp_materials` gate, resolved once per run (mirroring `uv_layers` /
@@ -499,7 +508,10 @@ impl LoopMesh {
                 .filter(|(key, _)| {
                     matches!(
                         attribs.storage_of(*key),
-                        Some(crate::loopmesh::AttributeStorage::Vec4(_))
+                        Some(
+                            crate::loopmesh::AttributeStorage::Vec4(_)
+                                | crate::loopmesh::AttributeStorage::Vec4U8(_)
+                        )
                     )
                 })
                 .map(|(key, _)| key)
@@ -702,23 +714,27 @@ impl LoopMesh {
         true
     }
 
-    /// Read a loop's value from a Vec2 or Vec4 loop layer as a 4-vector for the
-    /// §4.2 contiguity comparison; the unused components stay zero. Exact
-    /// per-component equality, matching the dissolve-family island predicate.
+    /// Read a loop's value from a Vec2, Vec4 or Vec4U8 loop layer for the §4.2
+    /// contiguity comparison. Exact per-component equality of the stored
+    /// values, matching the dissolve-family island predicate; bytes are kept
+    /// as bytes so the comparison never goes through a lossy conversion.
     fn join_triangles_loop_cd(
         &self,
         layer: crate::loopmesh::ElementAttributeKey,
         loop_key: LoopKey,
-    ) -> [f32; 4] {
+    ) -> LoopCdValue {
         let attribs = self.loop_attribs();
         let slot = loop_key.as_usize();
         if let Some(uv) = attribs.get_vec2(layer, slot) {
-            return [uv[0], uv[1], 0.0, 0.0];
+            return LoopCdValue::Float([uv[0], uv[1], 0.0, 0.0]);
         }
         if let Some(col) = attribs.get_vec4(layer, slot) {
-            return col;
+            return LoopCdValue::Float(col);
         }
-        [0.0; 4]
+        if let Some(bytes) = attribs.get_vec4u8(layer, slot) {
+            return LoopCdValue::Byte(bytes);
+        }
+        LoopCdValue::Float([0.0; 4])
     }
 
     /// §5.3 — merge the two triangles flanking `edge` into one quad via the
@@ -1934,6 +1950,49 @@ mod tests {
         allowed.validate_topology();
     }
 
+    /// §4.2 consults byte-colour layers too, keyed on storage: a generic
+    /// (non-colour-role) Vec4U8 loop layer split across the diagonal blocks
+    /// the merge with `cmp_vcols` on.
+    #[test]
+    fn cmp_vcols_blocks_byte_colour_island_boundary() {
+        let layer_name = "byte_col";
+        let build = |mesh: &mut LoopMesh| -> (FaceKey, FaceKey) {
+            let (lower, upper, _) = two_tris_shared_edge(mesh);
+            (lower, upper)
+        };
+
+        let mut blocked = LoopMesh::new();
+        let col = register_byte_col_layer(&mut blocked, layer_name);
+        let (l, u) = build(&mut blocked);
+        set_loop_byte_cols_island_split(&mut blocked, l, u, col);
+        let blocked_result = blocked.join_triangles(
+            &[l, u],
+            JoinTrianglesParams {
+                cmp_vcols: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            blocked_result.joined.is_empty(),
+            "cmp_vcols gates the byte-colour seam"
+        );
+        assert_eq!(blocked.face_count(), 2);
+        blocked.validate_topology();
+
+        let mut allowed = LoopMesh::new();
+        let col = register_byte_col_layer(&mut allowed, layer_name);
+        let (l, u) = build(&mut allowed);
+        set_loop_byte_cols_island_split(&mut allowed, l, u, col);
+        let allowed_result = allowed.join_triangles(&[l, u], JoinTrianglesParams::default());
+        assert_eq!(
+            allowed_result.joined.len(),
+            1,
+            "cmp_vcols off merges across the byte-colour seam"
+        );
+        assert_eq!(allowed.face_count(), 1);
+        allowed.validate_topology();
+    }
+
     /// Build the §6.4 contested-influence fixture: a pre-existing quad `Q`
     /// plus a contested apex triangle `Ta` whose two candidate partners (`Tc`
     /// on the grid-aligned left, `Tb` on the unaligned right) build *congruent*
@@ -2238,6 +2297,14 @@ mod tests {
         .expect("colour layer registers")
     }
 
+    fn register_byte_col_layer(mesh: &mut LoopMesh, name: &'static str) -> ElementAttributeKey {
+        mesh.register_loop_attribute(ElementAttributeDesc::numeric(
+            AttributeKey::custom(name),
+            AttrType::Vec4U8,
+        ))
+        .expect("byte colour layer registers")
+    }
+
     /// Set per-loop UVs so the two triangles disagree at the shared-diagonal
     /// endpoints: the lower face's corners get one constant UV, the upper
     /// face's another, so the shared edge is an island boundary.
@@ -2269,6 +2336,24 @@ mod tests {
                     layer,
                     loop_key.as_usize(),
                     [value, value, value, 1.0],
+                );
+            }
+        }
+    }
+
+    fn set_loop_byte_cols_island_split(
+        mesh: &mut LoopMesh,
+        lower: FaceKey,
+        upper: FaceKey,
+        layer: ElementAttributeKey,
+    ) {
+        for face in [lower, upper] {
+            let value = if face == lower { 0 } else { 128 };
+            for loop_key in mesh.face_loop_keys(face) {
+                mesh.loop_attribs_mut().set_vec4u8(
+                    layer,
+                    loop_key.as_usize(),
+                    [value, value, value, 255],
                 );
             }
         }
