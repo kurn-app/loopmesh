@@ -19,6 +19,8 @@ impl LoopMesh {
         custom: Option<&CustomChains>,
         orientation: &CustomOrientation,
         emission: ChainEmission,
+        loop_slide: bool,
+        reconciled: &mut Vec<ReconciledOffset>,
         templates: &mut TemplateBank,
         chains: &mut Vec<EdgeEndChain>,
         face_subst: &mut Vec<FaceSubstitution>,
@@ -35,7 +37,15 @@ impl LoopMesh {
         let mut opening_edges: Vec<EdgeKey> = Vec::with_capacity(sectors.len());
 
         for sector in &sectors {
-            let position = self.solve_meet_point(vertex, vertex_position, sector, measure);
+            let position = self.junction_boundvert_position(
+                vertex,
+                vertex_position,
+                sector,
+                is_beveled,
+                measure,
+                loop_slide,
+                reconciled,
+            );
             // §5.2.4: not yet minted from the corner.
             let boundvert = self.create_vertex(position);
             result.verts.push(boundvert);

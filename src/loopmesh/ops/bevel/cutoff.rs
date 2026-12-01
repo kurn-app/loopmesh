@@ -153,6 +153,10 @@ impl LoopMesh {
             None => CustomOrientation::default(),
         };
 
+        // §8.8.4 / §8.8.5: every junction first, so a firing `loop_slide` sector records its
+        // flanking edges' reconciled far-end offsets before the terminals read them. The
+        // slide does not depend on the segment count (§8.8.6).
+        let mut reconciled: Vec<ReconciledOffset> = Vec::new();
         for &endpoint in &endpoints {
             if junctions.contains(&endpoint) {
                 // §8.9.3: the inner miter splits every non-reflex sector into an arc.
@@ -217,6 +221,8 @@ impl LoopMesh {
                         custom,
                         &orientation,
                         junction_emission,
+                        options.loop_slide,
+                        &mut reconciled,
                         &mut templates,
                         &mut chains,
                         &mut face_subst,
@@ -225,7 +231,10 @@ impl LoopMesh {
                         result,
                     );
                 }
-            } else {
+            }
+        }
+        for &endpoint in &endpoints {
+            if !junctions.contains(&endpoint) {
                 self.build_terminal_chains(
                     endpoint,
                     &beveled_set,
@@ -235,6 +244,7 @@ impl LoopMesh {
                     profile,
                     custom,
                     &orientation,
+                    &reconciled,
                     &mut templates,
                     &mut chains,
                     &mut face_subst,

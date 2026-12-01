@@ -283,6 +283,85 @@ fn edge_bevel_loop_slide_ripples_terminal_strip_verts_at_irregular_junction() {
     );
 }
 
+/// BEVEL.md §8.8.6: the slide does not depend on the segment count. At `segments = 2` every
+/// vert the one-segment bevel places — both slid apex boundverts and the four terminal strip
+/// verts carrying the §8.8.4 width-pass ripple — lands where it does at `segments = 1`; the
+/// extra verts are the profile chains' interior rungs.
+#[test]
+fn edge_bevel_loop_slide_is_segment_independent_at_irregular_junction() {
+    let build = |segments: u32| {
+        let (mut mesh, _apex, _spokes, [e01, e03]) = irregular_apex_junction();
+        let result = mesh.bevel(
+            &[e01.into(), e03.into()],
+            BevelOptions {
+                offset: 0.3,
+                affect: BevelAffect::Edges,
+                segments,
+                loop_slide: true,
+                ..Default::default()
+            },
+        );
+        mesh.validate_topology();
+        result
+            .verts
+            .iter()
+            .map(|&v| mesh.vertex_position(v))
+            .collect::<Vec<Vec3>>()
+    };
+    let single = build(1);
+    let multi = build(2);
+    assert_eq!(
+        single.len(),
+        6,
+        "two apex boundverts + four terminal strip verts"
+    );
+    for position in &single {
+        let nearest = multi
+            .iter()
+            .map(|other| (*other - *position).length())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            nearest < 1.0e-5,
+            "segments = 2 places the one-segment vert {position:?} too (nearest {nearest})",
+        );
+    }
+}
+
+/// BEVEL.md §8.8.3: under `PERCENT` a firing sector slides its boundvert the percentage of
+/// the leg's own length, with no angle solve — at `segments = 3` as at one segment
+/// (§8.8.6). Spokes {0,1}, {0,3}, {0,4} leave spoke {0,2} the lone leg of one sector.
+#[test]
+fn edge_bevel_loop_slide_percent_slides_leg_fraction_at_three_segments() {
+    let (mut mesh, apex, spokes, [e01, e03]) = irregular_apex_junction();
+    let e04 = mesh
+        .query_edge_exists(apex, spokes[3])
+        .expect("spoke {0,4}");
+    let apex_pos = mesh.vertex_position(apex);
+    let leg_far = mesh.vertex_position(spokes[1]);
+    let result = mesh.bevel(
+        &[e01.into(), e03.into(), e04.into()],
+        BevelOptions {
+            offset: 10.0,
+            offset_type: BevelOffsetType::Percent,
+            affect: BevelAffect::Edges,
+            segments: 3,
+            loop_slide: true,
+            ..Default::default()
+        },
+    );
+    mesh.validate_topology();
+    let expected = apex_pos + (leg_far - apex_pos) * 0.1;
+    let nearest = result
+        .verts
+        .iter()
+        .map(|&v| (mesh.vertex_position(v) - expected).length())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        nearest < 1.0e-5,
+        "the slid boundvert sits 10% along leg {{0,2}} at {expected:?} (nearest {nearest})",
+    );
+}
+
 /// Like `irregular_apex_junction`, but the firing sector's silhouette leg
 /// (spoke {0,2}) lies exactly in the `z = 0` plane, so "on the leg's line"
 /// means `z ≈ 0` directly. The two bounding beveled edges {0,1}/{0,3} rise out

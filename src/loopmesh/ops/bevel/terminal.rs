@@ -32,6 +32,7 @@ impl LoopMesh {
         profile: f32,
         custom: Option<&CustomChains>,
         orientation: &CustomOrientation,
+        reconciled: &[ReconciledOffset],
         templates: &mut TemplateBank,
         chains: &mut Vec<EdgeEndChain>,
         face_subst: &mut Vec<FaceSubstitution>,
@@ -82,10 +83,12 @@ impl LoopMesh {
         };
 
         // §7.9.1: the strip vert on `start_leg`'s side reads `E`'s left offset, the one on
-        // `end_leg`'s side its right one.
+        // `end_leg`'s side its right one — each as §7.6.4 reconciled it, should a firing
+        // `loop_slide` at `E`'s other end have shifted it (§8.8.5).
         let sides = self.terminal_side_offsets(vertex, edge, &legs, measure);
         let strip_for_face = |this: &mut Self, face: FaceKey, result: &mut BevelResult| {
-            let side_offset = sides.beside(face == legs.start_face);
+            let spec = sides.beside(face == legs.start_face);
+            let side_offset = reconciled_offset(reconciled, edge, face, spec);
             let position =
                 this.terminal_flank_position(vertex, edge, &legs, face, side_offset, measure);
             // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
