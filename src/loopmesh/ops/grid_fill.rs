@@ -180,6 +180,15 @@ impl LoopMesh {
                 .iter()
                 .map(|&v| self.vertex_position(v))
                 .collect();
+            let flip = self.grid_winding_flip(
+                [&loop_a, &loop_b, &rail_left, &rail_right],
+                [
+                    &grid_identity_pieces(cols),
+                    &grid_identity_pieces(cols),
+                    &grid_identity_pieces(rows),
+                    &grid_identity_pieces(rows),
+                ],
+            );
             return self.grid_assemble(
                 cols,
                 rows,
@@ -191,6 +200,7 @@ impl LoopMesh {
                 &loop_b,
                 &rail_left,
                 &rail_right,
+                flip,
                 params,
             );
         }
@@ -206,10 +216,16 @@ impl LoopMesh {
         // feed the §5/§6 interior interpolation; `*_key` carry the per-slot
         // vertex, with every scaffold slot already mapped to the perimeter vertex
         // it collapses into, so no scaffold vertex survives in the result.
-        let (bottom_pos, bottom_key) = self.grid_expand_member(&loop_a, cols);
-        let (top_pos, top_key) = self.grid_expand_member(&loop_b, cols);
-        let (left_pos, left_key) = self.grid_expand_member(&rail_left, rows);
-        let (right_pos, right_key) = self.grid_expand_member(&rail_right, rows);
+        let (bottom_pos, bottom_key, bottom_pieces) = self.grid_expand_member(&loop_a, cols);
+        let (top_pos, top_key, top_pieces) = self.grid_expand_member(&loop_b, cols);
+        let (left_pos, left_key, left_pieces) = self.grid_expand_member(&rail_left, rows);
+        let (right_pos, right_key, right_pieces) = self.grid_expand_member(&rail_right, rows);
+        // §4.2 — the vote walks the expanded members, so each piece of a
+        // scaffold-split edge votes on its own.
+        let flip = self.grid_winding_flip(
+            [&loop_a, &loop_b, &rail_left, &rail_right],
+            [&bottom_pieces, &top_pieces, &left_pieces, &right_pieces],
+        );
         self.grid_assemble(
             cols,
             rows,
@@ -221,6 +237,7 @@ impl LoopMesh {
             &top_key,
             &left_key,
             &right_key,
+            flip,
             params,
         )
     }
@@ -244,6 +261,7 @@ impl LoopMesh {
         top_key: &[VertexKey],
         left_key: &[VertexKey],
         right_key: &[VertexKey],
+        flip: bool,
         params: &GridFillParams,
     ) -> GridFillResult {
         // §4.1 — write the perimeter into the lattice. The four corners are
@@ -271,9 +289,6 @@ impl LoopMesh {
             params.use_interp_simple,
         );
 
-        // §4.2 — settle the build winding against any bordering surface.
-        let flip = self.grid_winding_flip(&grid);
-
         // §7 / §3.4 Phase 3 — one face per lattice cell. A cell with four distinct
         // corners is a quad; a cell that lost a corner to a scaffold collapse has
         // a consecutive duplicate, which drops out to leave a triangle. A fully
@@ -281,19 +296,21 @@ impl LoopMesh {
         let mut result = GridFillResult::default();
         for x in 0..cols - 1 {
             for y in 0..rows - 1 {
+                // §7 — the base order (counter-clockwise in lattice
+                // coordinates) unless the §4.2 vote flipped the grid.
                 let raw: [VertexKey; 4] = if flip {
                     [
                         grid.get(x, y),
-                        grid.get(x + 1, y),
-                        grid.get(x + 1, y + 1),
                         grid.get(x, y + 1),
+                        grid.get(x + 1, y + 1),
+                        grid.get(x + 1, y),
                     ]
                 } else {
                     [
-                        grid.get(x, y),
-                        grid.get(x, y + 1),
-                        grid.get(x + 1, y + 1),
                         grid.get(x + 1, y),
+                        grid.get(x + 1, y + 1),
+                        grid.get(x, y + 1),
+                        grid.get(x, y),
                     ]
                 };
                 let mut corners: SmallVec<[VertexKey; 4]> = SmallVec::new();
@@ -475,27 +492,39 @@ impl LoopMesh {
     /// at the end of each doubling pass, carrying unbroken into the spread pass.
     /// The two member endpoints are always slot 0 and slot `target−1`, so the four
     /// lattice corners stay real. An already-full member is the identity.
+    ///
+    /// The third result maps each expanded segment (slot `i` to `i + 1`) to the
+    /// member segment it is a piece of, which the §4.2 vote needs: a collapsed
+    /// slot profile alone cannot tell which neighbouring edge a repeated survivor
+    /// split.
     fn grid_expand_member(
         &self,
         members: &[VertexKey],
         target: usize,
-    ) -> (Vec<Vec3>, Vec<VertexKey>) {
+    ) -> (Vec<Vec3>, Vec<VertexKey>, Vec<usize>) {
         let real_positions: Vec<Vec3> = members.iter().map(|&v| self.vertex_position(v)).collect();
         let count = members.len();
         if count == target {
-            return (real_positions, members.to_vec());
+            return (
+                real_positions,
+                members.to_vec(),
+                grid_identity_pieces(count),
+            );
         }
 
         // Each slot resolves to the member index it carries; scaffolds resolve to
         // their collapse survivor. Start as the identity over the real vertices.
         let mut slots: Vec<usize> = (0..count).collect();
+        let mut pieces: Vec<usize> = grid_identity_pieces(count);
         let mut survive_processed = true;
 
         // Doubling pass — while the member is under half the target, insert one
         // scaffold per current slot, taking `current → 2·current`.
         while 2 * slots.len() < target {
             let base = std::mem::take(&mut slots);
+            let base_pieces = std::mem::take(&mut pieces);
             let mut next = Vec::with_capacity(base.len() * 2);
+            let mut next_pieces = Vec::with_capacity(base.len() * 2);
             for j in 0..base.len() {
                 if j + 1 < base.len() {
                     // Forward split of the segment ahead: the processed slot is
@@ -507,6 +536,8 @@ impl LoopMesh {
                     };
                     next.push(base[j]);
                     next.push(survivor);
+                    next_pieces.push(base_pieces[j]);
+                    next_pieces.push(base_pieces[j]);
                 } else {
                     // The final slot has no segment ahead, so it splits the
                     // segment behind it; the neighbour is its predecessor (the
@@ -519,12 +550,14 @@ impl LoopMesh {
                     };
                     next.push(survivor);
                     next.push(base[j]);
+                    next_pieces.push(base_pieces[j - 1]);
                 }
                 survive_processed = !survive_processed;
             }
             // One extra toggle closes the doubling pass, carrying into the next.
             survive_processed = !survive_processed;
             slots = next;
+            pieces = next_pieces;
         }
 
         // Spread pass — scatter the remaining scaffolds one per even-width bucket
@@ -556,13 +589,14 @@ impl LoopMesh {
                 position
             };
             slots.insert(insert_at, survivor);
+            pieces.insert(insert_at - 1, pieces[insert_at - 1]);
             survive_processed = !survive_processed;
             offset += 1;
         }
 
         let positions: Vec<Vec3> = slots.iter().map(|&m| real_positions[m]).collect();
         let keys: Vec<VertexKey> = slots.iter().map(|&m| members[m]).collect();
-        (positions, keys)
+        (positions, keys, pieces)
     }
 
     /// §5/§6 — fill every interior lattice cell with a freshly created vertex,
@@ -638,47 +672,42 @@ impl LoopMesh {
         }
     }
 
-    /// §4.2 — winding vote. Each perimeter edge that already borders exactly one
-    /// face votes on whether the grid's default build would wind incoherently
-    /// with that surface; a positive tally flips the build. A free wire frame
-    /// scores zero and keeps the default orientation.
-    fn grid_winding_flip(&self, grid: &Lattice) -> bool {
-        let cols = grid.cols;
-        let rows = grid.rows;
+    /// §4.2 — winding vote over the four members `[side A, side B, rail_left,
+    /// rail_right]`, each walked in its stored order through its expanded
+    /// segments (`pieces[i]` names the member segment expanded segment `i` is a
+    /// piece of). Every piece whose edge borders exactly one face votes `+1` when
+    /// that face runs the edge opposite to the base-order quad, `−1` when the same
+    /// way. A strictly negative tally flips the grid; a free frame tallies zero
+    /// and keeps the base order.
+    fn grid_winding_flip(&self, members: [&[VertexKey]; 4], pieces: [&[usize]; 4]) -> bool {
+        // Base-order quads run side A and rail_right along their stored order,
+        // side B and rail_left against it.
+        const BASE_RUNS_ALONG: [bool; 4] = [true, false, false, true];
         let mut tally: i32 = 0;
-
-        // The directed perimeter edges as the *default* build traverses them.
-        // Opposite sides run in opposite senses, which the directions encode
-        // directly (so no separate per-side sign is needed).
-        let mut directed: Vec<(VertexKey, VertexKey)> = Vec::new();
-        for x in 0..cols - 1 {
-            directed.push((grid.get(x + 1, 0), grid.get(x, 0)));
-            directed.push((grid.get(x, rows - 1), grid.get(x + 1, rows - 1)));
-        }
-        for y in 0..rows - 1 {
-            directed.push((grid.get(0, y), grid.get(0, y + 1)));
-            directed.push((grid.get(cols - 1, y + 1), grid.get(cols - 1, y)));
-        }
-
-        for (from_vertex, to_vertex) in directed {
-            let Some(edge) = self.query_edge_exists(from_vertex, to_vertex) else {
-                continue;
-            };
-            let radial = self.edge_loop_keys(edge);
-            if radial.len() != 1 {
-                continue;
-            }
-            // Coherent neighbours traverse a shared edge in opposite senses. If
-            // the bordering face already traverses from→to the way the grid
-            // would, the grid is incoherent → vote to flip.
-            if self.loop_vertex(radial[0]) == from_vertex {
-                tally += 1;
-            } else {
-                tally -= 1;
+        for side in 0..4 {
+            let member = members[side];
+            for &segment in pieces[side] {
+                let from_vertex = member[segment];
+                let to_vertex = member[segment + 1];
+                let Some(edge) = self.query_edge_exists(from_vertex, to_vertex) else {
+                    continue;
+                };
+                let mut radial = self.edge_radial_iter(edge);
+                let Some(only_loop) = radial.next() else {
+                    continue;
+                };
+                if radial.next().is_some() {
+                    continue;
+                }
+                let neighbour_runs_along = self.loop_vertex(only_loop) == from_vertex;
+                if neighbour_runs_along == BASE_RUNS_ALONG[side] {
+                    tally -= 1;
+                } else {
+                    tally += 1;
+                }
             }
         }
-
-        tally > 0
+        tally < 0
     }
 }
 
@@ -719,6 +748,12 @@ fn grid_walk_arm(
         arrived = next_edge;
     }
     Some(arm)
+}
+
+/// The segment map of an unexpanded member of `count` vertices: segment `i` is
+/// its own piece.
+fn grid_identity_pieces(count: usize) -> Vec<usize> {
+    (0..count.saturating_sub(1)).collect()
 }
 
 /// §3.3 — the two rails overlap when they share any vertex (a clean rectangle's
@@ -955,6 +990,100 @@ mod tests {
                 );
             }
             mesh.validate_topology();
+        }
+    }
+
+    #[test]
+    fn free_frame_builds_in_base_order() {
+        // §4.2 / §7 — a free frame tallies zero and keeps the base order. The
+        // lowest edge is the bottom side created `(0,0) → (1,0)`, so `a_first` is
+        // `(1,0)` and the lone quad is `(a_last, b_last, b_first, a_first)`.
+        let mut mesh = LoopMesh::new();
+        let side_edges = rect_wire_ring(&mut mesh, 2, 2, 0.0);
+        let result = mesh.grid_fill(&side_edges, &GridFillParams::default());
+        assert_eq!(result.faces().len(), 1);
+        let corners: Vec<Vec3> = mesh
+            .face_vert_keys(result.faces()[0])
+            .iter()
+            .map(|&v| mesh.vertex_position(v))
+            .collect();
+        assert_eq!(
+            corners,
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            ],
+        );
+
+        // Every quad of a larger free frame shares that winding.
+        let mut mesh = LoopMesh::new();
+        let side_edges = rect_wire_ring(&mut mesh, 4, 3, 0.0);
+        let result = mesh.grid_fill(&side_edges, &GridFillParams::default());
+        assert_eq!(result.faces().len(), 6);
+        for &face in result.faces() {
+            assert!(mesh.face_normal(face).z < -0.99, "free-frame quad faces -z");
+        }
+    }
+
+    #[test]
+    fn rim_vote_winds_with_bordering_faces() {
+        // §4.2 — a single face bordering one member decides the vote: wound
+        // against the base-order quad it tallies `+1` (base order kept), wound
+        // with it `−1` (flipped). On the 2x2 ring the four edges are side A, side
+        // B and the two rails, so placing the face on each edge in both windings
+        // exercises every member's sign; a wrong sign in any one leaves that
+        // fill incoherent with its neighbour.
+        // (edge start, edge end, outward offset) for the four ring edges.
+        let ring_edges = [
+            (
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::NEG_Y,
+            ),
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::Y),
+            (
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::NEG_X,
+            ),
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::X),
+        ];
+        for (start, end, outward) in ring_edges {
+            for neighbour_reversed in [false, true] {
+                let mut mesh = LoopMesh::new();
+                let side_edges = rect_wire_ring(&mut mesh, 2, 2, 0.0);
+                let at = |mesh: &LoopMesh, position: Vec3| {
+                    mesh.vert_keys()
+                        .into_iter()
+                        .find(|&v| mesh.vertex_position(v) == position)
+                        .expect("ring corner exists")
+                };
+                let start_vertex = at(&mesh, start);
+                let end_vertex = at(&mesh, end);
+                let outer_start = mesh.create_vertex(start + outward);
+                let outer_end = mesh.create_vertex(end + outward);
+                let mut ring = vec![start_vertex, end_vertex, outer_end, outer_start];
+                if neighbour_reversed {
+                    ring.reverse();
+                }
+                let neighbour = mesh.face_create_verts(&ring, FaceCreateFlags::NO_DUPLICATE);
+                mesh.face_normal_update(neighbour);
+                let result = mesh.grid_fill(&side_edges, &GridFillParams::default());
+                assert_eq!(
+                    result.faces().len(),
+                    1,
+                    "edge {start}..{end} fills one quad"
+                );
+                let neighbour_z = mesh.face_normal(neighbour).z;
+                let fill_z = mesh.face_normal(result.faces()[0]).z;
+                assert!(
+                    neighbour_z * fill_z > 0.99,
+                    "edge {start}..{end}, reversed {neighbour_reversed}: fill winds with its \
+                     neighbour (neighbour z {neighbour_z}, fill z {fill_z})",
+                );
+            }
         }
     }
 
@@ -1749,9 +1878,21 @@ mod tests {
     /// the member index each slot resolves to (a scaffold resolves to its collapse
     /// survivor). `[0, 0, 1, 2, 3, 3]` is the outer-cell fan of a `4→6` expand.
     fn expand_profile(mesh: &LoopMesh, members: &[VertexKey], target: usize) -> Vec<usize> {
-        let (positions, keys) = mesh.grid_expand_member(members, target);
+        let (positions, keys, pieces) = mesh.grid_expand_member(members, target);
         assert_eq!(positions.len(), target, "one position per lattice slot");
         assert_eq!(keys.len(), target, "one key per lattice slot");
+        assert_eq!(pieces.len(), target - 1, "one piece per lattice segment");
+        for (slot, &segment) in pieces.iter().enumerate() {
+            let ends = [members[segment], members[segment + 1]];
+            assert!(
+                ends.contains(&keys[slot]) && ends.contains(&keys[slot + 1]),
+                "lattice segment {slot} lies on member segment {segment}",
+            );
+        }
+        assert!(
+            pieces.windows(2).all(|pair| pair[0] <= pair[1]),
+            "pieces run along the member in order",
+        );
         keys.iter()
             .map(|k| {
                 members
@@ -1760,6 +1901,12 @@ mod tests {
                     .expect("every slot resolves to a real member vertex")
             })
             .collect()
+    }
+
+    /// The segment map of `grid_expand_member`: the member segment each lattice
+    /// segment is a piece of.
+    fn expand_pieces(mesh: &LoopMesh, members: &[VertexKey], target: usize) -> Vec<usize> {
+        mesh.grid_expand_member(members, target).2
     }
 
     #[test]
@@ -1778,6 +1925,9 @@ mod tests {
         // destination-ward (m3) → the outer-cell fan.
         let m4 = make(&mut mesh, 4);
         assert_eq!(expand_profile(&mesh, &m4, 6), vec![0, 0, 1, 2, 3, 3]);
+        // Its segment map: the first scaffold splits segment 0, the second
+        // splits segment 2 (its survivor m3 is segment 2's destination-ward end).
+        assert_eq!(expand_pieces(&mesh, &m4, 6), vec![0, 0, 1, 2, 2]);
         // Identity when already full.
         assert_eq!(expand_profile(&mesh, &m4, 4), vec![0, 1, 2, 3]);
 
@@ -1786,6 +1936,9 @@ mod tests {
         // scaffold origin-ward on m1.
         let m3 = make(&mut mesh, 3);
         assert_eq!(expand_profile(&mesh, &m3, 7), vec![0, 0, 1, 1, 2, 2, 2]);
+        // Every repeated m1 and m2 slot is a piece of segment 1, which the
+        // profile alone cannot tell from segment 0 or a neighbour.
+        assert_eq!(expand_pieces(&mesh, &m3, 7), vec![0, 0, 1, 1, 1, 1]);
 
         // Minimal single-scaffold axes are unchanged from the earlier ✅ rows.
         let m2 = make(&mut mesh, 2);
