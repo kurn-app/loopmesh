@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use crate::loopmesh::*;
 
@@ -34,12 +34,51 @@ impl HolesFillResult {
     }
 }
 
-/// Which of the two opposing breadth-first fronts has claimed a vertex during the
-/// §4.2 two-front walk.
+/// Which of the two opposing fronts has claimed a vertex during one §4.2 search.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Front {
     Near,
     Far,
+}
+
+/// What one search attempt records on a vertex it claims (§4.2).
+#[derive(Copy, Clone)]
+struct Claim {
+    front: Front,
+    /// The vertex this one was reached from; for a root, the other root.
+    predecessor: VertexKey,
+    is_root: bool,
+    /// The face bordered by the edge this vertex was reached through (for a
+    /// root, the seed's face). A fillable edge borders at most one face.
+    face: Option<FaceKey>,
+    /// The §4.3 spans-distinct-faces flag of this vertex's half-path.
+    spans_distinct: bool,
+}
+
+/// An accepted cycle: its corners in §4.6 order, the rings it cost, and the
+/// seed of the search that found it.
+struct FoundCycle {
+    corners: Vec<VertexKey>,
+    cost: usize,
+    seed: EdgeKey,
+}
+
+enum SearchOutcome {
+    Found(FoundCycle),
+    /// The fronts ran out of net: the seed is removed from the net (§4.1).
+    Exhausted,
+    /// A refinement search reached its budget: the seed keeps its tag (§4.5).
+    OverBudget,
+}
+
+/// The result of processing one vertex of a ring.
+enum VertexStep {
+    Accepted {
+        connecting: EdgeKey,
+    },
+    /// `Some` when the vertex had one candidate edge and it claimed a new
+    /// vertex, which is then processed at once as part of the same ring.
+    Continue(Option<VertexKey>),
 }
 
 impl LoopMesh {
@@ -53,9 +92,9 @@ impl LoopMesh {
     /// the §3 boundary-net tagging, the §4 two-front minimal-cycle fill (§4.1
     /// fillable edges / failed-seed net removal, §4.2 two-front breadth-first
     /// walk, §4.3 per-front spans-distinct-faces gate, §4.4 overlap rejection,
-    /// §4.5 termination, §4.6 cap build), the §5 `sides` post-fill deletion of
-    /// oversized caps, and the §6 winding coherence (§6.2) with the §6.3
-    /// free-wire geometric-normal fallback.
+    /// §4.5 refinement and seed order, §4.6 cap build), the §5 `sides` post-fill
+    /// deletion of oversized caps, and the §6 attribute / winding flood with the
+    /// §6.3 normal recalculation of caps the flood never reaches.
     ///
     /// `sides` is **not** a search constraint: the fill runs unconstrained, then
     /// any cap with more than `sides` corners is deleted (`sides == 0` keeps all,
@@ -85,9 +124,10 @@ impl LoopMesh {
             });
         }
 
-        // §6.1 — flood the surrounding surface's attributes into the surviving
-        // caps. A free-wire cap the flood never reaches keeps its defaults (§6.3).
-        self.holes_fill_inherit_attributes(&new_caps);
+        // §6 — inherit the surrounding surface's attributes and winding; caps
+        // the flood never reaches keep default attributes and are oriented by a
+        // normal recalculation over that set (§6.3).
+        self.holes_fill_settle_caps(&new_caps);
 
         result.faces = new_caps;
         result
@@ -95,17 +135,16 @@ impl LoopMesh {
 
     /// §3 + §4 — the shared **edgenet minimal-cycle fill** core, reused verbatim
     /// by [`LoopMesh::holes_fill`] and [`LoopMesh::edgenet_fill`]. Tags the
-    /// working net (§3), then repeatedly finds the smallest fillable cycle in the
-    /// tagged subset and caps it with a single n-gon (§4.1–§4.6) until no fillable
-    /// tagged edge remains, returning every new cap with a refreshed geometric
-    /// normal (NORMALS_CALC / §6.3).
+    /// working net (§3), then repeatedly draws a seed, finds the cheapest cycle
+    /// through it and caps that cycle with a single n-gon (§4.1–§4.6) until no
+    /// fillable tagged edge remains. Every cap is returned in creation order with
+    /// its normal refreshed from its §4.6 corner order.
     ///
-    /// Neither the `sides` post-fill deletion (holes-fill §5) nor the §6 attribute
-    /// flood is part of the core — those are the per-operator wrappers that the
-    /// two fill operators apply around this identical engine.
+    /// Neither the `sides` post-fill deletion (holes-fill §5) nor the §6
+    /// attribute / winding settlement is part of the core — those are the
+    /// per-operator wrappers applied around this identical engine.
     pub(crate) fn edgenet_minimal_cycle_fill(&mut self, edges: &[EdgeKey]) -> Vec<FaceKey> {
-        // §3 — tag the working net: only these edges are ever stepped along or
-        // seeded from. A degenerate self-edge can bound no cell and is dropped.
+        // §3 — tag the working net. A degenerate self-edge can bound no cell.
         let mut tagged: HashSet<EdgeKey> = HashSet::with_capacity(edges.len());
         for &edge in edges {
             let [a, b] = self.edge_vert_keys(edge);
@@ -118,64 +157,59 @@ impl LoopMesh {
             return Vec::new();
         }
 
-        // §4.3 / §4.5 — seeds are drawn in mesh/insertion order, not input order:
-        // the per-front gate's refusal of an interior-edge net depends on offering
-        // a face-bordering edge before a wire diagonal (§4.3 worked example), and
-        // that mesh order is ascending edge-index order. Only tagged edges can
-        // seed, so the candidate list is the tagged subset sorted into that order —
-        // equivalent to enumerating the whole edge slab and keeping the tagged ones,
-        // but O(k log k) in the tagged count instead of O(total_edges).
-        let mut candidates: Vec<EdgeKey> = tagged.iter().copied().collect();
-        candidates.sort_by_key(|edge| edge.as_usize());
-
-        let mut new_caps: Vec<FaceKey> = Vec::new();
-        // The net shrinks monotonically: a seed that closes no acceptable cycle is
-        // *removed* from the tagged net (§4.1), so it can never serve as a path or
-        // connecting edge again — that is what makes a per-front refusal final
-        // (§4.3) and what terminates the free-wire case (§4.5). A successful cap's
-        // rim edges, by contrast, stay tagged and may be re-seeded; re-capping is
-        // prevented by the §4.4 overlap rejection, not by a one-shot-seed guard.
-        //
-        // Fillability is monotone within this loop (faces are only added, tags only
-        // removed), so a candidate proven non-fillable stays non-fillable. A cursor
-        // therefore advances past exhausted candidates once and never rescans them,
-        // while a still-fillable successful seed keeps its cursor slot and is
-        // re-offered on the next pass (where §4.4 refuses the duplicate and prunes
-        // it) — reproducing the old "find first fillable from 0" draw order without
-        // the O(n²) rescan.
+        // §4.5 — with the seed stack empty, the next seed is the first fillable
+        // edge in mesh edge order. Fillability only ever drops within this loop
+        // (faces are added, tags removed), so a cursor over the tagged edges in
+        // that order never needs to rescan an edge it has passed.
+        let mut mesh_order: Vec<EdgeKey> = tagged.iter().copied().collect();
+        mesh_order.sort_by_key(|edge| edge.as_usize());
         let mut cursor = 0;
+
+        let mut seed_stack: Vec<EdgeKey> = Vec::new();
+        let mut new_caps: Vec<FaceKey> = Vec::new();
         loop {
-            // §4.1 — skip past candidates no longer fillable: a rim edge an earlier
-            // cap turned manifold, or a failed seed that was untagged.
-            while cursor < candidates.len()
-                && !self.holes_fill_fillable(candidates[cursor], &tagged)
-            {
-                cursor += 1;
-            }
-            let Some(&seed) = candidates.get(cursor) else {
-                break;
-            };
-            if let Some(cycle) = self.holes_fill_min_cycle(seed, &tagged) {
-                // §4.6 + §6.2 — materialise the cap, wound coherently with any
-                // surrounding surface. The seed and its rim stay tagged, so the
-                // cursor is left in place to re-offer the seed next pass.
-                let cap = self.holes_fill_build_cap(&cycle);
-                new_caps.push(cap);
+            let seed = if let Some(edge) = seed_stack.pop() {
+                if !self.holes_fill_fillable(edge, &tagged) {
+                    continue;
+                }
+                edge
             } else {
-                // §4.1 — failed seed: remove it from the net so no later seeding
-                // can reconstruct a cycle across it. It is now non-fillable, so the
-                // cursor advances past it on the next pass.
-                tagged.remove(&seed);
+                while cursor < mesh_order.len()
+                    && !self.holes_fill_fillable(mesh_order[cursor], &tagged)
+                {
+                    cursor += 1;
+                }
+                match mesh_order.get(cursor) {
+                    Some(&edge) => edge,
+                    None => break,
+                }
+            };
+
+            let Some(cycle) = self.holes_fill_cheapest_cycle(seed, &mut tagged) else {
+                continue;
+            };
+
+            // §4.6 — the cap's corner order is the cycle's; no winding vote.
+            let cap = self.face_create_verts(&cycle.corners, FaceCreateFlags::NO_DUPLICATE);
+            new_caps.push(cap);
+
+            // §4.5 — queue the cap's still-fillable sides in corner order, so the
+            // closing side (the producing search's seed) is drawn first.
+            let corner_count = cycle.corners.len();
+            for index in 0..corner_count {
+                let from = cycle.corners[index];
+                let to = cycle.corners[(index + 1) % corner_count];
+                if let Some(side) = self.query_edge_exists(from, to) {
+                    if self.holes_fill_fillable(side, &tagged) {
+                        seed_stack.push(side);
+                    }
+                }
             }
         }
 
-        // §6.3 / NORMALS_CALC — refresh every cap's face normal. A surface cap was
-        // already wound coherently (§6.2); a free-wire cap has no surface to
-        // inherit from, so this geometric recompute is its only normal source.
         for &cap in &new_caps {
             self.face_normal_update(cap);
         }
-
         new_caps
     }
 
@@ -183,307 +217,275 @@ impl LoopMesh {
     /// tag *and* borders zero or one face (wire or boundary). An edge already
     /// bordering two faces is full; capping it again would make it non-manifold.
     fn holes_fill_fillable(&self, edge: EdgeKey, tagged: &HashSet<EdgeKey>) -> bool {
-        tagged.contains(&edge) && self.edge_radial_iter(edge).count() <= 1
+        if !tagged.contains(&edge) {
+            return false;
+        }
+        let mut radial = self.edge_radial_iter(edge);
+        radial.next().is_none() || radial.next().is_none()
     }
 
-    /// §4.2 — the two-front breadth-first walk. Plant the seed edge's two
-    /// endpoints as the roots of opposing fronts and grow both outward along
-    /// fillable tagged edges until they touch across a connecting edge, closing
-    /// the smallest cycle reachable from the seed. Returns the cycle's ordered
-    /// vertex ring, or `None` if no acceptable cycle closes.
-    fn holes_fill_min_cycle(
+    /// The face a fillable edge borders, if any (it borders at most one).
+    fn holes_fill_edge_face(&self, edge: EdgeKey) -> Option<FaceKey> {
+        self.edge_radial_iter(edge)
+            .next()
+            .map(|radial| self.loop_face(radial))
+    }
+
+    /// §4.2 + §4.5 — run the main search from `seed` and, when its cycle cost a
+    /// ring or more, try to replace it with a cheaper cycle through each of its
+    /// sides. Every search that runs out of net removes its seed from `tagged`.
+    fn holes_fill_cheapest_cycle(
+        &self,
+        seed: EdgeKey,
+        tagged: &mut HashSet<EdgeKey>,
+    ) -> Option<FoundCycle> {
+        let mut best = match self.holes_fill_search(seed, tagged, None) {
+            SearchOutcome::Found(cycle) => cycle,
+            SearchOutcome::Exhausted | SearchOutcome::OverBudget => {
+                tagged.remove(&seed);
+                return None;
+            }
+        };
+        if best.cost == 0 {
+            return Some(best);
+        }
+
+        // The sides tried are always the original candidate's, each paired with
+        // the corner before it, starting from corner 0 and the last corner.
+        let original_corners = best.corners.clone();
+        let original_seed = best.seed;
+        let corner_count = original_corners.len();
+        for index in 0..corner_count {
+            let corner = original_corners[index];
+            let previous = original_corners[(index + corner_count - 1) % corner_count];
+            let Some(side) = self.query_edge_exists(corner, previous) else {
+                continue;
+            };
+            if side == original_seed {
+                continue;
+            }
+            match self.holes_fill_search(side, tagged, Some(best.cost)) {
+                SearchOutcome::Found(cycle) => best = cycle,
+                SearchOutcome::Exhausted => {
+                    tagged.remove(&side);
+                }
+                SearchOutcome::OverBudget => {}
+            }
+        }
+        Some(best)
+    }
+
+    /// §4.2 — the two-front ring search from `seed`. The seed's first endpoint
+    /// roots the near front and its second the far front. With a `budget`, the
+    /// search gives up before starting a ring once that many rings have passed.
+    fn holes_fill_search(
         &self,
         seed: EdgeKey,
         tagged: &HashSet<EdgeKey>,
-    ) -> Option<Vec<VertexKey>> {
-        let [root_near, root_far] = self.edge_vert_keys(seed);
+        budget: Option<usize>,
+    ) -> SearchOutcome {
+        let [near_root, far_root] = self.edge_vert_keys(seed);
+        let seed_face = self.holes_fill_edge_face(seed);
+        let root_spans = seed_face.is_none();
 
-        // §4.3 detail 1 — the spans-distinct-faces flag is seeded from the *seed
-        // edge's* bordering face. A wire seed (no bordering face) raises both
-        // fronts' flags from the outset; otherwise both fronts start confined to
-        // the seed's single bordering face and only a step that leaves that face
-        // (or a wire step) raises the flag.
-        let seed_face: Option<FaceKey> = self.edge_face_keys(seed).first().copied();
-        let root_flag = seed_face.is_none();
+        let mut claims: HashMap<VertexKey, Claim> = HashMap::new();
+        claims.insert(
+            near_root,
+            Claim {
+                front: Front::Near,
+                predecessor: far_root,
+                is_root: true,
+                face: seed_face,
+                spans_distinct: root_spans,
+            },
+        );
+        claims.insert(
+            far_root,
+            Claim {
+                front: Front::Far,
+                predecessor: near_root,
+                is_root: true,
+                face: seed_face,
+                spans_distinct: root_spans,
+            },
+        );
 
-        let mut claimed: HashMap<VertexKey, Front> = HashMap::new();
-        let mut pred: HashMap<VertexKey, (VertexKey, EdgeKey)> = HashMap::new();
-        // §4.3 detail 2 — the flag is per-front and *sticky*: once raised on a
-        // path it stays raised. Carried per claimed vertex (the flag of the path
-        // root → that vertex).
-        let mut spans: HashMap<VertexKey, bool> = HashMap::new();
-        let mut queue: VecDeque<VertexKey> = VecDeque::new();
-
-        claimed.insert(root_near, Front::Near);
-        claimed.insert(root_far, Front::Far);
-        spans.insert(root_near, root_flag);
-        spans.insert(root_far, root_flag);
-        // Both roots seeded at depth 0, then a strict FIFO expands in lockstep
-        // breadth-first rings, so the first connecting edge found closes a
-        // minimal-length cycle (§4.2). The far root is enqueued first: when both
-        // fronts race for one shared vertex in the same ring, the far front claims
-        // it and the near front's step becomes the bare connecting edge — the order
-        // the §4.3 worked example relies on for the interior-net refusal.
-        queue.push_back(root_far);
-        queue.push_back(root_near);
-
-        while let Some(vertex) = queue.pop_front() {
-            let front = claimed[&vertex];
-            let vertex_spans = spans[&vertex];
-            for edge in self.vertex_disk_iter(vertex) {
-                // Never step along the seed itself — it is the implied closing
-                // edge that joins the two roots, not an outward step.
-                if edge == seed {
-                    continue;
-                }
-                if !self.holes_fill_fillable(edge, tagged) {
-                    continue;
-                }
-                let [ea, eb] = self.edge_vert_keys(edge);
-                let other = if ea == vertex { eb } else { ea };
-                match claimed.get(&other) {
-                    None => {
-                        claimed.insert(other, front);
-                        // §4.3 detail 1+2 — propagate the flag stickily: it rises
-                        // the moment this step leaves the seed face (a wire step, or
-                        // a step onto an edge bordering a different face).
-                        let raised = vertex_spans || self.holes_fill_step_raises(edge, seed_face);
-                        spans.insert(other, raised);
-                        pred.insert(other, (vertex, edge));
-                        queue.push_back(other);
-                    }
-                    Some(&other_front) if other_front == front => {
-                        // Same front already owns it — not a closure.
-                    }
-                    Some(_) => {
-                        // The opposite front owns `other`: the two fronts touch
-                        // across the connecting edge (vertex, other), closing a
-                        // candidate cycle. §4.3 detail 3 — the connecting edge's own
-                        // face is *not* consulted; acceptance reads only the two
-                        // meeting fronts' accumulated flags.
-                        let spans_distinct = vertex_spans || spans[&other];
-                        if spans_distinct {
-                            let cycle = self.holes_fill_assemble_cycle(vertex, other, front, &pred);
-                            if self.holes_fill_cycle_accepted(&cycle) {
-                                return Some(cycle);
-                            }
+        // Ring lists are stacks: ring 0 pops the far root first.
+        let mut current_ring: Vec<VertexKey> = vec![near_root, far_root];
+        let mut next_ring: Vec<VertexKey> = Vec::new();
+        let mut cost = 0usize;
+        loop {
+            if budget.is_some_and(|limit| cost >= limit) {
+                return SearchOutcome::OverBudget;
+            }
+            while let Some(popped) = current_ring.pop() {
+                let mut vertex = popped;
+                loop {
+                    match self.holes_fill_process_vertex(
+                        vertex,
+                        tagged,
+                        &mut claims,
+                        &mut next_ring,
+                    ) {
+                        VertexStep::Accepted { connecting } => {
+                            return SearchOutcome::Found(FoundCycle {
+                                corners: Self::holes_fill_cap_corners(connecting, self, &claims),
+                                cost,
+                                seed,
+                            });
                         }
-                        // §4.3 / §4.4 — refused (the cycle lies within one face, or
-                        // would duplicate geometry); keep searching for another
-                        // connecting edge without claiming `other`.
+                        VertexStep::Continue(Some(chained)) => {
+                            let top = next_ring.pop();
+                            debug_assert_eq!(top, Some(chained));
+                            vertex = chained;
+                        }
+                        VertexStep::Continue(None) => break,
                     }
                 }
             }
-        }
-        None
-    }
-
-    /// §4.3 detail 1 — whether stepping along `edge` lifts a front's
-    /// spans-distinct-faces flag: a wire step (no bordering face) always does, and
-    /// so does a step onto an edge whose single bordering face differs from the
-    /// seed's confining face. A fillable edge borders at most one face (§4.1), so
-    /// only its first bordering face is consulted.
-    fn holes_fill_step_raises(&self, edge: EdgeKey, seed_face: Option<FaceKey>) -> bool {
-        match self.edge_face_keys(edge).first().copied() {
-            None => true,
-            Some(face) => Some(face) != seed_face,
+            if next_ring.is_empty() {
+                return SearchOutcome::Exhausted;
+            }
+            std::mem::swap(&mut current_ring, &mut next_ring);
+            cost += 1;
         }
     }
 
-    /// Retrace the two half-paths from a connecting edge back to their roots and
-    /// splice them into one closed vertex ring (§4.2): the near half-path followed
-    /// by the reversed far half-path, whose wrap-around closing edge is the seed.
-    fn holes_fill_assemble_cycle(
+    /// §4.2 steps 1–3 for one vertex: walk its disk from the anchor, claiming
+    /// unclaimed far ends for its front and testing opposite-front ends as
+    /// connecting edges.
+    fn holes_fill_process_vertex(
         &self,
-        meeting_a: VertexKey,
-        meeting_b: VertexKey,
-        front_a: Front,
-        pred: &HashMap<VertexKey, (VertexKey, EdgeKey)>,
-    ) -> Vec<VertexKey> {
-        let (near_end, far_end) = if front_a == Front::Near {
-            (meeting_a, meeting_b)
+        vertex: VertexKey,
+        tagged: &HashSet<EdgeKey>,
+        claims: &mut HashMap<VertexKey, Claim>,
+        next_ring: &mut Vec<VertexKey>,
+    ) -> VertexStep {
+        let claim = claims[&vertex];
+        let mut candidate_count = 0usize;
+        let mut last_claimed: Option<VertexKey> = None;
+        for edge in self.vertex_disk_iter(vertex) {
+            let [first, second] = self.edge_vert_keys(edge);
+            let other = if first == vertex { second } else { first };
+            if other == claim.predecessor {
+                continue;
+            }
+            // Every remaining edge counts toward the chain test, usable or not.
+            candidate_count += 1;
+            if !self.holes_fill_fillable(edge, tagged) {
+                continue;
+            }
+            match claims.get(&other) {
+                Some(other_claim) if other_claim.front == claim.front => {}
+                Some(other_claim) => {
+                    // §4.3 — only the flags at the two ends decide; the
+                    // connecting edge's own face is never consulted.
+                    if (claim.spans_distinct || other_claim.spans_distinct)
+                        && !self.holes_fill_overlaps_face(edge, claims)
+                    {
+                        return VertexStep::Accepted { connecting: edge };
+                    }
+                }
+                None => {
+                    let edge_face = self.holes_fill_edge_face(edge);
+                    let spans_distinct =
+                        claim.spans_distinct || edge_face.is_none() || edge_face != claim.face;
+                    claims.insert(
+                        other,
+                        Claim {
+                            front: claim.front,
+                            predecessor: vertex,
+                            is_root: false,
+                            face: edge_face,
+                            spans_distinct,
+                        },
+                    );
+                    next_ring.push(other);
+                    last_claimed = Some(other);
+                }
+            }
+        }
+        if candidate_count == 1 {
+            VertexStep::Continue(last_claimed)
         } else {
-            (meeting_b, meeting_a)
-        };
-        let near_path = Self::holes_fill_retrace(near_end, pred);
-        let mut far_path = Self::holes_fill_retrace(far_end, pred);
-        far_path.reverse();
-        let mut cycle = near_path;
-        cycle.extend(far_path);
-        cycle
+            VertexStep::Continue(None)
+        }
     }
 
-    /// Follow predecessor links from `vertex` back to its (link-less) root,
-    /// returning the path root → … → vertex.
-    fn holes_fill_retrace(
+    /// The claimed vertices from `vertex`'s root out to `vertex`.
+    fn holes_fill_half_path(
         vertex: VertexKey,
-        pred: &HashMap<VertexKey, (VertexKey, EdgeKey)>,
+        claims: &HashMap<VertexKey, Claim>,
     ) -> Vec<VertexKey> {
         let mut path = vec![vertex];
         let mut current = vertex;
-        while let Some(&(parent, _edge)) = pred.get(&current) {
-            path.push(parent);
-            current = parent;
+        while !claims[&current].is_root {
+            current = claims[&current].predecessor;
+            path.push(current);
         }
         path.reverse();
         path
     }
 
-    /// §4.4 — overlap rejection (the spans-distinct-faces gate of §4.3 is decided
-    /// per-front during the walk, *before* this is called). A candidate cycle that
-    /// passed the per-front gate is still refused here if it would duplicate
-    /// geometry: no existing face may have all of its vertices among the cycle's,
-    /// which would stack a second cap over a region that face already covers.
-    /// Also rejects defensively if the assembled ring is not a closed loop of
-    /// existing edges.
-    fn holes_fill_cycle_accepted(&self, cycle: &[VertexKey]) -> bool {
-        let n = cycle.len();
-        if n < 3 {
-            return false;
-        }
+    /// §4.6 — the cap's corners: the root of the connecting edge's second
+    /// endpoint out along its half-path to that endpoint, then the first endpoint
+    /// back along its half-path to its root. The connecting edge's stored
+    /// endpoint order therefore fixes the winding.
+    fn holes_fill_cap_corners(
+        connecting: EdgeKey,
+        mesh: &LoopMesh,
+        claims: &HashMap<VertexKey, Claim>,
+    ) -> Vec<VertexKey> {
+        let [first, second] = mesh.edge_vert_keys(connecting);
+        let mut corners = Self::holes_fill_half_path(second, claims);
+        let mut tail = Self::holes_fill_half_path(first, claims);
+        tail.reverse();
+        corners.extend(tail);
+        corners
+    }
 
-        // Defensive: every side of the ring must be an existing tagged-net edge —
-        // the walk traces along existing edges, so a missing side means the cycle
-        // was not assembled from a real closed net loop.
-        for i in 0..n {
-            let from = cycle[i];
-            let to = cycle[(i + 1) % n];
-            if self.query_edge_exists(from, to).is_none() {
-                return false;
-            }
+    /// §4.4 — would the cycle closed by `connecting` cover every vertex of an
+    /// existing face? Such a cap would stack over a region already faced.
+    fn holes_fill_overlaps_face(
+        &self,
+        connecting: EdgeKey,
+        claims: &HashMap<VertexKey, Claim>,
+    ) -> bool {
+        let corners = Self::holes_fill_cap_corners(connecting, self, claims);
+        if corners.len() < 3 {
+            return true;
         }
-
-        // §4.4 — overlap rejection: refuse a cap that would stack over a region an
-        // existing face already covers.
-        let cycle_set: HashSet<VertexKey> = cycle.iter().copied().collect();
-        for &vertex in cycle {
-            for face in self.vert_face_keys(vertex) {
+        let corner_set: HashSet<VertexKey> = corners.iter().copied().collect();
+        for &corner in &corners {
+            for face in self.vert_face_keys(corner) {
                 if self
                     .face_vert_keys(face)
                     .iter()
-                    .all(|fv| cycle_set.contains(fv))
+                    .all(|face_vertex| corner_set.contains(face_vertex))
                 {
-                    return false;
+                    return true;
                 }
             }
         }
-        true
+        false
     }
 
-    /// §4.6 + §6.2 — build the single n-gon cap over the cycle, reversing the walk
-    /// order when the §6.2 winding vote says the cap would otherwise be wound
-    /// incoherently with a surrounding surface.
-    fn holes_fill_build_cap(&mut self, cycle: &[VertexKey]) -> FaceKey {
-        if self.holes_fill_winding_flip(cycle) {
-            let mut reversed = cycle.to_vec();
-            reversed.reverse();
-            self.face_create_verts(&reversed, FaceCreateFlags::NO_DUPLICATE)
-        } else {
-            self.face_create_verts(cycle, FaceCreateFlags::NO_DUPLICATE)
-        }
-    }
-
-    /// §6.2 winding vote: returns true when the cap, built in walk order, would be
-    /// wound incoherently with an existing bordering surface and should be
-    /// reversed. Two coherent faces sharing a manifold edge traverse it in
-    /// opposite senses; only cycle edges that already carry exactly one face vote,
-    /// so a free wire loop tallies zero and keeps walk order (§6.3). This is the
-    /// same coherence rule as `edgeloop_fill` §5 / `triangle_fill` §4.
-    fn holes_fill_winding_flip(&self, cycle: &[VertexKey]) -> bool {
-        let n = cycle.len();
-        let mut tally: i32 = 0;
-        for i in 0..n {
-            let from = cycle[i];
-            let to = cycle[(i + 1) % n];
-            let Some(edge) = self.query_edge_exists(from, to) else {
-                continue;
-            };
-            // Only an edge bordering exactly one existing face casts a coherence
-            // vote; walk the radial fan without collecting it (len == 1 iff a first
-            // loop exists and there is no second).
-            let mut radial = self.edge_radial_iter(edge);
-            let Some(neighbor_loop) = radial.next() else {
-                continue;
-            };
-            if radial.next().is_some() {
-                continue;
-            }
-            // The neighbour traverses the shared edge starting at this loop's
-            // vertex; if it traverses from→to the same way our walk does, our
-            // walk is incoherent → vote to flip.
-            if self.loop_vertex(neighbor_loop) == from {
-                tally += 1;
-            } else {
-                tally -= 1;
-            }
-        }
-        tally > 0
-    }
-
-    /// §6.1 — inherit the surrounding surface's attributes into the surviving
-    /// caps. Face-domain attributes (material index, smooth flag, face-domain
-    /// custom-data) flood outward across shared edges: every cap touching an
-    /// existing face inherits directly, then caps reachable only through other
-    /// caps inherit transitively from the first cap that touched the surface.
-    /// Per-corner loop attributes (UVs / colours) are pulled across each cap
-    /// corner's shared edge from the existing face at the same vertex. A cap the
-    /// flood never reaches — a free wire loop with no adjacent existing face —
-    /// keeps its defaults (§6.3).
-    pub(crate) fn holes_fill_inherit_attributes(&mut self, caps: &[FaceKey]) {
+    /// §6 — settle the caps that survived: flood the surrounding surface's
+    /// attributes and winding into them, then orient the caps the flood never
+    /// reached (§6.3) by recalculating their normals as a set.
+    pub(crate) fn holes_fill_settle_caps(&mut self, caps: &[FaceKey]) {
         if caps.is_empty() {
             return;
         }
-        let cap_set: HashSet<FaceKey> = caps.iter().copied().collect();
-
-        // Face-domain flood. Seed from every cap adjacent to an existing (non-cap)
-        // face, then propagate to caps reachable only through already-resolved
-        // caps. Reuses the same radial adjacency walk as the §6.2 winding vote.
-        let mut resolved: HashSet<FaceKey> = HashSet::with_capacity(caps.len());
-        let mut queue: VecDeque<FaceKey> = VecDeque::new();
-        for &cap in caps {
-            if let Some(donor) = self.holes_fill_surface_neighbor(cap, &cap_set) {
-                self.holes_fill_copy_face_attribs(donor, cap);
-                resolved.insert(cap);
-                queue.push_back(cap);
-            }
+        let flood = self.face_attribute_fill_body(caps, true, true);
+        let unreached = flood.faces_fail();
+        if unreached.is_empty() {
+            return;
         }
-        while let Some(donor_cap) = queue.pop_front() {
-            for shared in self.face_edge_keys(donor_cap) {
-                for radial in self.edge_loop_keys(shared) {
-                    let neighbor = self.loop_face(radial);
-                    if cap_set.contains(&neighbor) && resolved.insert(neighbor) {
-                        self.holes_fill_copy_face_attribs(donor_cap, neighbor);
-                        queue.push_back(neighbor);
-                    }
-                }
-            }
+        for &cap in unreached {
+            self.face_normal_update(cap);
         }
-
-        // Per-corner loop inheritance across the shared boundary.
-        if !self.loop_attribs.is_empty() {
-            for &cap in caps {
-                self.holes_fill_copy_loop_data(cap, &cap_set);
-            }
-        }
-    }
-
-    /// Find an existing (non-cap) face adjacent to `cap` across any of its rim
-    /// edges — the donor the cap inherits face attributes from. Returns `None`
-    /// for a free wire cap with no surrounding surface.
-    fn holes_fill_surface_neighbor(
-        &self,
-        cap: FaceKey,
-        cap_set: &HashSet<FaceKey>,
-    ) -> Option<FaceKey> {
-        for shared in self.face_edge_keys(cap) {
-            for radial in self.edge_loop_keys(shared) {
-                let neighbor = self.loop_face(radial);
-                if neighbor != cap && !cap_set.contains(&neighbor) {
-                    return Some(neighbor);
-                }
-            }
-        }
-        None
+        self.recalc_face_normals_body(unreached, false);
     }
 
     /// Copy `donor`'s face-domain attributes into `cap`: the material index and
@@ -703,8 +705,8 @@ mod tests {
     #[test]
     fn free_wire_loop_caps_to_one_ngon() {
         // A free convex hexagon ring with no surrounding surface: capped by one
-        // 6-gon through the §6.3 geometric-normal fallback (orientation
-        // non-determinate, so only the topology is asserted).
+        // 6-gon, oriented by the §6.3 normal recalculation; only topology is
+        // asserted here.
         let mut mesh = LoopMesh::new();
         let ring = convex_wire_ring(&mut mesh, 6, 1.0);
 

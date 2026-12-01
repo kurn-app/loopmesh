@@ -90,11 +90,11 @@ impl LoopMesh {
         // §6.3 — `sides` is inert: no post-fill deletion pass. Every cap is kept,
         // regardless of perimeter. `params.sides` is deliberately not read.
 
-        // §6 / §6.1 — flood the surrounding surface's attributes into the caps,
-        // overwriting the §5 stamp for any cap reaching an existing surface. A cap
-        // in a free net is never visited, so it keeps the caller's stamp (§6.1) and
-        // its geometric-normal winding fallback (§6.2).
-        self.holes_fill_inherit_attributes(&new_caps);
+        // §6 / §6.1 — flood the surrounding surface's attributes and winding into
+        // the caps, overwriting the §5 stamp for any cap reaching an existing
+        // surface. A cap in a free net is never visited, so it keeps the caller's
+        // stamp (§6.1) and is oriented by a normal recalculation (§6.2).
+        self.holes_fill_settle_caps(&new_caps);
 
         result.faces = new_caps;
         result
@@ -434,6 +434,143 @@ mod tests {
 
         assert!(result.is_empty(), "sub-three-edge input fills nothing");
         assert_eq!(mesh.face_count(), 0);
+        mesh.validate_topology();
+    }
+
+    /// The nine-vertex 2×2 wire grid of EDGENET_FILL.md §6.2, with its twelve
+    /// edges created rows first, then columns, lower index first.
+    fn guide_wire_grid_2x2(mesh: &mut LoopMesh, z: f32) -> (Vec<VertexKey>, Vec<EdgeKey>) {
+        let verts: Vec<VertexKey> = (0..9)
+            .map(|index| mesh.create_vertex(Vec3::new((index % 3) as f32, (index / 3) as f32, z)))
+            .collect();
+        let pairs = [
+            (0, 1),
+            (1, 2),
+            (3, 4),
+            (4, 5),
+            (6, 7),
+            (7, 8),
+            (0, 3),
+            (3, 6),
+            (1, 4),
+            (4, 7),
+            (2, 5),
+            (5, 8),
+        ];
+        let edges = pairs
+            .iter()
+            .map(|&(a, b)| mesh.create_edge([verts[a], verts[b]], EdgeCreateFlags::NONE))
+            .collect();
+        (verts, edges)
+    }
+
+    fn corner_indices(mesh: &LoopMesh, verts: &[VertexKey], face: FaceKey) -> Vec<usize> {
+        mesh.face_vert_keys(face)
+            .iter()
+            .map(|corner| verts.iter().position(|v| v == corner).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn free_grid_caps_are_built_in_search_corner_order() {
+        // EDGENET_FILL.md §6.2 table: the four caps' corners as the search and
+        // refinement build them, before any orientation pass.
+        let mut mesh = LoopMesh::new();
+        let (verts, edges) = guide_wire_grid_2x2(&mut mesh, 0.0);
+
+        let caps = mesh.edgenet_minimal_cycle_fill(&edges);
+
+        let built: Vec<Vec<usize>> = caps
+            .iter()
+            .map(|&cap| corner_indices(&mesh, &verts, cap))
+            .collect();
+        assert_eq!(
+            built,
+            vec![
+                vec![1, 4, 3, 0],
+                vec![7, 4, 3, 6],
+                vec![7, 4, 5, 8],
+                vec![5, 4, 1, 2],
+            ]
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn free_grid_in_origin_plane_ends_counter_clockwise() {
+        // §6.2 — the recalculation seeds on the cap holding vertex 8, which keeps
+        // its built winding in z = 0; the clockwise cap 2 is flipped to match.
+        let mut mesh = LoopMesh::new();
+        let (verts, edges) = guide_wire_grid_2x2(&mut mesh, 0.0);
+
+        let result = mesh.edgenet_fill(&edges, &EdgenetFillParams::default());
+
+        assert_eq!(result.faces().len(), 4);
+        let finals: Vec<Vec<usize>> = result
+            .faces()
+            .iter()
+            .map(|&cap| corner_indices(&mesh, &verts, cap))
+            .collect();
+        assert_eq!(
+            finals,
+            vec![
+                vec![1, 4, 3, 0],
+                vec![7, 6, 3, 4],
+                vec![7, 4, 5, 8],
+                vec![5, 4, 1, 2],
+            ]
+        );
+        for &cap in result.faces() {
+            assert!(mesh.face_normal(cap).z > 0.99, "every cap faces +z");
+        }
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn free_grid_off_origin_faces_away_from_origin() {
+        // RECALC_FACE_NORMALS.md §5.1 step 3: a multi-face flat component off
+        // the origin ends facing away from the origin side of its plane.
+        for (z, expected_sign) in [(1.0f32, 1.0f32), (-1.0, -1.0)] {
+            let mut mesh = LoopMesh::new();
+            let (_, edges) = guide_wire_grid_2x2(&mut mesh, z);
+
+            let result = mesh.edgenet_fill(&edges, &EdgenetFillParams::default());
+
+            assert_eq!(result.faces().len(), 4);
+            for &cap in result.faces() {
+                assert!(
+                    mesh.face_normal(cap).z * expected_sign > 0.99,
+                    "grid at z = {z} faces away from the origin"
+                );
+            }
+            mesh.validate_topology();
+        }
+    }
+
+    #[test]
+    fn prepared_square_caps_from_connecting_edge_order() {
+        // EDGENET_PREPARE.md §5 bridges the three-sided square from its start
+        // (vertex 0) to its end (vertex 3); the fill's far front then chains
+        // 1 -> 2 -> 3 and meets root 0 across that bridge: corners 1, 2, 3, 0.
+        let mut mesh = LoopMesh::new();
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let verts: Vec<VertexKey> = positions.iter().map(|&p| mesh.create_vertex(p)).collect();
+        let chain: Vec<EdgeKey> = (0..3)
+            .map(|i| mesh.create_edge([verts[i], verts[i + 1]], EdgeCreateFlags::NONE))
+            .collect();
+
+        let prepared = mesh.edgenet_prepare(&chain);
+        let result = mesh.edgenet_fill(prepared.edges(), &EdgenetFillParams::default());
+
+        assert_eq!(result.faces().len(), 1);
+        let cap = result.faces()[0];
+        assert_eq!(corner_indices(&mesh, &verts, cap), vec![1, 2, 3, 0]);
+        assert!(mesh.face_normal(cap).z > 0.99);
         mesh.validate_topology();
     }
 }

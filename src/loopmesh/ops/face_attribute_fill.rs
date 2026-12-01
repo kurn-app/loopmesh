@@ -64,7 +64,7 @@ impl LoopMesh {
         })
     }
 
-    fn face_attribute_fill_body(
+    pub(crate) fn face_attribute_fill_body(
         &mut self,
         faces: &[FaceKey],
         use_normals: bool,

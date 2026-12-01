@@ -4,11 +4,6 @@ use glam::Vec3;
 
 use crate::loopmesh::*;
 
-/// Below this squared distance from the component centroid a loop vertex is
-/// treated as coincident with the centroid and cannot win the outermost-loop
-/// test, so a degenerate component never seeds on a zero-length direction.
-const OUTERMOST_DIST_SQ_EPSILON: f32 = 1e-12;
-
 impl LoopMesh {
     /// Recalculate face normals: refresh each named face's cached normal from
     /// its corner positions, then re-wind faces so that, within each piece of
@@ -30,7 +25,7 @@ impl LoopMesh {
         self.run_operator_refreshing_normals(|mesh| mesh.recalc_face_normals_body(faces, inside))
     }
 
-    fn recalc_face_normals_body(&mut self, faces: &[FaceKey], inside: bool) {
+    pub(crate) fn recalc_face_normals_body(&mut self, faces: &[FaceKey], inside: bool) {
         if faces.is_empty() {
             return;
         }
@@ -166,140 +161,103 @@ impl LoopMesh {
     /// decide whether its consistent orientation points inward (so the whole
     /// component must be flipped to point outward).
     ///
+    /// Loops are visited in partition order, each face from its first loop;
+    /// ties keep the earlier loop, so the visit order is part of the result.
+    ///
     /// Returns `(seed_face, seed_is_flipped)`.
     fn outward_seed(&self, component: &[FaceKey]) -> (FaceKey, bool) {
         let centroid = self.component_centroid(component);
 
-        // Find the loop whose vertex is furthest from the centroid, breaking
-        // ties by how radially the loop's incident edges point, then by how
-        // strongly the loop corner normal aligns with the outward direction.
-        let mut best: Option<LoopWinner> = None;
+        // The distance threshold starts at the float epsilon so a vertex sitting
+        // on the centroid never wins.
+        let mut best_dist_sq = f32::EPSILON;
+        let mut best_edge_score = f32::NEG_INFINITY;
+        let mut best_corner_score = f32::NEG_INFINITY;
+        let mut winner: Option<(FaceKey, f32)> = None;
+
         for &face in component {
             let face_normal = self.face_normal(face);
             for loop_key in self.face_loop_keys(face) {
-                let candidate = self.evaluate_loop(loop_key, face, face_normal, centroid);
-                if candidate.dist_sq <= OUTERMOST_DIST_SQ_EPSILON {
+                let position = self.vertex_position(self.loop_vertex(loop_key));
+                let to_vert = position - centroid;
+                let dist_sq = to_vert.length_squared();
+                if dist_sq < best_dist_sq {
                     continue;
                 }
-                if best.as_ref().is_none_or(|b| candidate.beats(b)) {
-                    best = Some(candidate);
+                let direction = to_vert.normalize_or_zero();
+
+                let next_pos = self.vertex_position(self.loop_vertex(self.loop_next(loop_key)));
+                let prev_pos = self.vertex_position(self.loop_vertex(self.loop_prev(loop_key)));
+                let next_dir = (next_pos - position).normalize_or_zero();
+                let prev_dir = (prev_pos - position).normalize_or_zero();
+                if next_dir == Vec3::ZERO || prev_dir == Vec3::ZERO {
+                    continue;
+                }
+
+                // Signed on purpose: an edge running back toward the centroid
+                // must not score as well as one running outward.
+                let edge_score = f32::max(direction.dot(next_dir), direction.dot(prev_dir));
+                if !(dist_sq > best_dist_sq || edge_score >= best_edge_score) {
+                    continue;
+                }
+
+                let mut corner_normal = next_dir.cross(prev_dir);
+                if corner_normal.dot(face_normal) < 0.0 {
+                    corner_normal = -corner_normal;
+                }
+                let corner_normal = corner_normal.normalize_or_zero();
+                if corner_normal == Vec3::ZERO {
+                    continue;
+                }
+                let outward_dot = direction.dot(corner_normal);
+                let corner_score = outward_dot.abs();
+
+                if dist_sq > best_dist_sq
+                    || edge_score > best_edge_score
+                    || corner_score > best_corner_score
+                {
+                    best_dist_sq = dist_sq;
+                    best_edge_score = edge_score;
+                    best_corner_score = corner_score;
+                    winner = Some((face, outward_dot));
                 }
             }
         }
 
-        let winner = match best {
-            Some(winner) => winner,
-            // Every loop sits at the centroid (a degenerate component): no
-            // robust outward direction, so seed unflipped.
-            None => return (component[0], false),
-        };
-
-        // If the outermost corner normal points back toward the centroid the
-        // seed face is oriented inward and the component must be flipped.
-        let seed_flip = winner.outward_dot < 0.0;
-        (winner.face, seed_flip)
+        match winner {
+            // Only a strictly inward corner flips: an exact zero (a flat
+            // component in a plane through the origin) keeps the seed's winding.
+            Some((face, outward_dot)) => (face, outward_dot < 0.0),
+            // No loop qualified (every vertex on the centroid, or every corner
+            // degenerate): no outward direction exists, so seed unflipped.
+            None => (component[0], false),
+        }
     }
 
-    /// Area-weighted centroid of the component's faces (median centre of each
-    /// face scaled by its area, divided by the total area). Falls back to the
-    /// unweighted median-of-medians when the total area is degenerate.
+    /// The component's reference point: each face's edge-length-weighted centre
+    /// scaled by its area, summed, and divided by the face count times the total
+    /// area. The extra division by the face count is deliberate — it pulls the
+    /// point toward the origin for multi-face components, which is what decides
+    /// the orientation of a flat component lying off the origin. A zero total
+    /// area gives the origin.
     fn component_centroid(&self, component: &[FaceKey]) -> Vec3 {
         let mut weighted = Vec3::ZERO;
         let mut total_area = 0.0f32;
-        let mut median_sum = Vec3::ZERO;
-        for &face in component {
-            let (median, area) = self.face_median_and_area(face);
-            weighted += median * area;
-            total_area += area;
-            median_sum += median;
-        }
-        if total_area > 0.0 {
-            weighted / total_area
-        } else {
-            median_sum / component.len() as f32
-        }
-    }
-
-    /// The face's median centre (average of its corner positions) and its area.
-    fn face_median_and_area(&self, face: FaceKey) -> (Vec3, f32) {
         let mut corners: smallvec::SmallVec<[Vec3; 8]> = smallvec::SmallVec::new();
-        for loop_key in self.face_loop_keys(face) {
-            corners.push(self.vertex_position(self.loop_vertex(loop_key)));
+        for &face in component {
+            corners.clear();
+            for loop_key in self.face_loop_keys(face) {
+                corners.push(self.vertex_position(self.loop_vertex(loop_key)));
+            }
+            let area = LoopMesh::calc_poly_area(&corners);
+            weighted += self.face_plane_center(face) * area;
+            total_area += area;
         }
-        let mut median = Vec3::ZERO;
-        for &corner in &corners {
-            median += corner;
+        if total_area != 0.0 {
+            weighted / (component.len() as f32 * total_area)
+        } else {
+            Vec3::ZERO
         }
-        median /= corners.len() as f32;
-        let area = LoopMesh::calc_poly_area(&corners);
-        (median, area)
-    }
-
-    /// Evaluate one loop for the outermost-vertex test, computing its squared
-    /// distance from the centroid and the two tie-break keys.
-    fn evaluate_loop(
-        &self,
-        loop_key: LoopKey,
-        face: FaceKey,
-        face_normal: Vec3,
-        centroid: Vec3,
-    ) -> LoopWinner {
-        let vert = self.loop_vertex(loop_key);
-        let position = self.vertex_position(vert);
-        let to_vert = position - centroid;
-        let dist_sq = to_vert.length_squared();
-
-        let prev_pos = self.vertex_position(self.loop_vertex(self.loop_prev(loop_key)));
-        let next_pos = self.vertex_position(self.loop_vertex(self.loop_next(loop_key)));
-        let edge_to_next = next_pos - position;
-        let edge_to_prev = prev_pos - position;
-
-        let direction = to_vert.normalize_or_zero();
-        let edge_dot = f32::max(
-            direction.dot(edge_to_next.normalize_or_zero()).abs(),
-            direction.dot(edge_to_prev.normalize_or_zero()).abs(),
-        );
-
-        // Corner normal: cross of the two incident edge directions, oriented to
-        // agree with the face normal.
-        let mut corner_normal = edge_to_next.cross(edge_to_prev);
-        if corner_normal.dot(face_normal) < 0.0 {
-            corner_normal = -corner_normal;
-        }
-        let corner_normal = corner_normal.normalize_or_zero();
-        let normal_dot = direction.dot(corner_normal).abs();
-
-        LoopWinner {
-            face,
-            dist_sq,
-            edge_dot,
-            normal_dot,
-            outward_dot: corner_normal.dot(to_vert),
-        }
-    }
-}
-
-/// A candidate for the outermost-vertex test, ranked by squared distance from
-/// the centroid then the two geometric tie-break keys.
-struct LoopWinner {
-    face: FaceKey,
-    dist_sq: f32,
-    edge_dot: f32,
-    normal_dot: f32,
-    /// Corner normal (face-oriented) dotted with the centroid→vertex direction;
-    /// negative means the corner points inward.
-    outward_dot: f32,
-}
-
-impl LoopWinner {
-    fn beats(&self, other: &LoopWinner) -> bool {
-        if self.dist_sq != other.dist_sq {
-            return self.dist_sq > other.dist_sq;
-        }
-        if self.edge_dot != other.edge_dot {
-            return self.edge_dot > other.edge_dot;
-        }
-        self.normal_dot > other.normal_dot
     }
 }
 
@@ -693,5 +651,70 @@ mod tests {
                 "page {i} not re-wound across non-manifold join",
             );
         }
+    }
+
+    /// A 2×2 grid of unit quads in the plane `z`, every face wound clockwise
+    /// seen from +z except the first.
+    fn build_mixed_grid(mesh: &mut LoopMesh, z: f32) -> Vec<FaceKey> {
+        let verts: Vec<VertexKey> = (0..9)
+            .map(|index| mesh.create_vertex(Vec3::new((index % 3) as f32, (index / 3) as f32, z)))
+            .collect();
+        let mut faces = Vec::new();
+        for (cell, origin) in [0usize, 1, 3, 4].into_iter().enumerate() {
+            let ring = [origin, origin + 1, origin + 4, origin + 3];
+            let mut corners: Vec<VertexKey> = ring.iter().map(|&i| verts[i]).collect();
+            if cell != 0 {
+                corners.reverse();
+            }
+            faces.push(mesh.face_create_verts(&corners, FaceCreateFlags::NO_DUPLICATE));
+        }
+        mesh.calc_face_normals();
+        faces
+    }
+
+    /// §5.1 step 3 — a flat multi-face component off the origin ends facing
+    /// away from the origin side of its plane, whatever its seed's winding.
+    #[test]
+    fn planar_grid_off_origin_faces_away_from_origin() {
+        for (z, expected_sign) in [(1.0f32, 1.0f32), (-1.0, -1.0)] {
+            for reverse_all in [false, true] {
+                let mut mesh = LoopMesh::new();
+                let faces = build_mixed_grid(&mut mesh, z);
+                if reverse_all {
+                    mesh.reverse_faces(&faces, false);
+                }
+
+                mesh.recalc_face_normals(&faces, false);
+
+                assert!(all_consistent(&mesh, &faces));
+                for &face in &faces {
+                    assert!(
+                        mesh.face_normal(face).z * expected_sign > 0.99,
+                        "grid at z = {z} faces away from the origin"
+                    );
+                }
+            }
+        }
+    }
+
+    /// §5.1 — the 1/n centroid of the flat pair sits at (0.5, 0.25, 0), so the
+    /// outermost corner is (2, 1, 0) on the right quad; in z = 0 the dot is
+    /// exactly zero, the right quad keeps its winding and the left one flips.
+    #[test]
+    fn planar_pair_through_origin_keeps_outermost_face_winding() {
+        let mut mesh = LoopMesh::new();
+        let (left, right, _) = build_two_quads_inconsistent(&mut mesh);
+        mesh.calc_face_normals();
+        let right_before = mesh.face_vert_keys(right);
+        let right_normal = mesh.face_normal(right);
+
+        mesh.recalc_face_normals(&[left, right], false);
+
+        assert_eq!(mesh.face_vert_keys(right), right_before, "seed face kept");
+        assert!(right_normal.z < -0.99, "fixture's right quad faces -z");
+        assert!(
+            mesh.face_normal(left).z < -0.99,
+            "left quad flipped to match"
+        );
     }
 }

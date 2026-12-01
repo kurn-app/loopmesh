@@ -159,7 +159,7 @@ impl LoopMesh {
     /// the center the weighted mean of the vertex positions. A zero total weight
     /// (an all-coincident face) yields the accumulated point rather than a
     /// divide-by-zero.
-    fn face_plane_center(&self, face: FaceKey) -> Vec3 {
+    pub(crate) fn face_plane_center(&self, face: FaceKey) -> Vec3 {
         let loops = self.face_loop_keys(face);
         let count = loops.len();
         if count == 0 {
