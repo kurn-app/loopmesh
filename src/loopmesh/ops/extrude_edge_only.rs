@@ -67,29 +67,35 @@ impl LoopMesh {
         use_normal_flip: bool,
         ledger: &mut ExtrudeVertDupLedger,
     ) -> ExtrudeResult {
-        self.extrude_edge_only_seeded_exclude(edges, &[], use_normal_flip, ledger)
+        self.extrude_edge_only_seeded_exclude(edges, &[], use_normal_flip, true, ledger)
     }
 
     /// [`extrude_edge_only_seeded`](Self::extrude_edge_only_seeded) honouring an
-    /// `edges_exclude` set (EXTRUDE.md §4.6 / §8.3).
+    /// `edges_exclude` set (EXTRUDE.md §4.6 / §8.3) and the region operator's
+    /// `use_normal_from_adjacent`, for edges a region extrude routes here.
     ///
     /// Each input edge is still duplicated (verts and edge), so a shared corner
     /// stays consistent across passes through `ledger`. The exclusion only
     /// changes what happens at *wall* time:
     ///
-    /// - An **excluded wire** edge (no face on either side) takes the §4.6
-    ///   *before wall construction* kill: its freshly-created duplicate edge is
-    ///   killed outright, and any duplicate endpoint vert the kill leaves with
-    ///   no other incident edge is killed too. No wall. The original wire pair
-    ///   is untouched. This is the §8.3 wire-boundary kill.
-    /// - An **excluded face-bounded** edge keeps its duplicate edge/vert pair
-    ///   but builds no wall (§4.6 second bullet).
+    /// - An **excluded wire** edge (no face at wall time) has its *original*
+    ///   killed, and each original endpoint the kill leaves with no edge. Its
+    ///   duplicate edge and verts stay. No wall. This is the §8.3
+    ///   wire-boundary kill.
+    /// - An **excluded face-bounded** edge keeps both pairs but builds no wall.
     /// - A non-excluded edge behaves exactly as the plain seeded pass.
+    ///
+    /// The winding cue of an edge with a loop is its radial entry's direction,
+    /// whatever the flag. A wire edge has none: `use_normal_from_adjacent`
+    /// gives the reversed cue (§10's adjacent arm, which standalone edge-only
+    /// extrude uses on every edge), and clear gives the unreversed one a region
+    /// extrude gives a named wire (§5, §8.3).
     pub(crate) fn extrude_edge_only_seeded_exclude(
         &mut self,
         edges: &[EdgeKey],
         edges_exclude: &[EdgeKey],
         use_normal_flip: bool,
+        use_normal_from_adjacent: bool,
         ledger: &mut ExtrudeVertDupLedger,
     ) -> ExtrudeResult {
         let do_loop_cd = !self.loop_attribs.is_empty();
@@ -119,46 +125,7 @@ impl LoopMesh {
             vert_in_input[v1.as_usize()] = true;
         }
 
-        // ---- Phase 2: snapshot, per input edge, the winding cue the wall is built
-        //               from. §5 reads the original edge's *first-loop* direction,
-        //               and the model's first loop is the edge's radial **entry**
-        //               (`RADIAL_EDGE_STRUCTURE.md` §6.2). At radial ≥ 2 the
-        //               candidate loops wind oppositely, so this pick decides the
-        //               wall's winding. A faceless wire edge has no entry and falls
-        //               back to an arbitrary-but-consistent direction (§10).
-        //
-        //               The wall's customdata *source* is a different pick — it is
-        //               read after the wall exists, in phase 4 (§4.3). ----
-        struct EdgeSource {
-            // Whether the original edge carries any loop at all. A faceless wire
-            // edge builds a wall with default-initialised loop CD (§10) and, when
-            // excluded, has its duplicate killed outright (§8.3).
-            has_surround_loop: bool,
-            // Winding cue: true when the entry loop runs from the edge's *second*
-            // endpoint, i.e. against the edge's stored v0->v1 order.
-            edge_normal_flip: bool,
-        }
-        let mut edge_source: Vec<Option<EdgeSource>> = (0..edge_watermark).map(|_| None).collect();
-        for slot in 0..edge_watermark {
-            if !edge_in_input[slot] {
-                continue;
-            }
-            let e = EdgeKey::from_usize(slot);
-            let [v0, _v1] = self.edge_vertices(e);
-            let (has_surround_loop, edge_normal_flip) = match self.edge_radial_entry(e) {
-                // §5: orient as the entry face's loop on the edge. The loop anchored
-                // at the edge's second endpoint means that face traverses the edge
-                // against its stored order.
-                Some(l) => (true, self.loops.get(l).vertex != v0),
-                None => (false, false),
-            };
-            edge_source[slot] = Some(EdgeSource {
-                has_surround_loop,
-                edge_normal_flip,
-            });
-        }
-
-        // ---- Phase 3: duplicate verts and edges. A vertex already duplicated
+        // ---- Phase 2: duplicate verts and edges. A vertex already duplicated
         //               by another pass (its corner shared with an input face,
         //               §8.4) reuses that duplicate rather than minting a fresh
         //               one. ----
@@ -198,7 +165,7 @@ impl LoopMesh {
             self.edge_attribs.copy_into(dup.as_usize(), slot);
         }
 
-        // ---- Phase 4: build one wall quad per input edge. Vertical edges are
+        // ---- Phase 3: build one wall quad per input edge. Vertical edges are
         //               lazily created and shared across walls at the same source
         //               vertex (§4.5) — and, through the ledger, shared with the
         //               face region pass at a cross-kind corner (§8.4). ----
@@ -206,50 +173,43 @@ impl LoopMesh {
         // Side edges this pass freshly created (a reused, ledger-seeded edge is
         // owned by the pass that minted it, so it is not reported again here).
         let mut side_edges_out: Vec<EdgeKey> = Vec::new();
-        // §8.3 wire-boundary kill drops some just-minted duplicates; their slots
-        // are excluded from the output maps so callers never see a dead element.
-        let mut edge_dup_killed: Vec<bool> = vec![false; edge_watermark];
-        let mut vert_dup_killed: Vec<bool> = vec![false; vert_watermark];
+        // Originals the §8.3 kill removes, by pre-pass slot: freed keys may be
+        // reissued to later verticals, so liveness cannot find them afterwards.
+        let mut edge_killed: Vec<bool> = vec![false; edge_watermark];
+        let mut vert_killed: Vec<bool> = vec![false; vert_watermark];
 
         for slot in 0..edge_watermark {
-            let source = match &edge_source[slot] {
-                Some(s) => s,
-                None => continue,
-            };
+            if !edge_in_input[slot] {
+                continue;
+            }
             let e_old = EdgeKey::from_usize(slot);
             let [v0_old, v1_old] = self.edge_vertices(e_old);
             let v0_new = vert_to_dup[v0_old.as_usize()];
             let v1_new = vert_to_dup[v1_old.as_usize()];
             let e_new = edge_to_dup[slot];
+            let entry = self.edge_radial_entry(e_old);
 
-            // §4.6 / §8.3: an excluded edge builds no wall. A non-wire excluded
-            // edge keeps its duplicate edge/verts; a wire excluded edge (no
-            // surround loop) would otherwise leave its duplicate as a stranded
-            // wire, so the *before wall construction* kill removes the duplicate
-            // edge outright, plus any duplicate endpoint the kill leaves with an
-            // empty disk. The original wire pair is untouched. These killed
-            // duplicates are not recorded in the output maps below.
             if edge_excluded[slot] {
-                if !source.has_surround_loop {
-                    self.edge_kill(e_new);
-                    edge_dup_killed[slot] = true;
-                    for (endpoint_old, endpoint_dup) in [(v0_old, v0_new), (v1_old, v1_new)] {
-                        if self.vertex_disk_iter(endpoint_dup).next().is_none() {
-                            self.vertex_kill(endpoint_dup);
-                            vert_dup_killed[endpoint_old.as_usize()] = true;
-                            // The ledger's entry for this endpoint now names a dead
-                            // vertex; drop it so no later pass reuses it.
-                            ledger.forget_dup(endpoint_old);
+                if entry.is_none() {
+                    self.edge_kill(e_old);
+                    edge_killed[slot] = true;
+                    for endpoint in [v0_old, v1_old] {
+                        if self.vertex_disk_iter(endpoint).next().is_none() {
+                            self.vertex_kill(endpoint);
+                            vert_killed[endpoint.as_usize()] = true;
+                            ledger.forget_dup(endpoint);
                         }
                     }
                 }
                 continue;
             }
 
-            // §5 vert order. `a_is_v0` decides which endpoint leads the wall's
-            // loop on the original edge; `use_normal_flip` swaps the two
-            // endpoints, reversing the quad cycle and the wall's outward normal.
-            let a_is_v0 = source.edge_normal_flip != use_normal_flip;
+            // §5 vert order: the entry loop's direction, or the wire cue.
+            let reverse_wall = match entry {
+                Some(l) => self.loops.get(l).vertex == v0_old,
+                None => use_normal_from_adjacent,
+            };
+            let a_is_v0 = reverse_wall == use_normal_flip;
             let (v_a_old, v_b_old, v_a_new, v_b_new) = if a_is_v0 {
                 (v0_old, v1_old, v0_new, v1_new)
             } else {
@@ -275,56 +235,18 @@ impl LoopMesh {
                 }
             };
 
-            // Wall quad: v_a_old -> v_b_old -> v_b_new -> v_a_new (outward winding).
             let wall = self.face_create(
                 &[v_a_old, v_b_old, v_b_new, v_a_new],
                 &[e_old, side_b, e_new, side_a],
                 FaceCreateFlags::NONE,
             );
 
-            // Wall loop customdata flows continuously across the wall from the
-            // source face (§4.3): each of the four corners copies from the source
-            // loop sitting at the corner's *original* endpoint, so the
-            // duplicate-side corners take the same source as the original-side
-            // corners they sit above.
-            //
-            // §4.3 names the source as "the other loop across e_old, found by
-            // stepping once around e_old's radial cycle from the wall's own loop"
-            // — so it is the wall loop's radial **successor**, read once the wall
-            // has joined the cycle, and *not* the entry the winding cue read
-            // (§6.5's append splices the wall in right after the entry, so the two
-            // coincide only at radial 1). A faceless wire edge's wall is alone on
-            // the cycle: its successor is itself, there is no source, and the wall
-            // keeps its default-initialised CD (§10).
-            if do_loop_cd && source.has_surround_loop {
-                let wall_loop_a_old = self.faces.get(wall).first_edge_loop;
-                let source_loop = self.loop_radial_next(wall_loop_a_old);
-                let source_loop_next = self.loops.get(source_loop).face_loop_links.next;
-                let source_at_first = self.loops.get(source_loop).vertex;
-                let source_at_second = self.loops.get(source_loop_next).vertex;
-                let wall_source_at = |v: VertexKey| -> Option<LoopKey> {
-                    if v == source_at_first {
-                        Some(source_loop)
-                    } else if v == source_at_second {
-                        Some(source_loop_next)
-                    } else {
-                        None
-                    }
-                };
-                let wall_loop_b_old = self.loops.get(wall_loop_a_old).face_loop_links.next;
-                let wall_loop_b_new = self.loops.get(wall_loop_b_old).face_loop_links.next;
-                let wall_loop_a_new = self.loops.get(wall_loop_b_new).face_loop_links.next;
-                for (wall_loop, origin_vert) in [
-                    (wall_loop_a_old, v_a_old),
-                    (wall_loop_b_old, v_b_old),
-                    (wall_loop_b_new, v_b_old),
-                    (wall_loop_a_new, v_a_old),
-                ] {
-                    if let Some(src_loop) = wall_source_at(origin_vert) {
-                        self.loop_attribs
-                            .copy_into(wall_loop.as_usize(), src_loop.as_usize());
-                    }
-                }
+            // §4.3: the source is the wall loop's radial successor, not the
+            // entry the cue read; the wall splices in right after the entry, so
+            // the two coincide only at radial 1. A wire edge's wall is alone and
+            // keeps default loop data (§10).
+            if do_loop_cd {
+                self.wall_copy_loop_data_from_radial_successor(wall, v_a_old, v_b_old);
             }
 
             wall_faces.push(wall);
@@ -334,19 +256,25 @@ impl LoopMesh {
         let mut geom_out = ExtrudeGeomOut::default();
         let mut vert_map_out: Vec<(VertexKey, VertexKey)> = Vec::new();
         for slot in 0..vert_watermark {
-            if vert_in_input[slot] && !vert_dup_killed[slot] {
+            if !vert_in_input[slot] {
+                continue;
+            }
+            if !vert_killed[slot] {
                 vert_map_out.push((VertexKey::from_usize(slot), vert_to_dup[slot]));
-                if vert_dup_minted[slot] {
-                    geom_out.verts.push(vert_to_dup[slot]);
-                }
+            }
+            if vert_dup_minted[slot] {
+                geom_out.verts.push(vert_to_dup[slot]);
             }
         }
         let mut edge_map_out: Vec<(EdgeKey, EdgeKey)> = Vec::new();
         for slot in 0..edge_watermark {
-            if edge_in_input[slot] && !edge_dup_killed[slot] {
-                edge_map_out.push((EdgeKey::from_usize(slot), edge_to_dup[slot]));
-                geom_out.edges.push(edge_to_dup[slot]);
+            if !edge_in_input[slot] {
+                continue;
             }
+            if !edge_killed[slot] {
+                edge_map_out.push((EdgeKey::from_usize(slot), edge_to_dup[slot]));
+            }
+            geom_out.edges.push(edge_to_dup[slot]);
         }
         ExtrudeResult {
             vert_map: vert_map_out,

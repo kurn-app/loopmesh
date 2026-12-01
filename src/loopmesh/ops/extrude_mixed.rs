@@ -105,8 +105,11 @@ pub struct ExtrudeRegionParams<'a> {
     /// Verts of `geom`. A vert on no named face and no routed edge is linked
     /// to its duplicate by a wire edge (§3.5); any other is already covered.
     pub verts: &'a [VertexKey],
-    /// Edges that get no wall (§4.6). A routed wire edge in this set also has
-    /// its duplicate killed (§8.3); an interior region edge is a no-op (§8.9).
+    /// Edges that get no wall (§4.6). One with no face when its wall would be
+    /// built — a named wire edge, or a mesh-boundary region edge whose input
+    /// face the delete pass removed — also has its *original* killed, with
+    /// each endpoint left with no edge; its duplicate stays (§8.3). An
+    /// interior region edge is a no-op (§8.9).
     pub edges_exclude: &'a [EdgeKey],
     /// Keep the original faces beside a fresh duplicate cap (§3.2, §6).
     pub use_keep_orig: bool,
@@ -116,13 +119,7 @@ pub struct ExtrudeRegionParams<'a> {
     /// loop as it stands when the wall is built, after the delete pass and
     /// the kept-original flip, instead of from the duplicate cap's loop; an
     /// original edge left with no loop gives a fixed reversed cue (§5, §5.1).
-    ///
-    /// loopmesh does not read it that way yet: the region pass reads the first
-    /// unselected face's loop on the edge, captured before any deletion or
-    /// flip, and falls back to the duplicate cap's cue when there is none.
-    /// The two agree on a consistently wound surround but not on deleted
-    /// mesh-boundary edges or kept, unflipped inputs (§5.2), until
-    /// `parity#extrude-region-bmesh-order-alignment` lands.
+    /// With it clear, a named wire edge gets the unreversed cue (§8.3).
     pub use_normal_from_adjacent: bool,
     /// Absorb each wall whose original edge's lone other face is
     /// perpendicular to the average cap normal, then collapse the stranded
@@ -215,23 +212,18 @@ impl LoopMesh {
     /// has an interior to keep.
     ///
     /// An edge in `edges_exclude` gets no side wall built between its original
-    /// and its duplicate. For a **wire** excluded edge — one routed to the
-    /// edge-only pass with no face on either side (region radial 0) — the
-    /// exclusion is stronger: per §4.6's *before wall construction* check the
-    /// edge is still duplicated, but that duplicate edge is then **killed**
-    /// outright, along with any duplicate endpoint verts the kill leaves
-    /// orphaned (no other incident edge). The original wire pair is left in
-    /// place. This is the §8.3 wire-boundary kill — distinct from the plain
-    /// wall-suppression of a face-bounded excluded edge, which keeps its
-    /// duplicate pair and merely skips the wall.
+    /// and its duplicate. One with no face when its wall would be built has its
+    /// **original** killed, along with each original endpoint the kill leaves
+    /// with no edge (§4.6, §8.3); the duplicate edge and verts stay, in
+    /// `geom_out`, and the maps drop the killed originals. That covers a
+    /// **wire** edge routed to the edge-only pass, and a mesh-boundary edge of
+    /// the region once the delete pass has removed its input face.
     ///
-    /// An excluded edge that belongs to an input face's boundary is owned by
-    /// the region pass; the exclusion is forwarded there as a wall-suppression,
-    /// so a boundary edge of the lifted region gets
-    /// no wall. An excluded edge naming an interior region edge is a silent
-    /// no-op (§8.9). An excluded edge that is *not* wire and *not* on an input
-    /// face (a face-bounded loose edge routed to the edge-only pass) keeps its
-    /// duplicate pair and only skips the wall.
+    /// Any other excluded edge keeps both its original and its duplicate and
+    /// only skips the wall: a region edge that still has a face (a surround,
+    /// or the kept input face), or a face-bounded loose edge routed to the
+    /// edge-only pass. An excluded edge naming an interior region edge is a
+    /// silent no-op (§8.9).
     pub fn extrude_region_mixed_ex_exclude(
         &mut self,
         faces: &[FaceKey],
@@ -261,6 +253,7 @@ impl LoopMesh {
             verts,
             edges_exclude,
             use_normal_flip,
+            use_normal_from_adjacent,
             ..
         } = *params;
         let vert_watermark = self.vertices.key_watermark();
@@ -282,8 +275,8 @@ impl LoopMesh {
         }
 
         // Excluded edges that belong to an input face's boundary are owned by
-        // the region pass; forward them there as wall-suppressions (§4.6 /
-        // §8.9). Routed (non-face) excluded edges are handled by the edge-only
+        // the region pass, which applies §4.6 to them (§8.9 for an interior
+        // one). Routed (non-face) excluded edges are handled by the edge-only
         // pass below.
         let mut face_excluded: SmallVec<[EdgeKey; 8]> = SmallVec::new();
         for &e in edges_exclude {
@@ -367,24 +360,29 @@ impl LoopMesh {
             out.geom_out = region.geom_out;
         }
 
-        // The edge-only pass needs no `use_normal_from_adjacent`: its cue is
-        // already §5's adjacent arm for every routed edge (the entry loop on a
-        // faced edge, the fixed reversed cue on a wire edge, §10). With the
-        // flag clear §8.3 gives a named wire edge the unreversed cue instead,
-        // which this pass does not yet follow; that is part of
-        // `parity#extrude-region-bmesh-order-alignment`. Nor does the pass see
-        // `use_keep_orig` or `skip_input_flip`, which only touch input faces.
+        // The routed edges' walls come after the region pass's delete and flip
+        // (§3 steps 4–6). Neither touches a routed edge, which is on no input
+        // face, so its radial reads the same at wall time either way.
         if !routed_edges.is_empty() {
             let edge_res = self.extrude_edge_only_seeded_exclude(
                 &routed_edges,
                 edges_exclude,
                 use_normal_flip,
+                use_normal_from_adjacent,
                 &mut ledger,
             );
             // The seeded pass reuses any cross-kind shared corner's duplicate
             // and vertical edge, so its vert_map / side_edges already exclude
             // the doubly-counted entries. A shared corner therefore appears in
             // the region pass's vert_map only.
+            // The pass's §8.3 kill can take a region corner the region pass
+            // mapped: one left only on the excluded wire once its own edges
+            // were excluded. Nothing mints a vert between that kill and here,
+            // so a dead original has not been reissued and liveness finds it.
+            // The routed edges are on no input face, so no region edge is
+            // killed and `edge_map` needs no filter.
+            out.vert_map
+                .retain(|&(original, _)| self.vertices.try_get(original).is_some());
             for (src, dup) in edge_res.vert_map {
                 if !out.vert_map.iter().any(|&(s, _)| s == src) {
                     out.vert_map.push((src, dup));
@@ -668,45 +666,50 @@ mod tests {
     }
 
     #[test]
-    fn mixed_excluded_wire_edge_kills_duplicate() {
+    fn mixed_excluded_wire_edge_kills_original() {
         // §4.6 / §8.3: a faceless wire edge routed through the mixed input AND
-        // named in edges_exclude has its lifted duplicate killed outright, plus
-        // any orphaned duplicate endpoint verts. The original wire pair stays;
-        // no wall, no duplicate wire are produced for it.
+        // named in edges_exclude has its *original* killed, plus both original
+        // endpoints, which the kill leaves with no edge. The duplicate wire
+        // pair stays, in `geom_out`; no wall is built for it.
         let mut mesh = LoopMesh::new();
         let (face, wire, _loose) = face_loose_edge_and_vert(&mut mesh);
+        let [wire_a, wire_b] = mesh.edge_vertices(wire);
 
         // Pre-state: 4 quad verts + 2 wire verts + 1 loose vert = 7 verts.
         assert_eq!(mesh.vertex_count(), 7);
 
         let result =
             mesh.extrude_region_mixed_ex_exclude(&[face], &[wire], &[], &[wire], false, false);
+        mesh.validate_topology();
 
-        // Only the 4 quad verts are duplicated; the wire's duplicate was killed
-        // along with its two orphaned duplicate endpoints. 7 + 4 = 11 verts.
-        assert_eq!(
-            mesh.vertex_count(),
-            11,
-            "excluded-wire duplicate verts killed"
-        );
+        // 7 - 2 killed originals + 6 duplicates.
+        assert_eq!(mesh.vertex_count(), 11);
         assert_eq!(
             result.vert_map.len(),
             4,
-            "only the 4 face verts survive in the map"
+            "the killed wire endpoints leave the map"
         );
-        // No wire wall, no contribution from the excluded wire edge.
+        assert!(!result
+            .vert_map
+            .iter()
+            .any(|&(original, _)| original == wire_a || original == wire_b));
+        assert_eq!(result.edge_map.len(), 4, "the killed wire leaves the map");
         assert_eq!(result.wall_faces.len(), 4, "4 face walls, no wire wall");
         // Surround-free face → §3.2.1 keeps the original: 1 kept + 1 cap + 4
-        // walls = 6 faces after the wire kill.
-        assert_eq!(mesh.face_count(), 6, "6 faces after the wire kill");
+        // walls.
+        assert_eq!(mesh.face_count(), 6);
 
-        // The original wire edge is still present and faceless.
-        let [w0, w1] = mesh.edge_vertices(wire);
-        assert!(
-            mesh.query_edge_exists(w0, w1).is_some(),
-            "original wire kept"
-        );
-        mesh.validate_topology();
+        // One faceless edge is left over the wire's span: the duplicate.
+        let faceless: Vec<EdgeKey> = mesh
+            .edge_keys()
+            .into_iter()
+            .filter(|&e| mesh.edge_face_keys(e).is_empty())
+            .collect();
+        assert_eq!(faceless.len(), 1);
+        assert!(result.geom_out.edges.contains(&faceless[0]));
+        for v in mesh.edge_vertices(faceless[0]) {
+            assert!(result.geom_out.verts.contains(&v));
+        }
     }
 
     #[test]

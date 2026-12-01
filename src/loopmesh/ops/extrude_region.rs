@@ -28,15 +28,16 @@ impl LoopMesh {
     /// Customdata: every new vertex copies its source vertex's attribs;
     /// every duplicated edge copies its source edge's attribs; each wall
     /// face inherits the attribs of the selected face that contributed it.
-    /// Each wall's four corner loops source their per-corner loop customdata
-    /// from the *other radial loop across the original edge*: the surround
-    /// (unselected) face's loop when a surround face is present, else the
-    /// original selected face's own loop on that edge. Both the original-side
-    /// and duplicate-side corners take the same source at the matching
-    /// endpoint, so each wall column reads identically top and bottom and the
-    /// across-edge gradient of the source face is reproduced across the wall.
-    /// Default loop customdata arises only for a genuinely faceless wire edge,
-    /// which never occurs on a face-region boundary edge.
+    /// Each wall's four corner loops copy from the loop after the wall's own
+    /// in the original edge's radial cycle, read right after the wall is
+    /// built (EXTRUDE.md §4.3). The delete pass and the kept-original flip
+    /// have run by then, so that loop is the surround's when the originals
+    /// were deleted, and the kept input face's on a mesh-boundary edge when
+    /// they were kept. Both the original-side and duplicate-side corners take
+    /// the source's corner at the matching endpoint, so each wall column reads
+    /// identically top and bottom. A wall alone on its original edge (a
+    /// mesh-boundary edge whose input face was deleted) keeps default loop
+    /// customdata.
     /// The newly-created side ("vertical") edges between old and new verts
     /// take default attribute values.
     ///
@@ -67,12 +68,15 @@ impl LoopMesh {
     }
 
     /// [`extrude_region_ex`](Self::extrude_region_ex) with per-edge wall
-    /// suppression (EXTRUDE.md §4.6). Each edge in `edges_exclude` keeps both
-    /// its original and its duplicate edge — the duplication phase is
-    /// unchanged — but no side-wall face is built spanning that pair. Every
-    /// non-excluded boundary edge builds its wall exactly as the plain region
-    /// extrude does. Passing an empty `edges_exclude` is byte-for-byte
-    /// identical to [`extrude_region_ex`](Self::extrude_region_ex).
+    /// suppression (EXTRUDE.md §4.6). No side-wall face is built for an edge in
+    /// `edges_exclude`; its duplicate is still made and stays. The original
+    /// stays too, unless the edge has no face when its wall would be built: a
+    /// mesh-boundary edge whose only face the delete pass removed. Then the
+    /// original is killed, with each endpoint the kill leaves with no edge,
+    /// and it drops out of the maps. Every non-excluded boundary edge builds
+    /// its wall exactly as the plain region extrude does. Passing an empty
+    /// `edges_exclude` is byte-for-byte identical to
+    /// [`extrude_region_ex`](Self::extrude_region_ex).
     ///
     /// An excluded edge that is *interior* to the selection (every radial face
     /// selected) is a silent no-op for exclusion purposes: interior edges never
@@ -83,10 +87,10 @@ impl LoopMesh {
     /// duplicate — the original face's loops are re-anchored onto the duplicate
     /// verts/edges so the original *becomes* the lifted cap. When set, both the
     /// original interior face *and* a freshly-built duplicate cap persist,
-    /// joined by the same boundary side walls; phase-5 interior removal is
-    /// skipped. The kept originals then have their winding flipped per §6.1 so
-    /// their normals point outward of the cavity the walls enclose. The
-    /// wire-boundary-kill interaction (§8.3) remains out of scope here.
+    /// joined by the same boundary side walls, and the delete pass is skipped.
+    /// The kept originals are flipped per §6.1 before the walls are built, and
+    /// every region edge keeps its kept face, so an exclude only suppresses
+    /// the wall.
     pub fn extrude_region_exclude(
         &mut self,
         faces: &[FaceKey],
@@ -135,12 +139,15 @@ impl LoopMesh {
     /// The default region extrude derives each side-wall's winding from the
     /// *duplicated* face's loop direction across the boundary edge — i.e. from
     /// the lifted region itself. When `use_normal_from_adjacent` is set, the
-    /// winding cue is read instead from the *un-extruded neighbour* (surround)
-    /// face's loop on that edge. For a boundary edge with a surround face the
-    /// two cues can disagree, so the resulting wall winding can differ; for a
-    /// boundary edge with no surround (mesh-boundary) there is no neighbour to
-    /// read and the wall falls back to the duplicate-face cue, matching the
-    /// default. `use_normal_flip` still flips whichever cue was chosen.
+    /// cue is the original edge's radial entry loop as it stands when the wall
+    /// is built, after the delete pass and the kept-original flip (§5.1): the
+    /// surround's loop once the originals are deleted, or the kept input
+    /// face's when it is the entry. An edge left with no loop (a mesh-boundary
+    /// edge whose input face was deleted) gives a fixed reversed cue; its wall
+    /// reverses against the default only when the input face's loop on the
+    /// edge started at the edge's first vert (§5.2). On a consistently wound mesh
+    /// a surround loop or a kept, flipped input loop agrees with the default.
+    /// `use_normal_flip` still flips whichever cue was chosen.
     ///
     /// This is the form chained operators (e.g. spin) want: successive
     /// iterations' walls stay wound consistently with the surround they grow
@@ -436,117 +443,40 @@ impl LoopMesh {
             per_face_loops.push((f, loops));
         }
 
-        // ---- Phase 2: classify each in-region edge. For each, walk the
-        //               radial *now* (before re-anchoring) and snapshot per
-        //               selected-loop: (the loop key, its original vertex).
-        //               We need both for wall-face winding in Phase 5.
-        // ----
+        // ---- Phase 2: classify each in-region edge from its radial as it
+        //               stands before any surgery, and snapshot each selected
+        //               loop's vertex: the duplicate face copies that loop's
+        //               order, so it is the default winding cue (§5). ----
         struct EdgeInfo {
             is_boundary: bool,
-            // (loop, its pre-mutation vertex). The vertex equals one of the
-            // edge's two endpoints — used to decide the wall's winding.
-            selected_loop_verts: SmallVec<[(LoopKey, VertexKey, FaceKey); 4]>,
-            // The two corner-loops the wall sources its per-corner loop
-            // customdata from, keyed by the endpoint vertex each corner sits
-            // at. These are the *other radial loop across the original edge*:
-            // the surround (unselected) face's loops when a surround is
-            // present, else the original selected face's own loops on this
-            // edge (mesh-boundary case). A wall corner at endpoint `v` (either
-            // side) copies from the entry whose `.0 == v`. Only empty for a
-            // genuinely faceless wire edge.
-            source_loop_at: SmallVec<[(VertexKey, LoopKey); 2]>,
-            // §5 `use_normal_from_adjacent`: the vertex the first *surround*
-            // (un-extruded neighbour) loop is anchored at on this edge. The
-            // winding cue when `use_normal_from_adjacent` is set is read from
-            // this rather than from the duplicate face's loop. `None` when the
-            // edge has no surround face (mesh-boundary) — there is nothing to
-            // read, so the wall falls back to the duplicate-face cue.
-            adjacent_loop_vert: Option<VertexKey>,
+            selected_loop_verts: SmallVec<[(VertexKey, FaceKey); 4]>,
         }
         let mut edge_info: Vec<Option<EdgeInfo>> = (0..edge_watermark).map(|_| None).collect();
-        // EXTRUDE.md §3.2.1: the single global `any_external` verdict — true iff
-        // at least one in-region edge carries a non-selected (surround) face on
-        // its radial cycle. It governs whether the delete pass runs at all; a
-        // surround-free input keeps (and flips) its originals exactly as the
-        // `use_keep_orig` path does.
+        // §3.2.1: one verdict for the whole call — whether any input edge has a
+        // face outside the input. It decides whether the delete pass runs.
         let mut any_external = false;
         for slot in 0..edge_watermark {
             if !edge_in_region[slot] {
                 continue;
             }
             let e = EdgeKey::from_usize(slot);
-            let mut selected_loop_verts: SmallVec<[(LoopKey, VertexKey, FaceKey); 4]> =
-                SmallVec::new();
-            // The preferred customdata source: the first surround face's two
-            // corner-loops on this edge. Falls back to the original selected
-            // face's own loops (`fallback_loop_at`) when no surround exists.
-            let mut surround_loop_at: SmallVec<[(VertexKey, LoopKey); 2]> = SmallVec::new();
-            let mut fallback_loop_at: SmallVec<[(VertexKey, LoopKey); 2]> = SmallVec::new();
-            // §5: the first surround loop's anchored vertex, used as the
-            // `use_normal_from_adjacent` winding cue. Set on the same first
-            // surround loop that supplies `surround_loop_at`.
-            let mut adjacent_loop_vert: Option<VertexKey> = None;
+            let mut selected_loop_verts: SmallVec<[(VertexKey, FaceKey); 4]> = SmallVec::new();
             let mut has_unselected = false;
             let mut radial = self.radial_loops(e);
             while let Some(l) = radial.next(self) {
                 let lref = self.loops.get(l);
-                let face = lref.face;
-                // A face's two corner-loops on this edge are `l` (anchored at
-                // `lref.vertex`) and `l`'s face-cycle successor (anchored at
-                // the edge's other endpoint).
-                if self.face_op_flag_test(sel, face, 0) {
-                    selected_loop_verts.push((l, lref.vertex, face));
-                    // First selected face supplies the mesh-boundary fallback
-                    // source, used only when this edge has no surround face.
-                    if fallback_loop_at.is_empty() {
-                        let l_next = self.loops.get(l).face_loop_links.next;
-                        let v_here = lref.vertex;
-                        let v_next = self.loops.get(l_next).vertex;
-                        fallback_loop_at.push((v_here, l));
-                        fallback_loop_at.push((v_next, l_next));
-                    }
+                if self.face_op_flag_test(sel, lref.face, 0) {
+                    selected_loop_verts.push((lref.vertex, lref.face));
                 } else {
                     has_unselected = true;
-                    // First surround face wins as the customdata source and as
-                    // the §5 `use_normal_from_adjacent` winding cue.
-                    if surround_loop_at.is_empty() {
-                        let l_next = self.loops.get(l).face_loop_links.next;
-                        let v_here = lref.vertex;
-                        let v_next = self.loops.get(l_next).vertex;
-                        surround_loop_at.push((v_here, l));
-                        surround_loop_at.push((v_next, l_next));
-                        adjacent_loop_vert = Some(v_here);
-                    }
                 }
             }
-            // Unified §4.3 rule: source from the surround loop when present,
-            // else from the original selected face's own loop on this edge.
-            let source_loop_at = if surround_loop_at.is_empty() {
-                fallback_loop_at
-            } else {
-                surround_loop_at
-            };
-            // An edge is *interior to the selection* only when every face
-            // on its radial is selected AND there are at least two of them
-            // (you need ≥ 2 selected faces meeting on an edge for the
-            // selection to fully enclose it). Otherwise it's a boundary:
-            //   - radial of 1 (mesh-boundary): the "outside" is implicit;
-            //     extrude needs a wall here.
-            //   - radial of 2 with one unselected: manifold boundary of
-            //     the selection.
-            //   - radial of N > 2 with at least one unselected: non-
-            //     manifold boundary; one wall per selected loop.
+            // Interior: every radial face selected and at least two of them.
             let is_boundary = has_unselected || selected_loop_verts.len() < 2;
-            // §3.2.1: a surround face on *any* input edge flips the global gate.
-            // A radial-1 mesh-boundary edge is not a surround (its "outside" is
-            // empty, not a non-input face), so only an actual unselected radial
-            // face counts here.
             any_external |= has_unselected;
             edge_info[slot] = Some(EdgeInfo {
                 is_boundary,
                 selected_loop_verts,
-                source_loop_at,
-                adjacent_loop_vert,
             });
         }
 
@@ -578,27 +508,25 @@ impl LoopMesh {
 
         let do_loop_cd = !self.loop_attribs.is_empty();
 
-        // ---- Phase 4: lift each selected face onto the duplicate verts/edges.
+        // ---- Phase 4: the delete pass (§3 step 4, §6) or the kept originals'
+        //               duplicate caps.
         //
-        // `use_keep_orig=false` (EXTRUDE.md §3.2 default): re-anchor each
-        // selected face's loops onto the duplicate verts/edges. The face's loop
-        // cycle (face_loop_links) stays intact; only loop.vertex and the radial
-        // attachment change, so the original face *becomes* the lifted cap and
-        // the original edges are freed to serve as the walls' lower side.
+        // When the delete pass runs, each input face's loops are re-anchored
+        // onto the duplicate verts/edges rather than killed and rebuilt: the
+        // input face *becomes* its duplicate, keeping its key, loop data and
+        // loop order. On each original edge that is exactly a radial removal,
+        // so the original edges' cycles end as a face kill leaves them. Then
+        // the named interior edges go, then the verts that leaves with no edge.
         //
-        // `use_keep_orig=true` (EXTRUDE.md §3.2 shell semantics): the original
-        // face stays in place. A fresh duplicate cap face is built on the
-        // duplicate verts/edges in the same cycle order, copying the original's
-        // face and per-corner loop customdata. Both copies then share their
-        // boundary edges via the walls; the originals are flipped after wall
-        // construction per §6.1. ----
-        //
-        // §3.2.1: the delete pass (re-anchor) runs only when the input touches a
-        // surround on some edge. A surround-free input (`any_external == false`)
-        // keeps its originals in place even under `use_keep_orig = false`,
-        // producing the same kept-and-flipped topology the shell path gives.
+        // Otherwise (`use_keep_orig`, or no surround anywhere, §3.2.1) a fresh
+        // cap is built on the duplicates and the originals stay. ----
         let keep_originals = use_keep_orig || !any_external;
         let mut cap_faces: Vec<FaceKey> = Vec::new();
+        // Originals killed by the delete pass or by an exclude (§4.6), keyed by
+        // their pre-surgery slot: freed keys may be reissued to the walls'
+        // vertical edges, so liveness cannot tell them apart afterwards.
+        let mut edge_deleted: Vec<bool> = vec![false; edge_watermark];
+        let mut vert_deleted: Vec<bool> = vec![false; vert_watermark];
         if keep_originals {
             for (f, loops) in &per_face_loops {
                 let mut cap_verts: SmallVec<[VertexKey; 8]> = SmallVec::new();
@@ -632,12 +560,45 @@ impl LoopMesh {
                     self.loops.get_mut(l).vertex = new_v;
                 }
             }
+
+            let mut interior_endpoints: SmallVec<[VertexKey; 16]> = SmallVec::new();
+            let mut is_interior_endpoint: Vec<bool> = vec![false; vert_watermark];
+            for slot in 0..edge_watermark {
+                let interior = matches!(&edge_info[slot], Some(info) if !info.is_boundary);
+                if !interior {
+                    continue;
+                }
+                let e_old = EdgeKey::from_usize(slot);
+                for v in self.edge_vertices(e_old) {
+                    if !is_interior_endpoint[v.as_usize()] {
+                        is_interior_endpoint[v.as_usize()] = true;
+                        interior_endpoints.push(v);
+                    }
+                }
+                self.edge_kill(e_old);
+                edge_deleted[slot] = true;
+            }
+            for v in interior_endpoints {
+                if self.vertex_disk_iter(v).next().is_none() {
+                    self.vertex_kill(v);
+                    vert_deleted[v.as_usize()] = true;
+                }
+            }
         }
 
-        // ---- Phase 5: build wall quads. One wall per selected loop on each
-        //               boundary edge's pre-mutation radial. Vertical edges
-        //               are lazily created and shared across walls at the
-        //               same source vertex. ----
+        // ---- §6.1: flip the kept originals before any wall reads their loops.
+        //      The flip swaps each face's loop in place on every edge, so the
+        //      radial entries stay on the same faces. ----
+        if keep_originals && !skip_input_flip {
+            for &f in faces {
+                self.euler_loop_reverse(f);
+            }
+        }
+
+        // ---- Phase 5: build wall quads (§4, §5). Every read of an original
+        //               edge's radial here sees the mesh after the delete pass
+        //               and the flip. Vertical edges are created lazily and
+        //               shared across walls at the same source vertex (§4.5). ----
         let mut side_edge_at_v: Vec<EdgeKey> = vec![EdgeKey::NULL; vert_watermark];
         let mut wall_faces: Vec<FaceKey> = Vec::new();
         let mut vert_map_out: Vec<(VertexKey, VertexKey)> = Vec::new();
@@ -648,36 +609,46 @@ impl LoopMesh {
                 Some(info) if info.is_boundary => info,
                 _ => continue,
             };
-            // §4.6: an excluded boundary edge keeps its original/duplicate pair
-            // (built in Phase 3) but gets no wall face here.
+            let e_old = EdgeKey::from_usize(slot);
+            // §4.6: an excluded edge builds no wall. One left with no face (a
+            // mesh-boundary edge whose input face the delete pass took) loses
+            // its original, and each endpoint that leaves with no edge; its
+            // duplicate stays on the cap.
             if edge_excluded[slot] {
+                if self.edge_radial_entry(e_old).is_none() {
+                    let endpoints = self.edge_vertices(e_old);
+                    self.edge_kill(e_old);
+                    edge_deleted[slot] = true;
+                    for v in endpoints {
+                        if self.vertex_disk_iter(v).next().is_none() {
+                            self.vertex_kill(v);
+                            vert_deleted[v.as_usize()] = true;
+                        }
+                    }
+                }
                 continue;
             }
-            let e_old = EdgeKey::from_usize(slot);
             let [v0_old, v1_old] = self.edge_vertices(e_old);
             let v0_new = vert_to_dup[v0_old.as_usize()];
             let v1_new = vert_to_dup[v1_old.as_usize()];
             let e_new = edge_to_dup[slot];
 
-            for &(_l_sel, l_v_orig, src_face) in &info.selected_loop_verts {
-                // l_v_orig is the loop's PRE-MUTATION vertex; one of v0_old / v1_old.
-                // EXTRUDE.md §5 picks the wall's winding cue (`edge_normal_flip`)
-                // from one of two sources:
-                //   - default: the duplicate face's loop direction across the
-                //     edge — captured here as the selected loop's pre-mutation
-                //     vertex `l_v_orig` (the duplicate is the re-anchored same
-                //     loop, so its e_dup loop runs in the same vertex order);
-                //   - use_normal_from_adjacent: the surround (un-extruded
-                //     neighbour) loop's vertex on the edge. With no surround
-                //     (mesh-boundary) there is nothing to read, so fall back to
-                //     the default cue.
-                // `use_normal_flip` then flips whichever cue was chosen.
-                debug_assert!(l_v_orig == v0_old || l_v_orig == v1_old);
-                let edge_normal_flip = match (use_normal_from_adjacent, info.adjacent_loop_vert) {
-                    (true, Some(adjacent_vert)) => v0_old == adjacent_vert,
-                    _ => l_v_orig != v0_old,
+            // §5.1: the adjacent cue is the original edge's radial entry as it
+            // stands now, whatever face it belongs to; with no loop left the cue
+            // is fixed at reversed.
+            let adjacent_reverse = match self.edge_radial_entry(e_old) {
+                Some(entry) => self.loops.get(entry).vertex == v0_old,
+                None => true,
+            };
+
+            for &(selected_vert, src_face) in &info.selected_loop_verts {
+                debug_assert!(selected_vert == v0_old || selected_vert == v1_old);
+                let reverse_wall = if use_normal_from_adjacent {
+                    adjacent_reverse
+                } else {
+                    selected_vert != v0_old
                 };
-                let a_is_v0 = edge_normal_flip == use_normal_flip;
+                let a_is_v0 = reverse_wall == use_normal_flip;
                 let (v_a_old, v_b_old, v_a_new, v_b_new) = if a_is_v0 {
                     (v0_old, v1_old, v0_new, v1_new)
                 } else {
@@ -699,7 +670,6 @@ impl LoopMesh {
                     side_edge_at_v[v_b_old.as_usize()]
                 };
 
-                // Wall quad: v_a_old -> v_b_old -> v_b_new -> v_a_new (outward winding).
                 let wall = self.face_create(
                     &[v_a_old, v_b_old, v_b_new, v_a_new],
                     &[e_old, side_b, e_new, side_a],
@@ -708,113 +678,22 @@ impl LoopMesh {
                 self.face_attribs
                     .copy_into(wall.as_usize(), src_face.as_usize());
 
-                // Wall loop customdata flows continuously across the wall from
-                // the source face (surround if present, else the original
-                // selected face — §4.3): each of the four corners copies from
-                // the source loop sitting at the corner's *original* endpoint,
-                // so the duplicate-side corners (v_b_new, v_a_new) pick up the
-                // same values as the original-side corners they sit above.
-                if do_loop_cd && !info.source_loop_at.is_empty() {
-                    let wall_source_at = |v: VertexKey| -> Option<LoopKey> {
-                        info.source_loop_at
-                            .iter()
-                            .find(|(sv, _)| *sv == v)
-                            .map(|(_, l)| *l)
-                    };
-                    let wall_loop_a_old = self.faces.get(wall).first_edge_loop;
-                    let wall_loop_b_old = self.loops.get(wall_loop_a_old).face_loop_links.next;
-                    let wall_loop_b_new = self.loops.get(wall_loop_b_old).face_loop_links.next;
-                    let wall_loop_a_new = self.loops.get(wall_loop_b_new).face_loop_links.next;
-                    for (wall_loop, origin_vert) in [
-                        (wall_loop_a_old, v_a_old),
-                        (wall_loop_b_old, v_b_old),
-                        (wall_loop_b_new, v_b_old),
-                        (wall_loop_a_new, v_a_old),
-                    ] {
-                        if let Some(source) = wall_source_at(origin_vert) {
-                            self.loop_attribs
-                                .copy_into(wall_loop.as_usize(), source.as_usize());
-                        }
-                    }
+                // §4.3: the source is the loop after the wall's own in `e_old`'s
+                // radial cycle, read now that the wall has spliced in after the
+                // entry. A wall alone on `e_old` keeps default loop data. Each
+                // column (original corner and the duplicate corner above it)
+                // copies the source's corner at that column's original vert.
+                if do_loop_cd {
+                    self.wall_copy_loop_data_from_radial_successor(wall, v_a_old, v_b_old);
                 }
 
                 wall_faces.push(wall);
             }
         }
 
-        // EXTRUDE.md §6.1: with the originals kept in place, the walls now sit
-        // on the outside of where the originals used to live, so the originals'
-        // outward normals would point into the cavity the walls enclose. Flip
-        // each kept original's winding so its normal points back outward,
-        // consistent with a closed double-shell. The precise gate is "the
-        // delete pass did not run" (`keep_originals`), not the `use_keep_orig`
-        // parameter — so a surround-free input under `use_keep_orig = false` is
-        // flipped too (§3.2.1). When the delete pass runs the originals are gone
-        // (re-anchored) and the flip question never arises.
-        //
-        // §6.1 escape hatch: `skip_input_flip` suppresses exactly this cleanup
-        // flip while leaving every other kept-original behaviour (the duplicate
-        // cap, the walls) intact. Chained operators (e.g. spin) set it to keep
-        // the originals' input orientation and manage normals themselves.
-        if keep_originals && !skip_input_flip {
-            for &f in faces {
-                self.euler_loop_reverse(f);
-            }
-        }
-
-        // EXTRUDE.md §6 phase five: when the delete pass runs
-        // (`any_external == true`, i.e. `!keep_originals`), the region's
-        // *interior* must be removed. The original input faces have already
-        // been re-anchored onto the duplicate verts/edges above (so the
-        // originals *become* the lifted caps — they are not separately
-        // deleted). What remains to delete is the interior 1- and 0-cells:
-        //
-        //   - Every interior edge — an in-region edge whose whole radial was
-        //     selected (`!is_boundary`). The re-anchor freed it of every face,
-        //     so it is now a stranded original edge sitting inside the lifted
-        //     region; its duplicate carries the duplicate faces. Boundary
-        //     edges keep a surviving (surround or wall) face and are left.
-        //   - Every interior vert left loose by those edge kills — an original
-        //     vert with no surviving incident edge (§6: interior verts of a
-        //     multi-face selection). Boundary verts keep a surviving boundary
-        //     edge and survive.
-        //
-        // The kills run *after* wall construction so the walls (which only
-        // ever read boundary edges/verts) are unaffected.
-        let mut edge_deleted: Vec<bool> = vec![false; edge_watermark];
-        let mut vert_deleted: Vec<bool> = vec![false; vert_watermark];
-        if !keep_originals {
-            let mut interior_endpoints: SmallVec<[VertexKey; 16]> = SmallVec::new();
-            for slot in 0..edge_watermark {
-                let interior = matches!(&edge_info[slot], Some(info) if !info.is_boundary);
-                if !interior {
-                    continue;
-                }
-                let e_old = EdgeKey::from_usize(slot);
-                for v in self.edge_vertices(e_old) {
-                    if !interior_endpoints.contains(&v) {
-                        interior_endpoints.push(v);
-                    }
-                }
-                self.edge_kill(e_old);
-                edge_deleted[slot] = true;
-            }
-            // Sweep interior endpoints the edge kills left loose (§6 vert
-            // deletion: no surviving incident edge). A boundary vert keeps its
-            // boundary edge and is skipped.
-            for v in interior_endpoints {
-                if self.vertices.try_get(v).is_some() && self.vertex_disk_iter(v).next().is_none() {
-                    self.vertex_kill(v);
-                    vert_deleted[v.as_usize()] = true;
-                }
-            }
-        }
-
-        // Build the output maps in dense-index order. A deleted interior
-        // original (its key now freed) is dropped from the maps: the map pairs
-        // a *surviving* original with its duplicate, and the duplicate still
-        // supports the lifted region. `geom_out` keeps every duplicate, interior
-        // ones included (§12).
+        // Build the output maps in dense-index order. A map pairs a surviving
+        // original with its duplicate, so an original the delete pass or an
+        // exclude killed drops out. `geom_out` keeps every duplicate (§12).
         let mut geom_out = ExtrudeGeomOut {
             verts: Vec::with_capacity(region_vert_count),
             edges: Vec::with_capacity(region_edge_count),
@@ -860,6 +739,43 @@ impl LoopMesh {
             wall_faces,
             cap_faces,
             geom_out,
+        }
+    }
+
+    /// EXTRUDE.md §4.3 wall loop data, shared by the region and edge-only
+    /// passes. `wall`'s first loop sits on the original edge, running from
+    /// `v_a_old` to `v_b_old`, and must be read right after the wall is built.
+    pub(super) fn wall_copy_loop_data_from_radial_successor(
+        &mut self,
+        wall: FaceKey,
+        v_a_old: VertexKey,
+        v_b_old: VertexKey,
+    ) {
+        let wall_loop_a_old = self.faces.get(wall).first_edge_loop;
+        let source_loop = self.loop_radial_next(wall_loop_a_old);
+        if source_loop == wall_loop_a_old {
+            return;
+        }
+        let source_loop_next = self.loops.get(source_loop).face_loop_links.next;
+        let source_at_first = self.loops.get(source_loop).vertex;
+        let source_at = |v: VertexKey| {
+            if v == source_at_first {
+                source_loop
+            } else {
+                source_loop_next
+            }
+        };
+        let wall_loop_b_old = self.loops.get(wall_loop_a_old).face_loop_links.next;
+        let wall_loop_b_new = self.loops.get(wall_loop_b_old).face_loop_links.next;
+        let wall_loop_a_new = self.loops.get(wall_loop_b_new).face_loop_links.next;
+        for (wall_loop, origin_vert) in [
+            (wall_loop_a_old, v_a_old),
+            (wall_loop_b_old, v_b_old),
+            (wall_loop_b_new, v_b_old),
+            (wall_loop_a_new, v_a_old),
+        ] {
+            self.loop_attribs
+                .copy_into(wall_loop.as_usize(), source_at(origin_vert).as_usize());
         }
     }
 }
@@ -1077,6 +993,7 @@ mod tests {
         let neighbour = neighbour.expect("top face has an adjacent face");
         let shared_edge = shared_edge.expect("top and neighbour share an edge");
 
+        let [shared_a, shared_b] = mesh.edge_vertices(shared_edge);
         let edges_before = mesh.edge_count();
         let result = mesh.extrude_region(&[top, neighbour]);
 
@@ -1087,8 +1004,10 @@ mod tests {
             "delete pass runs: no separate caps"
         );
         // The interior shared edge's original is gone from the mesh.
+        // The delete pass runs before the walls, which may reissue its key, so
+        // look the edge up by its endpoints.
         assert!(
-            mesh.edges.try_get(shared_edge).is_none(),
+            mesh.query_edge_exists(shared_a, shared_b).is_none(),
             "interior shared edge must be deleted when the delete pass runs"
         );
         // It is also absent from the edge_map (only surviving originals appear).
@@ -1205,8 +1124,8 @@ mod tests {
         // boundary whose surround is face 1; per EXTRUDE.md §4.3 the wall on
         // that edge sources all four corner UVs from face 1's two loops on
         // the edge (the duplicate-side corners take the same source as the
-        // original-side corners). The no-surround case is pinned separately
-        // in `extrude_region_no_surround_wall_loop_uv_from_original_face`.
+        // original-side corners). The mesh-boundary walls are pinned in
+        // `extrude_region_mesh_boundary_wall_loop_uv_default_with_originals_deleted`.
         let mut mesh = LoopMesh::new();
         let v0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
         let v1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
@@ -1312,134 +1231,6 @@ mod tests {
         // The surround UVs are non-zero, so this is a real propagation, not a
         // coincidental default.
         assert!(surround_uv_at_v1 != [0.0, 0.0] || surround_uv_at_v2 != [0.0, 0.0]);
-
-        mesh.validate_topology();
-    }
-
-    #[test]
-    fn extrude_region_no_surround_wall_loop_uv_from_original_face() {
-        // Two quads sharing edge v1–v2 (the worked example from EXTRUDE.md
-        // §4.3). Extruding face 0: the shared edge v1–v2 has a surround
-        // (face 1); the other three edges are mesh-boundary (no surround) and
-        // per the unified §4.3 rule source their wall loop CD from face 0's
-        // own per-corner loops — NOT default zero. Corner UVs of face 0 are
-        // (0,0) at v0, (1,0) at v1, (1,1) at v2, (0,1) at v3.
-        let mut mesh = LoopMesh::new();
-        let v0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
-        let v1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
-        let v2 = mesh.create_vertex(Vec3::new(1.0, 1.0, 0.0));
-        let v3 = mesh.create_vertex(Vec3::new(0.0, 1.0, 0.0));
-        let v4 = mesh.create_vertex(Vec3::new(2.0, 0.0, 0.0));
-        let v5 = mesh.create_vertex(Vec3::new(2.0, 1.0, 0.0));
-        let e01 = mesh.create_edge([v0, v1], EdgeCreateFlags::NONE);
-        let e12 = mesh.create_edge([v1, v2], EdgeCreateFlags::NONE);
-        let e23 = mesh.create_edge([v2, v3], EdgeCreateFlags::NONE);
-        let e30 = mesh.create_edge([v3, v0], EdgeCreateFlags::NONE);
-        let e14 = mesh.create_edge([v1, v4], EdgeCreateFlags::NONE);
-        let e45 = mesh.create_edge([v4, v5], EdgeCreateFlags::NONE);
-        let e52 = mesh.create_edge([v5, v2], EdgeCreateFlags::NONE);
-        let face0 = mesh.face_create(
-            &[v0, v1, v2, v3],
-            &[e01, e12, e23, e30],
-            FaceCreateFlags::NONE,
-        );
-        let face1 = mesh.face_create(
-            &[v1, v4, v5, v2],
-            &[e14, e45, e52, e12],
-            FaceCreateFlags::NONE,
-        );
-
-        let uv = mesh
-            .register_loop_attribute(ElementAttributeDesc::numeric(
-                AttributeKey::custom("uv"),
-                AttrType::Vec2,
-            ))
-            .unwrap();
-
-        // UVs equal to world XY: distinct per corner and non-zero except v0.
-        for &f in &[face0, face1] {
-            for l in mesh.iter_face_loops(f).collect::<Vec<_>>() {
-                let v = mesh.loop_vertex(l);
-                let p = mesh.vertex_position(v);
-                mesh.loop_attribs_mut()
-                    .set_vec2(uv, l.as_usize(), [p.x, p.y]);
-            }
-        }
-        // Capture face 0's own loop UV at each of its corners, keyed by vert.
-        let face0_uv_at = |mesh: &LoopMesh, want: VertexKey| -> [f32; 2] {
-            for l in mesh.iter_face_loops(face0).collect::<Vec<_>>() {
-                if mesh.loop_vertex(l) == want {
-                    return mesh.loop_attribs().get_vec2(uv, l.as_usize()).unwrap();
-                }
-            }
-            panic!("vert not on face0");
-        };
-        let uv_v0 = face0_uv_at(&mesh, v0);
-        let uv_v1 = face0_uv_at(&mesh, v1);
-        let uv_v3 = face0_uv_at(&mesh, v3);
-
-        let result = mesh.extrude_region(&[face0]);
-
-        let dup_of = |src: VertexKey| -> VertexKey {
-            result
-                .vert_map
-                .iter()
-                .find(|(s, _)| *s == src)
-                .map(|(_, d)| *d)
-                .unwrap()
-        };
-        let v0_dup = dup_of(v0);
-        let v1_dup = dup_of(v1);
-        let v3_dup = dup_of(v3);
-
-        // Helper: find the wall on a given original endpoint pair.
-        let wall_on = |mesh: &LoopMesh, a: VertexKey, b: VertexKey| -> FaceKey {
-            for &wf in &result.wall_faces {
-                let verts = mesh.face_vert_keys(wf);
-                if verts.contains(&a) && verts.contains(&b) {
-                    return wf;
-                }
-            }
-            panic!("no wall on edge");
-        };
-
-        // Wall on the v0–v1 mesh-boundary edge: each column carries face 0's
-        // own corner UV, identical top and bottom.
-        let wall_v0v1 = wall_on(&mesh, v0, v1);
-        for l in mesh.iter_face_loops(wall_v0v1).collect::<Vec<_>>() {
-            let cv = mesh.loop_vertex(l);
-            let got = mesh.loop_attribs().get_vec2(uv, l.as_usize()).unwrap();
-            let expected = if cv == v0 || cv == v0_dup {
-                uv_v0
-            } else {
-                assert!(cv == v1 || cv == v1_dup);
-                uv_v1
-            };
-            assert_eq!(got, expected, "v0–v1 wall column at {cv:?}");
-        }
-
-        // Wall on the v3–v0 mesh-boundary edge: columns from face 0's loops at
-        // v3 (0,1) and v0 (0,0). v3's value is non-zero → not a default.
-        let wall_v3v0 = wall_on(&mesh, v3, v0);
-        let mut saw_nonzero = false;
-        for l in mesh.iter_face_loops(wall_v3v0).collect::<Vec<_>>() {
-            let cv = mesh.loop_vertex(l);
-            let got = mesh.loop_attribs().get_vec2(uv, l.as_usize()).unwrap();
-            let expected = if cv == v3 || cv == v3_dup {
-                uv_v3
-            } else {
-                assert!(cv == v0 || cv == v0_dup);
-                uv_v0
-            };
-            assert_eq!(got, expected, "v3–v0 wall column at {cv:?}");
-            if got != [0.0, 0.0] {
-                saw_nonzero = true;
-            }
-        }
-        assert!(
-            saw_nonzero,
-            "no-surround wall must carry the original face's non-zero corner UV, not default zero"
-        );
 
         mesh.validate_topology();
     }
@@ -3437,5 +3228,438 @@ mod tests {
             (8, 10, 3)
         );
         assert_keys_live_in_role(&mesh, &result, &caps, &[], &[]);
+    }
+
+    // ---- parity#extrude-region-bmesh-order-alignment witnesses. Each names
+    //      every input face's edges in `edges`, so the delete decision sees
+    //      the same named set as the closure. ----
+
+    // The vert a face's loop on `edge` starts at.
+    fn face_loop_start_on(mesh: &LoopMesh, face: FaceKey, edge: EdgeKey) -> VertexKey {
+        let l = mesh
+            .face_edge_share_loop(face, edge)
+            .expect("face uses the edge");
+        mesh.loop_vertex(l)
+    }
+
+    fn duplicate_of_vert(result: &ExtrudeMixedResult, original: VertexKey) -> VertexKey {
+        result
+            .vert_map
+            .iter()
+            .find(|&&(o, _)| o == original)
+            .map(|&(_, d)| d)
+            .expect("vert is duplicated")
+    }
+
+    fn duplicate_of_edge(result: &ExtrudeMixedResult, original: EdgeKey) -> EdgeKey {
+        result
+            .edge_map
+            .iter()
+            .find(|&&(o, _)| o == original)
+            .map(|&(_, d)| d)
+            .expect("edge is duplicated")
+    }
+
+    // The wall face on `edge`: the face on it that is in `walls`.
+    fn wall_on_edge(mesh: &LoopMesh, walls: &[FaceKey], edge: EdgeKey) -> FaceKey {
+        mesh.edge_face_keys(edge)
+            .into_iter()
+            .find(|f| walls.contains(f))
+            .expect("a wall sits on the edge")
+    }
+
+    // A unit cube whose +Z face `[4, 5, 6, 7]` is built after the four sides,
+    // so on each of its edges the top's loop is the radial entry. Returns the
+    // top face.
+    fn cube_built_top_last(mesh: &mut LoopMesh) -> FaceKey {
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(0.0, 1.0, 1.0),
+        ];
+        let v: Vec<VertexKey> = positions.iter().map(|&p| mesh.create_vertex(p)).collect();
+        for ring in [
+            [0, 3, 2, 1],
+            [0, 1, 5, 4],
+            [1, 2, 6, 5],
+            [2, 3, 7, 6],
+            [3, 0, 4, 7],
+        ] {
+            mesh.face_create_verts(&ring.map(|i| v[i]), FaceCreateFlags::NONE);
+        }
+        mesh.face_create_verts(&[v[4], v[5], v[6], v[7]], FaceCreateFlags::NONE)
+    }
+
+    // A quad, a disjoint wire edge {4,5} and a loose vert 6: the compat
+    // `face_with_loose_edge_and_vert` shape. Returns (face, wire, loose).
+    fn face_with_loose_edge_and_vert(mesh: &mut LoopMesh) -> (FaceKey, EdgeKey, VertexKey) {
+        let face = unit_quad(mesh);
+        let wire_a = mesh.create_vertex(Vec3::new(3.0, 0.0, 0.0));
+        let wire_b = mesh.create_vertex(Vec3::new(4.0, 0.0, 0.0));
+        let wire = mesh.create_edge([wire_a, wire_b], EdgeCreateFlags::NONE);
+        let loose = mesh.create_vertex(Vec3::new(6.0, 6.0, 0.0));
+        (face, wire, loose)
+    }
+
+    // Per-corner UVs of the EXTRUDE.md §4.3 worked check: face 0 carries
+    // (0,0),(1,0),(1,1),(0,1) at v0..v3, face 1 carries `face1_uv_at_v1` and
+    // `face1_uv_at_v2` on the shared edge and (2,0),(2,1) at v4, v5.
+    fn paint_two_quads_uv(
+        mesh: &mut LoopMesh,
+        face0: FaceKey,
+        face1: FaceKey,
+        face1_uv_at_v1: [f32; 2],
+        face1_uv_at_v2: [f32; 2],
+    ) -> ElementAttributeKey {
+        let uv = mesh
+            .register_loop_attribute(ElementAttributeDesc::numeric(
+                AttributeKey::custom("uv"),
+                AttrType::Vec2,
+            ))
+            .unwrap();
+        let face0_uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let face1_uvs = [face1_uv_at_v1, [2.0, 0.0], [2.0, 1.0], face1_uv_at_v2];
+        for (face, uvs) in [(face0, face0_uvs), (face1, face1_uvs)] {
+            let loops: Vec<LoopKey> = mesh.iter_face_loops(face).collect();
+            for (l, value) in loops.into_iter().zip(uvs) {
+                mesh.loop_attribs_mut().set_vec2(uv, l.as_usize(), value);
+            }
+        }
+        uv
+    }
+
+    // Each corner of `wall`, as (the original vert of its column, its UV).
+    fn wall_corner_uvs(
+        mesh: &LoopMesh,
+        result: &ExtrudeMixedResult,
+        wall: FaceKey,
+        uv: ElementAttributeKey,
+    ) -> Vec<(VertexKey, [f32; 2])> {
+        mesh.iter_face_loops(wall)
+            .map(|l| {
+                let corner = mesh.loop_vertex(l);
+                let column = result
+                    .vert_map
+                    .iter()
+                    .find(|&&(_, d)| d == corner)
+                    .map_or(corner, |&(o, _)| o);
+                let value = mesh.loop_attribs().get_vec2(uv, l.as_usize()).unwrap();
+                (column, value)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extrude_region_adjacent_cue_reads_kept_unflipped_top_entry() {
+        // EXTRUDE.md §5.2: the top is built last, so it is the entry on its four
+        // edges. Kept and unflipped, its loops run the same way as the cap's,
+        // so the adjacent cue reverses all four walls: each wall's loop on the
+        // duplicate edge runs the same way as the cap's loop there, and its
+        // loop on the original edge runs opposite the kept top's.
+        let run = |use_normal_from_adjacent: bool| {
+            let mut mesh = LoopMesh::new();
+            let top = cube_built_top_last(&mut mesh);
+            let edges = mesh.face_edge_keys(top);
+            let verts = mesh.face_vert_keys(top);
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[top],
+                edges: &edges,
+                verts: &verts,
+                use_keep_orig: true,
+                use_normal_from_adjacent,
+                skip_input_flip: true,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+            assert_eq!(result.wall_faces.len(), 4);
+            assert_eq!(result.cap_faces.len(), 1);
+            let cap = result.cap_faces[0];
+            edges
+                .iter()
+                .map(|&e_old| {
+                    let e_dup = duplicate_of_edge(&result, e_old);
+                    let wall = wall_on_edge(&mesh, &result.wall_faces, e_old);
+                    let wall_with_cap = face_loop_start_on(&mesh, wall, e_dup)
+                        == face_loop_start_on(&mesh, cap, e_dup);
+                    let wall_with_top = face_loop_start_on(&mesh, wall, e_old)
+                        == face_loop_start_on(&mesh, top, e_old);
+                    (wall_with_cap, wall_with_top)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(false),
+            vec![(false, true); 4],
+            "the default cue winds every wall against the cap"
+        );
+        assert_eq!(
+            run(true),
+            vec![(true, false); 4],
+            "the adjacent cue reads the unflipped top and reverses every wall"
+        );
+    }
+
+    #[test]
+    fn extrude_region_named_wire_default_cue_not_reversed() {
+        // EXTRUDE.md §8.3: a named wire edge has no loop on either edge, so with
+        // `use_normal_from_adjacent` clear `reverse_wall` is false and the wall
+        // is `[e_old.v1, e_old.v2, e_dup.v2, e_dup.v1]`; with it set, reversed.
+        let run = |use_normal_from_adjacent: bool| {
+            let mut mesh = LoopMesh::new();
+            let (face, wire, loose) = face_with_loose_edge_and_vert(&mut mesh);
+            let mut edges = mesh.face_edge_keys(face);
+            edges.push(wire);
+            let mut verts = mesh.face_vert_keys(face);
+            verts.extend(mesh.edge_vertices(wire));
+            verts.push(loose);
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[face],
+                edges: &edges,
+                verts: &verts,
+                use_normal_from_adjacent,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+            let [wire_v1, wire_v2] = mesh.edge_vertices(wire);
+            let wall = wall_on_edge(&mesh, &result.wall_faces, wire);
+            let cycle = mesh.face_vert_keys(wall);
+            let expected = [
+                wire_v1,
+                wire_v2,
+                duplicate_of_vert(&result, wire_v2),
+                duplicate_of_vert(&result, wire_v1),
+            ];
+            let reversed: Vec<VertexKey> = expected.iter().rev().copied().collect();
+            if is_rotation_of(&cycle, &expected) {
+                Some(false)
+            } else if is_rotation_of(&cycle, &reversed) {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            run(false),
+            Some(false),
+            "flag clear: the wire wall is not reversed"
+        );
+        assert_eq!(run(true), Some(true), "flag set: the wire wall is reversed");
+    }
+
+    #[test]
+    fn extrude_region_mesh_boundary_wall_loop_uv_default_with_originals_deleted() {
+        // EXTRUDE.md §4.3 worked check, face 0 with its edges in `geom`: the
+        // shared edge sends face 1 into the delete pass's `any_external`, so
+        // face 0 is gone before the walls. Each mesh-boundary wall is alone on
+        // its original edge and keeps default (zero) UVs at every corner; the
+        // shared-edge wall sources face 1.
+        let mut mesh = LoopMesh::new();
+        let (face0, face1, v1, v2) = two_quads_shared_edge(&mut mesh);
+        let uv = paint_two_quads_uv(&mut mesh, face0, face1, [1.0, 0.0], [1.0, 1.0]);
+        let edges = mesh.face_edge_keys(face0);
+        let verts = mesh.face_vert_keys(face0);
+        let shared = mesh.query_edge_exists(v1, v2).unwrap();
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face0],
+            edges: &edges,
+            verts: &verts,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert!(result.cap_faces.is_empty(), "the delete pass ran");
+        assert_eq!(result.wall_faces.len(), 4);
+
+        for &e_old in &edges {
+            let wall = wall_on_edge(&mesh, &result.wall_faces, e_old);
+            for (column, value) in wall_corner_uvs(&mesh, &result, wall, uv) {
+                let expected = if e_old != shared {
+                    [0.0, 0.0]
+                } else if column == v1 {
+                    [1.0, 0.0]
+                } else {
+                    assert_eq!(column, v2);
+                    [1.0, 1.0]
+                };
+                assert_eq!(value, expected, "wall on {e_old}, corner over {column}");
+            }
+        }
+    }
+
+    #[test]
+    fn extrude_region_excluded_wire_kills_original_keeps_duplicate() {
+        // EXTRUDE.md §4.6 / §8.3: an excluded wire has no face at wall time, so
+        // its original is killed along with both endpoints, which are left with
+        // no edge. The duplicate edge and its two verts stay, in `geom_out`; the
+        // maps drop the killed originals' pairs.
+        let mut mesh = LoopMesh::new();
+        let (face, wire, loose) = face_with_loose_edge_and_vert(&mut mesh);
+        let [wire_a, wire_b] = mesh.edge_vertices(wire);
+        let mut edges = mesh.face_edge_keys(face);
+        edges.push(wire);
+        let mut verts = mesh.face_vert_keys(face);
+        verts.extend([wire_a, wire_b, loose]);
+        let vert_count = mesh.vertex_count();
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face],
+            edges: &edges,
+            verts: &verts,
+            edges_exclude: &[wire],
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        // Freed keys are reissued, so the original is told from the duplicate
+        // by role: exactly one edge is left over the wire's span, and it is the
+        // `geom_out` duplicate.
+        let over_wire_span: Vec<EdgeKey> = mesh
+            .edge_keys()
+            .into_iter()
+            .filter(|&e| {
+                let xs = mesh.edge_vertices(e).map(|v| mesh.vertex_position(v).x);
+                xs.contains(&3.0) && xs.contains(&4.0)
+            })
+            .collect();
+        assert_eq!(over_wire_span.len(), 1, "one of the wire pair is killed");
+        let survivor = over_wire_span[0];
+        assert!(
+            result.geom_out.edges.contains(&survivor),
+            "the survivor is the duplicate"
+        );
+        for v in mesh.edge_vertices(survivor) {
+            assert!(result.geom_out.verts.contains(&v));
+        }
+        assert!(mesh.edge_face_keys(survivor).is_empty());
+        assert!(!result.edge_map.iter().any(|&(_, d)| d == survivor));
+        assert!(!result
+            .vert_map
+            .iter()
+            .any(|&(_, d)| mesh.edge_vertices(survivor).contains(&d)));
+        assert_eq!(result.geom_out.edges.len(), 5);
+        assert_eq!(result.geom_out.verts.len(), 7);
+        // 4 quad + 1 loose originals, 7 duplicates.
+        assert_eq!(mesh.vertex_count(), vert_count - 2 + 7);
+        assert_eq!(result.wall_faces.len(), 4, "no wall on the wire");
+    }
+
+    #[test]
+    fn extrude_region_excluded_mesh_boundary_edge_removed_with_originals_deleted() {
+        // EXTRUDE.md §4.6: face 0 with its edges, `{0,1}` excluded. The delete
+        // pass kills face 0 first, so `{0,1}` has no face at wall time and its
+        // original is killed. v0 and v1 keep other edges and survive; the
+        // duplicate of `{0,1}` stays on the cap.
+        let mut mesh = LoopMesh::new();
+        let (face0, _face1, v1, _v2) = two_quads_shared_edge(&mut mesh);
+        let edges = mesh.face_edge_keys(face0);
+        let verts = mesh.face_vert_keys(face0);
+        let v0 = verts[0];
+        let e01 = mesh.query_edge_exists(v0, v1).unwrap();
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face0],
+            edges: &edges,
+            verts: &verts,
+            edges_exclude: &[e01],
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        let dup = mesh
+            .query_edge_exists(
+                duplicate_of_vert(&result, v0),
+                duplicate_of_vert(&result, v1),
+            )
+            .expect("the duplicate edge stays");
+        assert!(
+            mesh.query_edge_exists(v0, v1).is_none(),
+            "the original is killed"
+        );
+        assert!(mesh.vertices.try_get(v0).is_some());
+        assert!(mesh.vertices.try_get(v1).is_some());
+        assert!(!result.edge_map.iter().any(|&(_, d)| d == dup));
+        assert!(result.geom_out.edges.contains(&dup));
+        assert_eq!(mesh.edge_face_keys(dup), vec![face0], "on the cap only");
+        assert_eq!(result.wall_faces.len(), 3);
+        assert_eq!(result.geom_out.edges.len(), 4);
+    }
+
+    #[test]
+    fn extrude_region_keep_orig_shared_edge_wall_sources_kept_face() {
+        // RADIAL_EDGE_STRUCTURE.md §8.6 trace: face 1 is the entry on `{1,2}`
+        // and the flip of kept face 0 swaps face 0's loop in place, so face 1
+        // stays the entry. The wall splices in after it, and its radial
+        // successor, the source, is face 0. A seam on `{1,2}` separates the two
+        // faces' values there.
+        let mut mesh = LoopMesh::new();
+        let (face0, face1, v1, v2) = two_quads_shared_edge(&mut mesh);
+        let uv = paint_two_quads_uv(&mut mesh, face0, face1, [5.0, 0.0], [5.0, 1.0]);
+        let edges = mesh.face_edge_keys(face0);
+        let verts = mesh.face_vert_keys(face0);
+        let shared = mesh.query_edge_exists(v1, v2).unwrap();
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face0],
+            edges: &edges,
+            verts: &verts,
+            use_keep_orig: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert_eq!(result.cap_faces.len(), 1);
+
+        let wall = wall_on_edge(&mesh, &result.wall_faces, shared);
+        for (column, value) in wall_corner_uvs(&mesh, &result, wall, uv) {
+            let expected = if column == v1 { [1.0, 0.0] } else { [1.0, 1.0] };
+            assert_eq!(value, expected, "corner over {column} carries face 0's UV");
+        }
+    }
+
+    #[test]
+    fn extrude_region_corner_killed_by_excluded_wire_leaves_vert_map() {
+        // Face 0 with its edges, plus a wire {v0, w}; `{0,1}`, `{3,0}` and the
+        // wire are excluded. The delete pass leaves both region edges at v0
+        // with no face, so the region pass kills them (§4.6) and v0 survives on
+        // the wire. The routed pass then kills the wire and v0 with it, so v0
+        // must leave the merged `vert_map` while its duplicate stays in
+        // `geom_out`.
+        let mut mesh = LoopMesh::new();
+        let (face0, _face1, v1, _v2) = two_quads_shared_edge(&mut mesh);
+        let verts = mesh.face_vert_keys(face0);
+        let (v0, v3) = (verts[0], verts[3]);
+        let e01 = mesh.query_edge_exists(v0, v1).unwrap();
+        let e30 = mesh.query_edge_exists(v3, v0).unwrap();
+        let w = mesh.create_vertex(Vec3::new(-1.0, 0.0, 0.0));
+        let wire = mesh.create_edge([v0, w], EdgeCreateFlags::NONE);
+        let mut edges = mesh.face_edge_keys(face0);
+        edges.push(wire);
+        let mut named_verts = verts.clone();
+        named_verts.push(w);
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face0],
+            edges: &edges,
+            verts: &named_verts,
+            edges_exclude: &[e01, e30, wire],
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        for &(original, duplicate) in &result.vert_map {
+            assert!(
+                mesh.vertices.try_get(original).is_some(),
+                "vert_map original {original} is dead"
+            );
+            assert!(mesh.vertices.try_get(duplicate).is_some());
+        }
+        assert!(!result.vert_map.iter().any(|&(o, _)| o == v0 || o == w));
+        assert_eq!(result.vert_map.len(), 3, "v1, v2 and v3 survive");
+        assert_eq!(result.geom_out.verts.len(), 5, "4 face duplicates + w's");
+        assert_eq!(result.wall_faces.len(), 2);
     }
 }

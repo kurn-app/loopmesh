@@ -508,9 +508,10 @@ pub struct ExtrudeGeomOut {
 /// the wall faces, etc.
 ///
 /// No list names a dead element. A map leaves out a pair whose original was
-/// killed (an interior original the delete pass removes, or an edge or vert the
-/// ortho dissolve removes), and `wall_faces` / `side_edges` leave out what the
-/// dissolve absorbed or collapsed.
+/// killed (an interior original the delete pass removes, an excluded original
+/// left with no face at wall time, or an edge or vert the ortho dissolve
+/// removes), and `wall_faces` / `side_edges` leave out what the dissolve
+/// absorbed or collapsed. `geom_out` keeps every duplicate.
 #[derive(Debug)]
 pub struct ExtrudeResult {
     /// `(source_vertex, duplicate)` for every vertex referenced by any face
@@ -606,9 +607,9 @@ impl ExtrudeVertDupLedger {
         }
     }
 
-    /// Drop `source`'s entries. The §8.3 wire-boundary kill destroys a duplicate
-    /// the ledger has already recorded; leaving the entry would offer a later
-    /// pass a dead vertex to "reuse".
+    /// Drop `source`'s entries. The §8.3 wire-boundary kill destroys an
+    /// original the ledger has recorded; its freed key may be reissued, and a
+    /// stale entry would then pair the new vertex with a duplicate it never had.
     pub(crate) fn forget_dup(&mut self, source: VertexKey) {
         if self.in_range(source) {
             self.dup[source.as_usize()] = None;
