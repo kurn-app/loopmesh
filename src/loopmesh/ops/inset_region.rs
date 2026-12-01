@@ -792,8 +792,8 @@ impl LoopMesh {
     ///
     /// The `use_relative_offset` length scale (§8.1) is the average of incident
     /// seam-edge pre-inset lengths for a boundary vert; for an interior vert
-    /// with no incident seam edge it is the topological-distance relaxation of
-    /// §8.1 — built lazily and only when its three gates hold.
+    /// with no incident seam edge it is the relaxed length of §8.1 — built
+    /// only when its three gates hold.
     fn inset_depth_pass(
         &mut self,
         face_tag: crate::op_flags::FaceOpFlagLayer,
@@ -837,9 +837,15 @@ impl LoopMesh {
 
         // §8.1 interior-vert length relaxation, gated on all three conditions
         // (depth ≠ 0 holds here, `use_relative_offset` on, and ≥1 interior
-        // tagged vert with no incident seam edge). Built lazily and reused.
+        // tagged vert with no incident seam edge). Built once per call whenever
+        // `use_relative_offset` is on; the third gate is checked inside.
         let interior_lengths = if params.use_relative_offset {
-            self.relax_interior_seam_lengths(&tagged_verts, &tagged_edges, &seam_len_sum)
+            self.relax_interior_seam_lengths(
+                split_edges,
+                &tagged_verts,
+                &tagged_edges,
+                &seam_len_sum,
+            )
         } else {
             HashMap::new()
         };
@@ -869,8 +875,9 @@ impl LoopMesh {
                         1.0
                     }
                 } else {
-                    // Interior vert: the topological-distance fallback (§8.1).
-                    interior_lengths.get(&v).copied().unwrap_or(1.0)
+                    // Interior vert: the relaxed length (§8.1); a vert the
+                    // relaxation never reached reads 0 and stays put.
+                    interior_lengths.get(&v).copied().unwrap_or(0.0)
                 }
             } else {
                 1.0
@@ -891,79 +898,123 @@ impl LoopMesh {
         }
     }
 
-    /// INSET.md §8.1 — topological-distance length relaxation for interior
-    /// tagged verts that have no incident seam edge.
+    /// INSET.md §8.1 — the relaxed length scale for interior tagged verts
+    /// (no incident seam edge).
     ///
-    /// Seeds every seam-touching tagged vert with its own
-    /// `avg_seam_edge_length_at(v)` (the boundary case, already in
-    /// `seam_len_sum`), then walks outward through tagged edges: each
-    /// unresolved interior vert takes the mean of its already-resolved
-    /// tagged-edge neighbours' lengths, one BFS-style pass at a time, until
-    /// every reachable interior vert has a length.
+    /// Seam verts seed the work list with their own seam-length average, in
+    /// edge storage order (first endpoint, then second). Each wave visits its
+    /// entries last-to-first, swap-removing them; a vert's value is final the
+    /// moment it is visited, and it adds into every region neighbour not yet
+    /// final — including ones still waiting in the same wave. That in-place
+    /// mixing (and so the visit order) is part of the result.
     ///
-    /// Returns the resolved length for each interior vert. Boundary verts are
-    /// not included (their length comes straight from `seam_len_sum`). Returns
-    /// an empty map when no interior tagged vert needs the fallback — the third
+    /// Returns the final value of every region vert the relaxation reached;
+    /// a region vert absent from the map was unreachable and reads `0`.
+    /// Returns an empty map when the region has no interior vert — the third
     /// §8.1 gate.
     fn relax_interior_seam_lengths(
         &self,
+        split_edges: &[SplitEdge],
         tagged_verts: &std::collections::HashSet<VertexKey>,
         tagged_edges: &std::collections::HashSet<EdgeKey>,
         seam_len_sum: &HashMap<VertexKey, (f32, u32)>,
     ) -> HashMap<VertexKey, f32> {
-        let interior: Vec<VertexKey> = tagged_verts
-            .iter()
-            .copied()
-            .filter(|v| !seam_len_sum.contains_key(v))
-            .collect();
-        if interior.is_empty() {
+        enum Relax {
+            Pending { sum: f32, count: u32 },
+            Final(f32),
+        }
+
+        if tagged_verts.iter().all(|v| seam_len_sum.contains_key(v)) {
             return HashMap::new();
         }
 
-        // Resolved lengths: seeded from the boundary verts' averages.
-        let mut resolved: HashMap<VertexKey, f32> = HashMap::new();
-        for (&v, &(sum, count)) in seam_len_sum {
-            if count > 0 {
-                resolved.insert(v, sum / count as f32);
+        // Both halves of a mixed seam carry the seam index; a mesh-boundary
+        // seam's fabricated `e_old` does not.
+        let mut seam_edges: Vec<EdgeKey> = Vec::with_capacity(split_edges.len() * 2);
+        for split in split_edges {
+            seam_edges.push(split.e_new);
+            if !split.is_mesh_boundary {
+                seam_edges.push(split.e_old);
+            }
+        }
+        seam_edges.sort_unstable_by_key(|edge| edge.as_usize());
+
+        let mut state: HashMap<VertexKey, Relax> = HashMap::with_capacity(tagged_verts.len());
+        let mut work: Vec<VertexKey> = Vec::with_capacity(tagged_verts.len());
+        for &edge in &seam_edges {
+            for vertex in self.edge_vertices(edge) {
+                if !tagged_verts.contains(&vertex) || state.contains_key(&vertex) {
+                    continue;
+                }
+                debug_assert!(
+                    seam_len_sum
+                        .get(&vertex)
+                        .is_some_and(|&(_, count)| count >= 1),
+                    "every seed is a tagged seam-edge endpoint with a seam-length entry"
+                );
+                let (seam_sum, seam_count) = seam_len_sum[&vertex];
+                let seam_average = seam_sum / seam_count as f32;
+                state.insert(
+                    vertex,
+                    Relax::Pending {
+                        sum: seam_average,
+                        count: 1,
+                    },
+                );
+                work.push(vertex);
             }
         }
 
-        let mut pending: std::collections::HashSet<VertexKey> = interior.iter().copied().collect();
-        while !pending.is_empty() {
-            let mut newly_resolved: Vec<(VertexKey, f32)> = Vec::new();
-            for &v in &pending {
-                let mut neighbour_sum = 0.0_f32;
-                let mut neighbour_count = 0u32;
-                for edge in self.vertex_disk_iter(v) {
+        while !work.is_empty() {
+            let mut position = work.len();
+            while position > 0 {
+                position -= 1;
+                let vertex = work.swap_remove(position);
+                let slot = state
+                    .get_mut(&vertex)
+                    .expect("every work-list vert has a relaxation state");
+                let value = match *slot {
+                    Relax::Pending { sum, count } => sum / count as f32,
+                    Relax::Final(_) => unreachable!("only pending verts are in the work list"),
+                };
+                *slot = Relax::Final(value);
+
+                for edge in self.vertex_disk_iter(vertex) {
                     if !tagged_edges.contains(&edge) {
                         continue;
                     }
                     let [a, b] = self.edge_vertices(edge);
-                    let other = if a == v { b } else { a };
-                    if let Some(&length) = resolved.get(&other) {
-                        neighbour_sum += length;
-                        neighbour_count += 1;
+                    let neighbour = if a == vertex { b } else { a };
+                    if !tagged_verts.contains(&neighbour) {
+                        continue;
+                    }
+                    match state.get_mut(&neighbour) {
+                        Some(Relax::Final(_)) => {}
+                        Some(Relax::Pending { sum, count }) => {
+                            *sum += value;
+                            *count += 1;
+                        }
+                        None => {
+                            state.insert(
+                                neighbour,
+                                Relax::Pending {
+                                    sum: value,
+                                    count: 1,
+                                },
+                            );
+                            work.push(neighbour);
+                        }
                     }
                 }
-                if neighbour_count > 0 {
-                    newly_resolved.push((v, neighbour_sum / neighbour_count as f32));
-                }
-            }
-            // A pass that resolves nothing means the remaining interior verts
-            // are unreachable from any seam through tagged edges; stop rather
-            // than loop forever (they keep the `1.0` default at the call site).
-            if newly_resolved.is_empty() {
-                break;
-            }
-            for (v, length) in newly_resolved {
-                resolved.insert(v, length);
-                pending.remove(&v);
             }
         }
 
-        resolved
+        state
             .into_iter()
-            .filter(|(v, _)| !seam_len_sum.contains_key(v))
+            .filter_map(|(vertex, relax)| match relax {
+                Relax::Final(value) => Some((vertex, value)),
+                Relax::Pending { .. } => None,
+            })
             .collect()
     }
 
@@ -3073,7 +3124,7 @@ mod tests {
         (vec![left, right], r0, r1)
     }
 
-    // ---- Interior-vert depth: §8.1 topological-distance length BFS ----
+    // ---- Interior-vert depth: §8.1 relaxed length ----
 
     /// Build an `n`×`n`-vertex grid (so `(n-1)×(n-1)` quads) at the given
     /// per-axis coordinates, returning `(faces_row_major, verts_row_major)`.
@@ -3114,7 +3165,7 @@ mod tests {
     /// The block's shared centre vertex (grid index 12) has all four incident
     /// edges interior to the selection — no mixed radial — so it is the §8.1
     /// interior tagged vert with no incident seam edge. The grading makes the
-    /// eight boundary seam edges non-uniform in length, so the BFS-relaxed
+    /// eight boundary seam edges non-uniform in length, so the relaxed
     /// interior length is a genuine spatial blend rather than a uniform
     /// constant.
     ///
@@ -3138,52 +3189,64 @@ mod tests {
         (block, centre, xs, ys)
     }
 
-    /// Independently compute the §8.1 BFS-relaxed length at the inner-block
-    /// centre vertex for the graded 5×5 fixture. The centre's four tagged-edge
-    /// neighbours are the four mid-edge verts of the block boundary (grid
-    /// indices 7, 11, 13, 17); each is a seam vert sitting on two seam edges,
-    /// so its `avg_seam_edge_length` is the mean of those two edge lengths.
-    /// One BFS pass resolves the centre to the mean of those four neighbour
-    /// averages.
-    fn expected_centre_length(xs: &[f32; 5], ys: &[f32; 5]) -> f32 {
-        let p = |gx: usize, gy: usize| Vec3::new(xs[gx], ys[gy], 0.0);
-        let len = |a: Vec3, b: Vec3| (a - b).length();
-        // Mid-edge seam verts of the inner 2×2 block (col,row in the 5×5 grid):
-        //   index 7  = (col2,row1) top-mid     seams: (1,1)-(2,1), (2,1)-(3,1)
-        //   index 11 = (col1,row2) left-mid    seams: (1,1)-(1,2), (1,2)-(1,3)
-        //   index 13 = (col3,row2) right-mid   seams: (3,1)-(3,2), (3,2)-(3,3)
-        //   index 17 = (col2,row3) bottom-mid  seams: (1,3)-(2,3), (2,3)-(3,3)
-        let top = 0.5 * (len(p(1, 1), p(2, 1)) + len(p(2, 1), p(3, 1)));
-        let left = 0.5 * (len(p(1, 1), p(1, 2)) + len(p(1, 2), p(1, 3)));
-        let right = 0.5 * (len(p(3, 1), p(3, 2)) + len(p(3, 2), p(3, 3)));
-        let bottom = 0.5 * (len(p(1, 3), p(2, 3)) + len(p(2, 3), p(3, 3)));
-        0.25 * (top + left + right + bottom)
+    /// INSET.md §8.1.2's `domed_graded_grid_5x5`: grid lines at
+    /// `{0, 1, 3, 6, 10}` on both axes, `z = 2 − (x/5 − 1)² − (y/5 − 1)²`,
+    /// vertex index `row * 5 + col`. Each quad is listed counter-clockwise and
+    /// mints its closing edge first, so edge storage order and endpoint
+    /// orientation match the worked example. Returns the inner 2×2 block
+    /// (faces 5, 6, 9, 10) and vertex 12, with normals current.
+    fn domed_graded_grid_5x5(mesh: &mut LoopMesh) -> (Vec<FaceKey>, VertexKey) {
+        let lines = [0.0_f32, 1.0, 3.0, 6.0, 10.0];
+        let mut verts = Vec::with_capacity(25);
+        for &y in &lines {
+            for &x in &lines {
+                let z = 2.0 - (x / 5.0 - 1.0).powi(2) - (y / 5.0 - 1.0).powi(2);
+                verts.push(mesh.create_vertex(Vec3::new(x, y, z)));
+            }
+        }
+        let mut faces = Vec::with_capacity(16);
+        for row in 0..4 {
+            for col in 0..4 {
+                let corner = [
+                    verts[row * 5 + col],
+                    verts[row * 5 + col + 1],
+                    verts[(row + 1) * 5 + col + 1],
+                    verts[(row + 1) * 5 + col],
+                ];
+                let closing =
+                    mesh.create_edge([corner[3], corner[0]], EdgeCreateFlags::NO_DUPLICATE);
+                let e0 = mesh.create_edge([corner[0], corner[1]], EdgeCreateFlags::NO_DUPLICATE);
+                let e1 = mesh.create_edge([corner[1], corner[2]], EdgeCreateFlags::NO_DUPLICATE);
+                let e2 = mesh.create_edge([corner[2], corner[3]], EdgeCreateFlags::NO_DUPLICATE);
+                faces.push(mesh.face_create(
+                    &corner,
+                    &[e0, e1, e2, closing],
+                    FaceCreateFlags::NONE,
+                ));
+            }
+        }
+        mesh.mesh_normals_update();
+        (vec![faces[5], faces[6], faces[9], faces[10]], verts[12])
     }
 
     #[test]
     fn depth_interior_vert_relaxed_length_pins_value() {
-        // §8.1.1: pin the BFS *length value* by reading it off the interior
-        // vert's net displacement. Seed the centre vertex with a known
-        // non-degenerate normal so the displacement is observable, run depth +
-        // relative offset with even-offset OFF (shell factor = 1), and assert
-        // the move equals `depth * relaxed_length` along the seeded normal.
+        // §8.1.2: seeds 7, 6, 8, 11, 13, 16, 17, 18 visited in reverse with
+        // same-wave mixing give vertex 12 a relaxed length of 2.6551845; the
+        // level-by-level rule would give 2.5295963. With even offset off the
+        // shell factor is 1, so the lift along the incoming normal is
+        // `depth * length`.
         let mut mesh = LoopMesh::new();
-        let (block, centre, xs, ys) = graded_5x5_inner_block(&mut mesh);
-
-        // A non-axis-aligned unit normal so a degenerate-normal bug (lifting
-        // along +Z or zero) would be visible.
-        let seeded = Vec3::new(0.2, -0.3, 1.0).normalize();
-        mesh.set_vertex_normal(centre, seeded);
+        let (block, centre) = domed_graded_grid_5x5(&mut mesh);
+        let incoming_normal = mesh.vertex_normal(centre);
         let before = mesh.vertex_position(centre);
-
-        let depth = 0.37_f32;
-        mesh.calc_face_normals();
+        let depth = 0.25_f32;
         mesh.inset_region(
             &block,
             InsetRegionParams {
-                thickness: 0.1,
+                thickness: 0.12,
                 depth,
-                use_boundary: false,
+                use_boundary: true,
                 use_even_offset: false,
                 use_relative_offset: true,
                 ..Default::default()
@@ -3191,24 +3254,46 @@ mod tests {
         );
         mesh.validate_topology();
 
-        let after = mesh.vertex_position(centre);
-        let displacement = after - before;
-        let relaxed = expected_centre_length(&xs, &ys);
-        let expected = seeded * depth * relaxed;
+        let displacement = mesh.vertex_position(centre) - before;
+        let relaxed_length = displacement.dot(incoming_normal) / depth;
         assert!(
-            (displacement - expected).length() < 1.0e-4,
-            "interior vert should lift by depth*relaxed_length along its incoming \
-             normal; got {displacement:?} want {expected:?} (relaxed_len={relaxed})"
+            (relaxed_length - 2.6551845).abs() < 1.0e-5,
+            "relaxed length at vertex 12: got {relaxed_length}, want 2.6551845"
+        );
+        assert!(
+            (displacement - incoming_normal * depth * relaxed_length).length() < 1.0e-5,
+            "interior vert lifts along its incoming normal; got {displacement:?}"
+        );
+
+        // The full §8.1.2 setup, shell factor included.
+        let mut mesh = LoopMesh::new();
+        let (block, centre) = domed_graded_grid_5x5(&mut mesh);
+        mesh.inset_region(
+            &block,
+            InsetRegionParams {
+                thickness: 0.12,
+                depth,
+                use_boundary: true,
+                use_even_offset: true,
+                use_relative_offset: true,
+                ..Default::default()
+            },
+        );
+        let expected = Vec3::new(2.909344, 2.909344, 2.337662);
+        let after = mesh.vertex_position(centre);
+        assert!(
+            (after - expected).length() < 1.0e-5,
+            "vertex 12 lands at {after:?}, want {expected:?}"
         );
     }
 
     #[test]
     fn depth_interior_vert_no_relative_offset_takes_unit_scale() {
-        // Gate: with `use_relative_offset` OFF the BFS never runs and the
+        // Gate: with `use_relative_offset` OFF the relaxation never runs and the
         // interior vert takes scale 1.0 — the displacement is exactly `depth`
         // along its seeded normal, NOT `depth * relaxed_length`.
         let mut mesh = LoopMesh::new();
-        let (block, centre, xs, ys) = graded_5x5_inner_block(&mut mesh);
+        let (block, centre, _xs, _ys) = graded_5x5_inner_block(&mut mesh);
 
         let seeded = Vec3::new(0.0, 0.0, 1.0);
         mesh.set_vertex_normal(centre, seeded);
@@ -3234,18 +3319,36 @@ mod tests {
             (displacement - seeded * depth).length() < 1.0e-5,
             "no-relative interior vert should lift by exactly depth; got {displacement:?}"
         );
-        // And it is distinguishable from the relative-on length (the fixture is
-        // graded, so the relaxed length differs from 1.0).
-        let relaxed = expected_centre_length(&xs, &ys);
+
+        // The fixture is graded, so turning relative offset on moves the vert
+        // by a visibly different amount — the gate is what kept it at `depth`.
+        let mut relative_mesh = LoopMesh::new();
+        let (relative_block, relative_centre, _, _) = graded_5x5_inner_block(&mut relative_mesh);
+        relative_mesh.set_vertex_normal(relative_centre, seeded);
+        let relative_before = relative_mesh.vertex_position(relative_centre);
+        relative_mesh.calc_face_normals();
+        relative_mesh.inset_region(
+            &relative_block,
+            InsetRegionParams {
+                thickness: 0.1,
+                depth,
+                use_boundary: false,
+                use_even_offset: false,
+                use_relative_offset: true,
+                ..Default::default()
+            },
+        );
+        let relative_displacement =
+            relative_mesh.vertex_position(relative_centre) - relative_before;
         assert!(
-            (relaxed - 1.0).abs() > 1.0e-2,
+            (relative_displacement.length() - depth).abs() > 1.0e-2,
             "fixture must have a non-trivial relaxed length to make the gate meaningful"
         );
     }
 
     #[test]
     fn depth_no_interior_vert_skips_relaxation() {
-        // Gate: a region with no interior tagged vert never reaches the BFS.
+        // Gate: a region with no interior tagged vert never reaches the relaxation.
         // The centre face of a 3×3 grid has only boundary (seam) verts, so the
         // depth pass moves them all from their own incident seam lengths — and
         // the operator must complete cleanly with relative offset on.
@@ -3271,7 +3374,7 @@ mod tests {
 
     #[test]
     fn depth_interior_vert_degenerate_normal_stays_put() {
-        // §8.1.1 caveat made explicit: the BFS length genuinely runs and is
+        // §8.1.1 caveat made explicit: the relaxed length genuinely runs and is
         // non-trivial, but multiplied into a near-zero incoming normal the net
         // displacement is near-zero — both `scale=1.0` and the relaxed length
         // leave the vert effectively in place. This is exactly why the A/B
@@ -3302,7 +3405,7 @@ mod tests {
         assert!(
             displacement.length() < 1.0e-6,
             "a degenerate incoming normal leaves the interior vert in place \
-             regardless of the BFS length; got {displacement:?}"
+             regardless of the relaxed length; got {displacement:?}"
         );
     }
 
