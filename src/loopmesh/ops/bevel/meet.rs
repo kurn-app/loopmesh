@@ -445,8 +445,9 @@ impl LoopMesh {
             // edges span), unitised, then sign-fixed against the sector's first face
             // read in the walk's sense — from which nothing but the sign is taken.
             //
-            // The span is the answer **unconditionally**, on a planar sector as much as
-            // on a bent one. There is no coplanarity test here, by design: on a flat
+            // Outside the shallow band below, the span is the answer **unconditionally**,
+            // on a planar sector as much as on a bent one. There is no coplanarity test
+            // here, by design: on a flat
             // sector the unit span and the face's own unit normal are the same
             // *direction* and different `f32` vectors — the face's is summed over
             // vertices the two flanks never touch — and substituting one for the other
@@ -457,19 +458,30 @@ impl LoopMesh {
             // why the gate that used to sit here read as harmless.
             //
             // The one face-normal substitution §7.6.2 does license in this branch is the
-            // shallow **direction-angle** exception (`θ_dir < SMALL_ANG = 10°`, where the
-            // short cross swings under perturbation) — a predicate on the flanks' angle,
-            // not on the span's alignment with anything. It is **not** implemented here.
-            let face_normal = newell_first.unwrap_or(Vec3::Z);
-            let reference = walk_first.map_or(face_normal, |(_, walk_normal)| walk_normal);
-            // Cross order is free: swapping it negates every component exactly, and the
-            // sign fix undoes the flip identically.
-            let edge_span = raw_first.cross(raw_second);
-            // A zero-length span means an (anti-)parallel flank pair. The ladder claims
-            // that geometry in `solve_meet_point`, not here, so the sign fix's zero branch
-            // is **reached but inert**: the layout is still built, the zero is kept, and no
-            // offset line is ever built from it.
-            let normal = orient_normal(edge_span, reference);
+            // shallow **direction-angle** exception (`θ_dir ∈ [EPS_ANG, SMALL_ANG)`, where
+            // the short cross swings under perturbation) — a predicate on the flanks'
+            // angle, read on the same into-`v` / out-of-`v` pair as the ladder, not on the
+            // span's alignment with anything. There the first face's normal is the sector
+            // normal as the face hands it over, with no sign test, exactly as §7.5.1's
+            // regime 2 takes it at a terminal.
+            let direction_angle = unit_chord_angle_between(-dir_first, dir_second);
+            let shallow_face_normal =
+                newell_first.filter(|_| is_shallow_direction_angle(direction_angle));
+            let normal = match shallow_face_normal {
+                Some(face_normal) => face_normal,
+                None => {
+                    let face_normal = newell_first.unwrap_or(Vec3::Z);
+                    let reference = walk_first.map_or(face_normal, |(_, walk_normal)| walk_normal);
+                    // Cross order is free: swapping it negates every component exactly,
+                    // and the sign fix undoes the flip identically.
+                    let edge_span = raw_first.cross(raw_second);
+                    // A zero-length span means an (anti-)parallel flank pair. The ladder
+                    // claims that geometry in `solve_meet_point`, not here, so the sign
+                    // fix's zero branch is **reached but inert**: the layout is still
+                    // built, the zero is kept, and no offset line is ever built from it.
+                    orient_normal(edge_span, reference)
+                }
+            };
             // Each perpendicular is the pure right-of-`g_k` / left-of-`g_(k+1)`
             // rotation about that normal: its sign comes from the edge's **role** in
             // the sector — forward flank versus backward flank — and never from the
@@ -791,8 +803,10 @@ pub(super) struct SectorLayout {
     pub(super) perp_second: Vec3,
     /// The plane normal each offset line's perpendicular is rotated about — **zero or
     /// unit, never anything between**. Above the direction floor `orient_normal` hands
-    /// over a unit vector — a Newell normal enters only as the sign reference *inside*
-    /// it, never as the field — and only its
+    /// over a unit vector, with a Newell normal entering only as the sign reference
+    /// *inside* it — except in the case-1/2 shallow direction-angle band, where the first
+    /// face's unit Newell normal *is* the field (taken only when it exists, so still unit)
+    /// — and only its
     /// *direction* is read: the sole consumer crosses it with an edge direction and
     /// normalises, so a raw `sin θ`-magnitude cross would go unnoticed there. At or below
     /// the floor `orient_normal` hands over the **zero vector**, and that zero *is* the
