@@ -9,25 +9,12 @@ use crate::loopmesh::*;
 /// `bmesh-guides/operators/JOIN_TRIANGLES.md` §5.1 term 1.
 const NORMAL_EPS: f32 = 0.0001;
 
-/// §6.3 cap. The influence discount can drive a candidate's error toward a
-/// good neighbour quad's error but never *all the way* to it: a sliver of the
-/// original error is always kept so the relative ordering among influenced
-/// candidates survives, and so a non-zero-error competitor can never be
-/// out-pulled by a candidate against a perfect (zero-error) rival (§6.4
-/// mechanism 1). The multiplier `topology_influence × alignment` is clamped to
-/// this cap.
-const INFLUENCE_CAP: f32 = 0.95;
-
-/// §6.1 seed over-prioritisation. A pre-existing input quad's own §5.1 error is
-/// scaled *down* by this factor before it seeds its neighbours, so "a good
-/// existing quad is treated as near-perfect" and influences strongly — a lower
-/// `err_q` makes the §6.3 discount `(err_q − err_e) × multiplier` more negative,
-/// pulling grid-continuing candidates harder than a freshly-merged quad
-/// (§6.2, which uses the raw error). The guide pins the *direction and intent*
-/// of this scaling (over-prioritise toward near-perfect) but not the exact
-/// scalar; this fraction is the loopmesh approximation and the precise value is
-/// a parity surface the A/B un-stub must confirm.
-const SEED_ERROR_SCALE: f32 = 0.25;
+/// §6.3 — ceiling on the influence multiplier `topology_influence × alignment`
+/// (the product is capped, not the influence alone). Staying below 1 leaves at
+/// least 1% of a candidate's gap to its influencer, so a re-scored key never
+/// reaches the influencer's error and a zero-error rival can never be
+/// out-pulled (§6.4 mechanism 1). §6.1's seed factor reuses the same value.
+const INFLUENCE_CAP: f32 = 0.99;
 
 /// Parameters controlling [`LoopMesh::join_triangles`].
 ///
@@ -351,6 +338,7 @@ impl LoopMesh {
         // when the operator returns.
         let input_tag = self.push_face_op_flag_layer();
         const INPUT_BIT: u8 = 0;
+        const SEEDED_BIT: u8 = 1;
         for &face in faces {
             if self.faces.try_get(face).is_some() && self.face_len(face) == 3 {
                 self.face_op_flag_set(input_tag, face, INPUT_BIT);
@@ -391,24 +379,25 @@ impl LoopMesh {
             }
         }
 
-        // §6.1 — seed the influence from pre-existing input quads, before any
-        // merge, so a good existing quad pulls its grid-continuing neighbour
-        // candidates toward the front of the queue.
+        // §6.1 — seed the influence from the pre-existing quads in `faces`,
+        // before any merge. The slot is a set (§8), so a quad listed twice
+        // seeds once.
         if influence_active && !heap.is_empty() {
+            let seed_factor = join_triangles_seed_error_factor(params.topology_influence);
             for &face in faces {
-                if self.faces.try_get(face).is_some() && self.face_len(face) == 4 {
-                    // §6.1 — seed quads are over-prioritised: their error is
-                    // scaled toward near-perfect so they pull harder than a
-                    // freshly-merged quad (§6.2) does.
+                if self.faces.try_get(face).is_some()
+                    && self.face_len(face) == 4
+                    && !self.face_op_flag_test(input_tag, face, SEEDED_BIT)
+                {
+                    self.face_op_flag_set(input_tag, face, SEEDED_BIT);
                     let seed_error =
                         join_triangles_quad_error(&self.join_triangles_quad_corners_of_face(face))
-                            * SEED_ERROR_SCALE;
+                            * seed_factor;
                     self.join_triangles_reprioritise_quad(
                         face,
+                        self.face_normal(face),
                         seed_error,
                         params.topology_influence,
-                        input_tag,
-                        INPUT_BIT,
                         &mut heap,
                         &mut current_error,
                     );
@@ -428,22 +417,17 @@ impl LoopMesh {
                     _ => continue,
                 }
             }
-            if let Some(quad) = self.join_triangles_try_merge(candidate.edge) {
+            if let Some((quad, kept_normal)) = self.join_triangles_try_merge(candidate.edge) {
                 joined.push(quad);
                 if influence_active {
                     current_error.remove(&candidate.edge);
-                    // §6.2 — the freshly-built quad re-scores its neighbours so
-                    // a clean merge propagates the grid front. Unlike the §6.1
-                    // seed pass, the post-merge re-score uses the quad's *raw*
-                    // §5.1 error (no over-prioritisation scaling).
-                    let quad_error =
-                        join_triangles_quad_error(&self.join_triangles_quad_corners_of_face(quad));
+                    // §6.2 — the quad passes on the key it was popped with, so a
+                    // discount carries forward along the grid front.
                     self.join_triangles_reprioritise_quad(
                         quad,
-                        quad_error,
+                        kept_normal,
+                        candidate.error,
                         params.topology_influence,
-                        input_tag,
-                        INPUT_BIT,
                         &mut heap,
                         &mut current_error,
                     );
@@ -741,7 +725,11 @@ impl LoopMesh {
     /// JFKE primitive, or `None` when either side is no longer a triangle (a
     /// stale candidate whose triangle was already consumed). The merge keeps
     /// the JFKE customdata convention from [`LoopMesh::faces_join`].
-    fn join_triangles_try_merge(&mut self, edge: EdgeKey) -> Option<FaceKey> {
+    ///
+    /// Also returns the stored normal of the triangle whose per-face data the
+    /// quad keeps: §6.3 measures a freshly merged quad's influence against that
+    /// normal, not one recomputed from the quad's corners.
+    fn join_triangles_try_merge(&mut self, edge: EdgeKey) -> Option<(FaceKey, Vec3)> {
         if self.edges.try_get(edge).is_none() {
             return None;
         }
@@ -761,7 +749,9 @@ impl LoopMesh {
         if self.face_len(face_a) != 3 || self.face_len(face_b) != 3 {
             return None;
         }
-        self.faces_join(&[face_a, face_b])
+        let kept_normal = self.face_normal(face_a);
+        let quad = self.faces_join(&[face_a, face_b])?;
+        Some((quad, kept_normal))
     }
 
     /// §4.1 — whether `edge` carries the seam flag, read through the layer key
@@ -832,66 +822,69 @@ impl LoopMesh {
         }
     }
 
-    /// §6.1 / §6.2 — re-score the candidate edges of `quad`'s neighbouring
-    /// input triangles, discounting each grid-continuing candidate toward
-    /// `quad_error` (the seed quad's scaled error in §6.1, the freshly-merged
-    /// quad's raw error in §6.2).
+    /// §6.2 / §6.3 — re-score `quad`'s neighbourhood toward `influencer_error`
+    /// (the seed error in §6.1, the popped key in §6.2).
     ///
-    /// For every perimeter edge of `quad`, the face on the other side of that
-    /// edge — when it is an input triangle — is a neighbour whose mergeable
-    /// candidate edges should be pulled toward the front of the queue (§6.1).
-    /// Each such candidate is discounted per §6.3, with grid alignment measured
-    /// between the two quads across the shared edge.
+    /// Each perimeter edge of `quad` with a triangle beyond it is a hinge; that
+    /// triangle's other two edges are targets when a triangle lies beyond them
+    /// too. Targets are not de-duplicated: an edge reached through two hinges is
+    /// re-scored twice, each time from its current key, so discounts compound.
+    /// `quad_normal` is the quad's stored normal, which §6.3's unfolding aligns
+    /// the candidate against.
     ///
-    /// §10 budgets this as a constant (≤ 8 neighbours) with no allocation, so
-    /// the walk is over lending iterators: the quad's loop cycle and each
-    /// neighbour's loop cycle, never a heap-`Vec` of keys.
+    /// At most eight targets per quad (§10), walked with lending iterators so
+    /// the re-score allocates nothing beyond the heap entries it pushes.
     fn join_triangles_reprioritise_quad(
         &self,
         quad: FaceKey,
-        quad_error: f32,
+        quad_normal: Vec3,
+        influencer_error: f32,
         topology_influence: f32,
-        input_tag: crate::op_flags::FaceOpFlagLayer,
-        input_bit: u8,
         heap: &mut BinaryHeap<Candidate>,
         current_error: &mut std::collections::HashMap<EdgeKey, (f32, u32)>,
     ) {
+        let quad_corners = self.join_triangles_quad_corners_of_face(quad);
         let mut quad_loops = self.face_loops(quad);
         while let Some(quad_loop) = quad_loops.next(self) {
-            let shared_edge = self.loop_edge(quad_loop);
-            let Some(neighbour) = self.join_triangles_edge_other_face(shared_edge, quad) else {
+            let hinge = self.loop_edge(quad_loop);
+            let Some(triangle_hinge_loop) = self.join_triangles_other_loop(hinge, quad) else {
                 continue;
             };
-            if self.face_len(neighbour) != 3
-                || !self.face_op_flag_test(input_tag, neighbour, input_bit)
-            {
+            let triangle = self.loops.get(triangle_hinge_loop).face;
+            if self.face_len(triangle) != 3 {
                 continue;
             }
-            let mut neighbour_loops = self.face_loops(neighbour);
-            while let Some(neighbour_loop) = neighbour_loops.next(self) {
-                let candidate_edge = self.loop_edge(neighbour_loop);
-                if candidate_edge == shared_edge {
+            // The edge behind the hinge corner first, then the one ahead (§6.2).
+            for target in [
+                self.loop_edge(self.loop_prev(triangle_hinge_loop)),
+                self.loop_edge(self.loop_next(triangle_hinge_loop)),
+            ] {
+                let Some(far_face) = self.join_triangles_edge_other_face(target, triangle) else {
+                    continue;
+                };
+                if self.face_len(far_face) != 3 {
                     continue;
                 }
-                let Some(&(error_e, order_e)) = current_error.get(&candidate_edge) else {
-                    continue; // not a live queued candidate (merged, gated, or non-manifold)
+                let Some(&(target_error, target_order)) = current_error.get(&target) else {
+                    continue; // never queued, gated out, or already popped
                 };
-                if quad_error >= error_e {
-                    continue; // a re-score that would raise error is ignored (§6.3)
+                if influencer_error >= target_error {
+                    continue; // equal errors would leave the key unchanged anyway
                 }
                 let alignment =
-                    self.join_triangles_grid_alignment(quad, shared_edge, candidate_edge);
-                if alignment <= 0.0 {
-                    continue;
-                }
-                let multiplier = (topology_influence * alignment).min(INFLUENCE_CAP);
-                let new_error = error_e + (quad_error - error_e) * multiplier;
-                if new_error < error_e {
-                    current_error.insert(candidate_edge, (new_error, order_e));
+                    self.join_triangles_hinged_alignment(&quad_corners, quad_normal, hinge, target);
+                let rescored = join_triangles_rescored_error(
+                    target_error,
+                    influencer_error,
+                    topology_influence,
+                    alignment,
+                );
+                if rescored != target_error {
+                    current_error.insert(target, (rescored, target_order));
                     heap.push(Candidate {
-                        error: new_error,
-                        insertion_order: order_e,
-                        edge: candidate_edge,
+                        error: rescored,
+                        insertion_order: target_order,
+                        edge: target,
                     });
                 }
             }
@@ -901,6 +894,13 @@ impl LoopMesh {
     /// The face on the radial-opposite side of a manifold `edge` from `face`,
     /// or `None` when the edge is not shared by exactly two distinct faces.
     fn join_triangles_edge_other_face(&self, edge: EdgeKey, face: FaceKey) -> Option<FaceKey> {
+        self.join_triangles_other_loop(edge, face)
+            .map(|loop_key| self.loops.get(loop_key).face)
+    }
+
+    /// The loop on a manifold `edge` belonging to the face other than `face`,
+    /// or `None` when the edge is not shared by exactly two distinct faces.
+    fn join_triangles_other_loop(&self, edge: EdgeKey, face: FaceKey) -> Option<LoopKey> {
         let mut radial = self.radial_loops(edge);
         let first = radial.next(self)?;
         let second = radial.next(self)?;
@@ -909,136 +909,59 @@ impl LoopMesh {
         }
         let face_a = self.loops.get(first).face;
         let face_b = self.loops.get(second).face;
-        if face_a == face {
-            Some(face_b)
+        if face_a == face_b {
+            None
+        } else if face_a == face {
+            Some(second)
         } else if face_b == face {
-            Some(face_a)
+            Some(first)
         } else {
             None
         }
     }
 
-    /// §6.3 alignment — how well the candidate's would-be quad lines up with
-    /// the `neighbour_quad` once both are rotated into a common plane about
-    /// their `shared_edge`. A candidate that continues the neighbour quad's
-    /// grid row aligns near `1`; a diagonal or mismatched candidate near `0`.
+    /// §6.3 alignment of the quad a merge across `target` would build with the
+    /// influencing quad, measured after unfolding the candidate about `hinge`
+    /// into the influencer's plane, so a natural fold across the hinge costs
+    /// nothing. `influencer_corners` run from the influencer's first loop and
+    /// the candidate's corners follow §3.3.
     ///
-    /// The measure compares the two quads' edge-direction *flows* across the
-    /// shared edge, and is **fold-invariant** by construction: for each quad it
-    /// takes the direction of the edge opposite the shared edge (the quad's
-    /// "far rail" — the row the grid continues into) and decomposes it about the
-    /// shared-edge axis into (a) its component *along* the shared edge and (b)
-    /// the magnitude of its component *perpendicular* to the shared edge within
-    /// that quad's own plane. Both parts are invariant under rotation about the
-    /// shared-edge axis, so unfolding the natural fold between the two quads
-    /// into a common plane leaves the measure unchanged (§6.3). The two quads'
-    /// (along, perp) flow vectors are compared by cosine similarity; a grid
-    /// continuation makes them parallel, giving `1`.
-    ///
-    /// Returns `0.0` (no influence) when the candidate edge is no longer
-    /// manifold — a post-merge re-score (§6.2) runs after topology has mutated,
-    /// so the candidate quad may have become unreconstructable; falling back to
-    /// zero matches the non-manifold handling of
-    /// [`Self::join_triangles_edge_other_face`] and avoids panicking on an
-    /// invariant that now spans a mutation.
-    fn join_triangles_grid_alignment(
+    /// Returns `0.0` when `target` has no quad to reconstruct: the edge is dead
+    /// or has no radial entry.
+    fn join_triangles_hinged_alignment(
         &self,
-        neighbour_quad: FaceKey,
-        shared_edge: EdgeKey,
-        candidate_edge: EdgeKey,
+        influencer_corners: &[Vec3; 4],
+        influencer_normal: Vec3,
+        hinge: EdgeKey,
+        target: EdgeKey,
     ) -> f32 {
-        let [s_a, s_b] = self.edges.get(shared_edge).vertices;
-        let pos_s_a = self.vertices.get(s_a).position;
-        let pos_s_b = self.vertices.get(s_b).position;
-        let axis = (pos_s_b - pos_s_a).normalize_or_zero();
-        if axis == Vec3::ZERO {
-            return 0.0;
-        }
-
-        let neighbour_corners = self.join_triangles_face_corners_verts(neighbour_quad);
-        let Some(candidate_corners) = self.join_triangles_quad_corners_verts(candidate_edge) else {
+        let Some(candidate_verts) = self.join_triangles_quad_corners_verts(target) else {
             return 0.0;
         };
-
-        let Some(neighbour_flow) =
-            self.join_triangles_far_rail_flow(&neighbour_corners, s_a, s_b, axis)
-        else {
-            return 0.0;
-        };
-        let Some(candidate_flow) =
-            self.join_triangles_far_rail_flow(&candidate_corners, s_a, s_b, axis)
-        else {
-            return 0.0;
-        };
-
-        let neighbour_dir = neighbour_flow.normalize_or_zero();
-        let candidate_dir = candidate_flow.normalize_or_zero();
-        if neighbour_dir == glam::Vec2::ZERO || candidate_dir == glam::Vec2::ZERO {
-            return 0.0;
-        }
-        neighbour_dir.dot(candidate_dir).clamp(0.0, 1.0)
-    }
-
-    /// §6.3 helper — the fold-invariant, winding-consistent 2D flow of a quad's
-    /// far rail about the shared edge. `corners` is the quad's 4-cycle of
-    /// vertices; `s_a`/`s_b` are the shared-edge endpoints (which must appear
-    /// consecutively in the cycle); `axis` is the unit shared-edge direction.
-    ///
-    /// The far rail is the cycle edge opposite the shared edge. To make the two
-    /// quads' flows directly comparable regardless of each cycle's winding
-    /// sense, the rail is oriented relative to **this quad's own traversal of
-    /// the shared edge** (the direction `corners[i] → corners[i+1]`, always
-    /// `±axis`): `along` is the far rail's component along that per-quad
-    /// traversal, `perp` is its component along the in-plane direction pointing
-    /// from the shared edge out toward the far rail. Both are invariant under
-    /// rotation about the shared-edge axis (the fold-invariance §6.3 requires)
-    /// and both are sign-consistent between the two quads. Returns `None` if the
-    /// shared edge is not an edge of the cycle or the quad is degenerate.
-    fn join_triangles_far_rail_flow(
-        &self,
-        corners: &[VertexKey; 4],
-        s_a: VertexKey,
-        s_b: VertexKey,
-        axis: Vec3,
-    ) -> Option<glam::Vec2> {
-        let mut shared_index = None;
-        for i in 0..4 {
-            let a = corners[i];
-            let b = corners[(i + 1) % 4];
-            if (a == s_a && b == s_b) || (a == s_b && b == s_a) {
-                shared_index = Some(i);
-                break;
+        let mut candidate_corners =
+            candidate_verts.map(|vertex| self.vertices.get(vertex).position);
+        let [hinge_start, hinge_end] = self.edges.get(hinge).vertices;
+        let hinge_point = self.vertices.get(hinge_start).position;
+        let hinge_direction =
+            (self.vertices.get(hinge_end).position - hinge_point).normalize_or_zero();
+        if hinge_direction != Vec3::ZERO {
+            let candidate_normal = (candidate_corners[0] - candidate_corners[2])
+                .cross(candidate_corners[1] - candidate_corners[3])
+                .normalize_or_zero();
+            let unfold = glam::Quat::from_axis_angle(
+                hinge_direction,
+                join_triangles_signed_angle_about(
+                    hinge_direction,
+                    candidate_normal,
+                    influencer_normal,
+                ),
+            );
+            // The hinge's own corners lie on the rotation line and stay put.
+            for corner in &mut candidate_corners {
+                *corner = hinge_point + unfold * (*corner - hinge_point);
             }
         }
-        let shared_index = shared_index?;
-
-        // The cycle traverses the shared edge corners[si] → corners[si+1]; this
-        // is ±axis and fixes the orientation against which the far rail is read.
-        let shared_start = self.vertices.get(corners[shared_index]).position;
-        let shared_end = self.vertices.get(corners[(shared_index + 1) % 4]).position;
-        let traverse = (shared_end - shared_start).normalize_or_zero();
-        if traverse == Vec3::ZERO {
-            return None;
-        }
-
-        let far_a = corners[(shared_index + 2) % 4];
-        let far_b = corners[(shared_index + 3) % 4];
-        let far_dir = self.vertices.get(far_b).position - self.vertices.get(far_a).position;
-
-        // The perpendicular reference points from the shared edge toward the far
-        // rail (out into the quad), so the perpendicular sign is consistent
-        // between the two quads being compared.
-        let shared_mid = (shared_start + shared_end) * 0.5;
-        let far_mid = (self.vertices.get(far_a).position + self.vertices.get(far_b).position) * 0.5;
-        let outward = far_mid - shared_mid;
-        let outward_perp = (outward - axis * outward.dot(axis)).normalize_or_zero();
-        if outward_perp == Vec3::ZERO {
-            return None;
-        }
-
-        let along = far_dir.dot(traverse);
-        let perp = far_dir.dot(outward_perp);
-        Some(glam::Vec2::new(along, perp))
+        join_triangles_edge_alignment(influencer_corners, &candidate_corners)
     }
 
     /// §3.3 corner reconstruction returning the four corner *vertices* (cycle
@@ -1056,26 +979,6 @@ impl LoopMesh {
             self.loops.get(self.loop_next(loop_a)).vertex,
             self.loops.get(self.loop_prev(loop_a)).vertex,
         ])
-    }
-
-    /// The four corner *vertices* of an existing quad `face` in cycle order, for
-    /// the §6.3 alignment comparison. Uses the face-loop lending iterator (no
-    /// allocation), matching the §10 constant-cost budget.
-    fn join_triangles_face_corners_verts(&self, face: FaceKey) -> [VertexKey; 4] {
-        let mut loops = self.face_loops(face);
-        // A re-prioritise seed/merge target is always a 4-cycle (face_len == 4),
-        // so the cycle yields exactly four loops; seed the array with the first
-        // loop's vertex as a placeholder rather than carry a sentinel constant.
-        let placeholder = self.loops.get(self.face_first_loop(face)).vertex;
-        let mut corners = [placeholder; 4];
-        let mut index = 0;
-        while let Some(loop_key) = loops.next(self) {
-            if index < 4 {
-                corners[index] = self.loops.get(loop_key).vertex;
-            }
-            index += 1;
-        }
-        corners
     }
 
     /// The four corner positions of an existing quad `face` in cycle order, for
@@ -1208,6 +1111,77 @@ fn join_triangles_quad_is_flipped(quad: &[Vec3; 4]) -> bool {
     let opposite_side = edge_direction.cross(opposite_apex - start);
     let own_side = edge_direction.cross(own_apex - start);
     opposite_side.dot(own_side) >= 0.0
+}
+
+/// §6.1 — the factor a pre-existing quad's §5.1 error is scaled by before it
+/// seeds its neighbourhood. Above 1 below influence `1 / INFLUENCE_CAP`, so a
+/// weak influence makes an existing quad count as worse than its shape; near
+/// influence 2 any existing quad counts as almost perfect.
+fn join_triangles_seed_error_factor(topology_influence: f32) -> f32 {
+    2.0 - topology_influence * INFLUENCE_CAP
+}
+
+/// §6.3 — a candidate's key after one re-score: moved from `current_error`
+/// toward `influencer_error` by the capped multiplier. The caller skips the
+/// re-score when the influencer is no better than the current key.
+fn join_triangles_rescored_error(
+    current_error: f32,
+    influencer_error: f32,
+    topology_influence: f32,
+    alignment: f32,
+) -> f32 {
+    let multiplier = (topology_influence * alignment).min(INFLUENCE_CAP);
+    current_error + (influencer_error - current_error) * multiplier
+}
+
+/// §6.3 alignment of `candidate` (already unfolded into the influencer's
+/// plane) with `influencer`, from `1` (matching edge directions) down to `0`.
+///
+/// `matched` sums the angles between corresponding edges and `shifted` the
+/// angles with the candidate's edges taken one step on. Their complements
+/// against `4π` count each pairing with every direction reversed. The
+/// smallest of the four is the best pairing's total deviation; a total of `π`
+/// (45° per edge on average) or more scores `0`.
+fn join_triangles_edge_alignment(influencer: &[Vec3; 4], candidate: &[Vec3; 4]) -> f32 {
+    // §6.3 orients each edge as a corner minus the next corner, the reverse of
+    // the perimeter directions.
+    let influencer_directions =
+        join_triangles_perimeter_directions(influencer).map(|direction| -direction);
+    let candidate_directions =
+        join_triangles_perimeter_directions(candidate).map(|direction| -direction);
+    // A zero-length edge has no direction to compare; it lends no influence.
+    if influencer_directions
+        .iter()
+        .chain(&candidate_directions)
+        .any(|direction| *direction == Vec3::ZERO)
+    {
+        return 0.0;
+    }
+    let total_deviation = |offset: usize| -> f32 {
+        (0..4)
+            .map(|edge| {
+                influencer_directions[edge].angle_between(candidate_directions[(edge + offset) % 4])
+            })
+            .sum()
+    };
+    let matched = total_deviation(0);
+    let shifted = total_deviation(1);
+    let four_half_turns = 4.0 * PI;
+    let best = matched
+        .min(shifted)
+        .min(four_half_turns - matched)
+        .min(four_half_turns - shifted);
+    (1.0 - best / PI).max(0.0)
+}
+
+/// The angle about the unit `axis` that rotates `from` onto `to`, both taken
+/// in the plane perpendicular to `axis`. Zero when either has no component in
+/// that plane.
+fn join_triangles_signed_angle_about(axis: Vec3, from: Vec3, to: Vec3) -> f32 {
+    let from_in_plane = from - axis * from.dot(axis);
+    let to_in_plane = to - axis * to.dot(axis);
+    axis.dot(from_in_plane.cross(to_in_plane))
+        .atan2(from_in_plane.dot(to_in_plane))
 }
 
 #[cfg(test)]
@@ -2116,13 +2090,9 @@ mod tests {
     /// plane. `Q` stays flat; the fold is exactly the natural fold across the
     /// shared edge that §6.3 says alignment must *not* penalise.
     ///
-    /// This pins the §6.3 structural contract two ways: alignment is a quad-vs-
-    /// quad measure (it consults the now-out-of-plane candidate quad against the
-    /// flat `Q`), and it is fold-invariant (the 90° fold leaves the influence
-    /// outcome identical to the flat fixture). A candidate-only far-rail proxy
-    /// would have scored the folded candidate's intrinsic rail unchanged and so
-    /// could not distinguish this — but neither could it have produced the flat
-    /// fixture's correct flip, which the quad-vs-quad measure does.
+    /// §6.3 unfolds the candidate quad about the hinge into `Q`'s plane before
+    /// comparing edge directions, so the 90° fold must leave the influence
+    /// outcome identical to the flat fixture.
     fn build_contested_influence_folded(mesh: &mut LoopMesh) -> (Vec<FaceKey>, [FaceKey; 4]) {
         // Fold the candidate plane up about x = 1: (x, y, 0) with x > 1 maps to
         // (1, y, x - 1). Q's verts (x <= 1) stay in the z = 0 plane.
@@ -2279,6 +2249,488 @@ mod tests {
             (4, 4, 1)
         );
         two.validate_topology();
+    }
+
+    fn face_from_indices(mesh: &mut LoopMesh, verts: &[VertexKey], indices: &[usize]) -> FaceKey {
+        let corners: Vec<VertexKey> = indices.iter().map(|&index| verts[index]).collect();
+        let edges: Vec<EdgeKey> = (0..corners.len())
+            .map(|i| {
+                mesh.create_edge(
+                    [corners[i], corners[(i + 1) % corners.len()]],
+                    EdgeCreateFlags::NO_DUPLICATE,
+                )
+            })
+            .collect();
+        mesh.face_create(&corners, &edges, FaceCreateFlags::NONE)
+    }
+
+    fn influence_params(topology_influence: f32) -> JoinTrianglesParams {
+        JoinTrianglesParams {
+            topology_influence,
+            ..Default::default()
+        }
+    }
+
+    /// §6.2 reads a freshly merged quad's corners from its first loop: the
+    /// quad starts at the first loop of the triangle holding the merged edge's
+    /// radial entry, or one corner on when that loop lies on the merged edge,
+    /// and winds as that triangle does.
+    #[test]
+    fn merged_quad_starts_at_entry_triangle_first_boundary_loop() {
+        let mut saw_first_loop_on_edge = false;
+        let mut saw_first_loop_off_edge = false;
+        for lower_rotation in 0..3 {
+            for upper_rotation in 0..3 {
+                let mut mesh = LoopMesh::new();
+                let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+                let verts: Vec<VertexKey> = [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)]
+                    .iter()
+                    .map(|&position| mesh.create_vertex(position))
+                    .collect();
+                let rotate = |corners: [usize; 3], by: usize| -> Vec<usize> {
+                    (0..3).map(|i| corners[(i + by) % 3]).collect()
+                };
+                let lower =
+                    face_from_indices(&mut mesh, &verts, &rotate([0, 1, 2], lower_rotation));
+                let upper =
+                    face_from_indices(&mut mesh, &verts, &rotate([0, 2, 3], upper_rotation));
+                let diagonal = shared_diagonal(&mesh, [verts[0], verts[1], verts[2], verts[3]]);
+
+                let entry_face = mesh
+                    .loops
+                    .get(mesh.edge_radial_entry(diagonal).unwrap())
+                    .face;
+                let first = mesh.face_first_loop(entry_face);
+                let start_loop = if mesh.loop_edge(first) == diagonal {
+                    saw_first_loop_on_edge = true;
+                    mesh.loop_next(first)
+                } else {
+                    saw_first_loop_off_edge = true;
+                    first
+                };
+                let expected_start = mesh.loop_vertex(start_loop);
+                let expected_second = mesh.loop_vertex(mesh.loop_next(start_loop));
+
+                let result = mesh.join_triangles(&[lower, upper], JoinTrianglesParams::default());
+                assert_eq!(result.joined.len(), 1);
+                let quad = result.joined[0];
+                let quad_first = mesh.face_first_loop(quad);
+                assert_eq!(mesh.loop_vertex(quad_first), expected_start);
+                assert_eq!(
+                    mesh.loop_vertex(mesh.loop_next(quad_first)),
+                    expected_second
+                );
+            }
+        }
+        assert!(saw_first_loop_on_edge && saw_first_loop_off_edge);
+    }
+
+    #[test]
+    fn seed_error_factor_matches_guide_values() {
+        for (influence, expected) in [(1.0, 1.01), (1.5, 0.515), (2.0, 0.02)] {
+            let factor = super::join_triangles_seed_error_factor(influence);
+            assert!(
+                (factor - expected).abs() < 1e-6,
+                "influence {influence}: factor {factor}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn rescored_error_caps_the_product_and_compounds() {
+        let aligned = 1.0 / 3.0;
+        // Saturated: 2 × 2/3 caps at 0.99, leaving 1% of the gap.
+        let saturated = super::join_triangles_rescored_error(aligned, 0.0, 2.0, 2.0 / 3.0);
+        assert!((saturated - aligned * 0.01).abs() < 1e-7, "{saturated}");
+        // Below the cap the discount is linear in influence × alignment.
+        let linear = super::join_triangles_rescored_error(aligned, 0.0, 1.2, 2.0 / 3.0);
+        assert!((linear - aligned * 0.2).abs() < 1e-6, "{linear}");
+        // Alignment 0 leaves the key alone.
+        assert_eq!(
+            super::join_triangles_rescored_error(aligned, 0.0, 2.0, 0.0),
+            aligned
+        );
+
+        // Two re-scores against one influencer compound in either order.
+        let influencer = 0.1;
+        let (first, second) = ((0.5, 1.0), (0.3, 1.0));
+        let forward = super::join_triangles_rescored_error(
+            super::join_triangles_rescored_error(aligned, influencer, first.0, first.1),
+            influencer,
+            second.0,
+            second.1,
+        );
+        let backward = super::join_triangles_rescored_error(
+            super::join_triangles_rescored_error(aligned, influencer, second.0, second.1),
+            influencer,
+            first.0,
+            first.1,
+        );
+        let closed_form = influencer + (aligned - influencer) * (1.0 - 0.5) * (1.0 - 0.3);
+        assert!(
+            (forward - closed_form).abs() < 1e-6,
+            "{forward} vs {closed_form}"
+        );
+        assert!(
+            (backward - closed_form).abs() < 1e-6,
+            "{backward} vs {closed_form}"
+        );
+    }
+
+    /// The flat-mesh values the guide tabulates for the §6.3 alignment.
+    #[test]
+    fn edge_alignment_matches_guide_table() {
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let square = [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)];
+        let sqrt3 = 3.0f32.sqrt();
+
+        let next_cell = [p(1.0, 0.0), p(2.0, 0.0), p(2.0, 1.0), p(1.0, 1.0)];
+        let continuation = super::join_triangles_edge_alignment(&square, &next_cell);
+        assert!((continuation - 1.0).abs() < 1e-6, "{continuation}");
+
+        let sheared = [
+            p(1.0, 0.0),
+            p(1.0 + sqrt3, 1.0),
+            p(1.0 + sqrt3, 2.0),
+            p(1.0, 1.0),
+        ];
+        let partial = super::join_triangles_edge_alignment(&square, &sheared);
+        assert!((partial - 2.0 / 3.0).abs() < 1e-5, "{partial}");
+
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let diamond = [
+            p(1.0, 0.5),
+            p(1.0 + half, 0.5 - half),
+            p(1.0 + 2.0 * half, 0.5),
+            p(1.0 + half, 0.5 + half),
+        ];
+        let turned = super::join_triangles_edge_alignment(&square, &diamond);
+        assert!(turned.abs() < 1e-5, "{turned}");
+    }
+
+    /// The guide's `contested_tri_beside_split_square` family (§6.4 "General
+    /// note"): a unit square split by its diagonal merges first with key 0 and
+    /// influences `Tc`, whose quad with the contested `Ta` is a 60°/120°
+    /// parallelogram (error 1/3, alignment 2/3). The rival `Tb` makes a right
+    /// trapezoid with `Ta` whose slanted corners sit `rival_slant_degrees` off a
+    /// right angle (error `slant / 180`). Returns `(faces, tc, tb)`.
+    fn build_tri_beside_split_square(
+        mesh: &mut LoopMesh,
+        rival_slant_degrees: f32,
+    ) -> (Vec<FaceKey>, FaceKey, FaceKey) {
+        let sqrt3 = 3.0f32.sqrt();
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let verts: Vec<VertexKey> = [
+            p(0.0, 0.0),
+            p(1.0, 0.0),
+            p(1.0, 1.0),
+            p(0.0, 1.0),
+            p(1.0 + sqrt3, 1.0),
+            p(1.0 + sqrt3, 2.0),
+            p(1.0 - rival_slant_degrees.to_radians().tan(), 2.0),
+        ]
+        .iter()
+        .map(|&position| mesh.create_vertex(position))
+        .collect();
+        let lower = face_from_indices(mesh, &verts, &[0, 1, 2]);
+        let upper = face_from_indices(mesh, &verts, &[0, 2, 3]);
+        let tc = face_from_indices(mesh, &verts, &[1, 4, 2]);
+        let ta = face_from_indices(mesh, &verts, &[4, 5, 2]);
+        let tb = face_from_indices(mesh, &verts, &[2, 5, 6]);
+        (vec![lower, upper, tc, ta, tb], tc, tb)
+    }
+
+    fn split_square_survivor(
+        rival_slant_degrees: f32,
+        topology_influence: f32,
+    ) -> (FaceKey, FaceKey, Vec<FaceKey>) {
+        let mut mesh = LoopMesh::new();
+        let (faces, tc, tb) = build_tri_beside_split_square(&mut mesh, rival_slant_degrees);
+        let result = mesh.join_triangles(&faces, influence_params(topology_influence));
+        mesh.validate_topology();
+        (tc, tb, result.unmerged)
+    }
+
+    /// §6.3 cap: at influence 2 the multiplier saturates at 0.99, leaving the
+    /// aligned key at 1/300. A rival at 1/150 loses; one at 1/600 still wins.
+    #[test]
+    fn topology_influence_cap_brackets_the_rival() {
+        let (_tc, tb, unmerged) = split_square_survivor(1.2, 2.0);
+        assert_eq!(unmerged, vec![tb], "aligned key 1/300 beats a 1/150 rival");
+        let (tc, _tb, unmerged) = split_square_survivor(0.3, 2.0);
+        assert_eq!(unmerged, vec![tc], "a 1/600 rival beats aligned key 1/300");
+        let (tc, _tb, unmerged) = split_square_survivor(1.2, 0.0);
+        assert_eq!(unmerged, vec![tc], "without influence the rival wins");
+    }
+
+    /// §6.3 alignment: at influence 1.2 with alignment 2/3 the multiplier is
+    /// 0.8, so the aligned key is 1/15. A rival at 1/12 loses; one at 1/20 wins.
+    #[test]
+    fn topology_influence_alignment_brackets_the_rival() {
+        let (_tc, tb, unmerged) = split_square_survivor(15.0, 1.2);
+        assert_eq!(unmerged, vec![tb], "aligned key 1/15 beats a 1/12 rival");
+        let (tc, _tb, unmerged) = split_square_survivor(9.0, 1.2);
+        assert_eq!(unmerged, vec![tc], "a 1/20 rival beats aligned key 1/15");
+    }
+
+    /// The guide's `contested_tri_beside_sheared_quad` family: a pre-existing
+    /// 60°/120° parallelogram `P` (sides 1 and 2, error 1/3) seeds `Tc`, whose
+    /// quad with the contested `Ta` is `P`'s next grid cell (alignment 1). `Ta`
+    /// has a right angle, so the rival `Tb` makes a right trapezoid with it
+    /// whose slanted corners sit `rival_slant_degrees` off a right angle.
+    ///
+    /// With `with_second_row`, a second contested cell continues the grid past
+    /// `Ta` (`Tc2` aligned, `Tb2` the rival at `second_slant_degrees`), reached
+    /// only by the quad `Tc + Ta` builds. Returns `(faces, [tc, tb, tc2, tb2])`;
+    /// the last two are `tc`/`tb` again without the second row.
+    fn build_tri_beside_sheared_quad(
+        mesh: &mut LoopMesh,
+        rival_slant_degrees: f32,
+        second_row: Option<f32>,
+    ) -> (Vec<FaceKey>, [FaceKey; 4]) {
+        let sqrt3 = 3.0f32.sqrt();
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let mut positions = vec![
+            p(0.0, 0.0),
+            p(1.0, 0.0),
+            p(2.0, sqrt3),
+            p(1.0, sqrt3),
+            p(2.0, 0.0),
+            p(3.0, sqrt3),
+            p(3.0, -rival_slant_degrees.to_radians().tan()),
+        ];
+        if let Some(second_slant_degrees) = second_row {
+            positions.extend([
+                p(4.0, 2.0 * sqrt3),
+                p(3.0, 2.0 * sqrt3),
+                p(4.0, sqrt3 - second_slant_degrees.to_radians().tan()),
+            ]);
+        }
+        let verts: Vec<VertexKey> = positions
+            .iter()
+            .map(|&position| mesh.create_vertex(position))
+            .collect();
+        let parallelogram = face_from_indices(mesh, &verts, &[0, 1, 2, 3]);
+        let tc = face_from_indices(mesh, &verts, &[1, 4, 2]);
+        let ta = face_from_indices(mesh, &verts, &[4, 5, 2]);
+        let tb = face_from_indices(mesh, &verts, &[4, 6, 5]);
+        let mut faces = vec![parallelogram, tc, ta, tb];
+        let [tc2, tb2] = if second_row.is_some() {
+            let tc2 = face_from_indices(mesh, &verts, &[2, 5, 8]);
+            let ta2 = face_from_indices(mesh, &verts, &[5, 7, 8]);
+            let tb2 = face_from_indices(mesh, &verts, &[5, 9, 7]);
+            faces.extend([tc2, ta2, tb2]);
+            [tc2, tb2]
+        } else {
+            [tc, tb]
+        };
+        (faces, [tc, tb, tc2, tb2])
+    }
+
+    /// §6.1 seed: at influence 1.5 the parallelogram seeds with
+    /// `1/3 × 0.515`, so the aligned key is about 0.1733. A 0.2 rival loses; a
+    /// 0.15 rival wins.
+    #[test]
+    fn topology_influence_seed_brackets_the_rival() {
+        let mut flip = LoopMesh::new();
+        let (faces, [_tc, tb, _, _]) = build_tri_beside_sheared_quad(&mut flip, 36.0, None);
+        let result = flip.join_triangles(&faces, influence_params(1.5));
+        assert_eq!(
+            result.unmerged,
+            vec![tb],
+            "aligned key 0.1733 beats a 0.2 rival"
+        );
+        flip.validate_topology();
+
+        let mut hold = LoopMesh::new();
+        let (faces, [tc, _tb, _, _]) = build_tri_beside_sheared_quad(&mut hold, 27.0, None);
+        let result = hold.join_triangles(&faces, influence_params(1.5));
+        assert_eq!(
+            result.unmerged,
+            vec![tc],
+            "a 0.15 rival beats aligned key 0.1733"
+        );
+        hold.validate_topology();
+    }
+
+    /// §6.2: the quad `Tc + Ta` builds influences with the key it was popped
+    /// with (about 0.1733), not its recomputed error (1/3, which equals `Tc2`'s
+    /// and so would leave it unchanged). The discount carries forward and
+    /// `Tc2` beats a 0.25 rival it would otherwise lose to.
+    #[test]
+    fn topology_influence_merged_quad_passes_on_popped_key() {
+        let mut mesh = LoopMesh::new();
+        let (faces, [_tc, tb, _tc2, tb2]) =
+            build_tri_beside_sheared_quad(&mut mesh, 36.0, Some(45.0));
+        let result = mesh.join_triangles(&faces, influence_params(1.5));
+        assert_eq!(result.joined.len(), 2);
+        assert_eq!(result.unmerged, vec![tb, tb2]);
+        mesh.validate_topology();
+    }
+
+    /// A pre-existing right trapezoid `Q = t0 t1 t2 t3` (corners 90°, 45°,
+    /// 135°, 90°; §5.1 error 1/4) with its first loop at `t[first_corner]`.
+    /// Across its slanted side `t1–t2`, `Tc + Ta` would build `C`, `Q` turned
+    /// 180° about that side's midpoint (so `C`'s edges are `Q`'s reversed, and
+    /// its error is also 1/4). `Tb` contests `Ta` with a right trapezoid whose
+    /// slanted corners sit 7.125° and 18.975° off a right angle, error 0.145.
+    ///
+    /// Returns `(faces, verts, tc, tb)`: `verts` are `t0..t3`, then `D`, `A`,
+    /// `Y`, where the half-turn maps `t0 → A`, `t1 → t2`, `t2 → t1`, `t3 → D`.
+    fn build_trapezoid_beside_turned_copy(
+        mesh: &mut LoopMesh,
+        first_corner: usize,
+    ) -> (Vec<FaceKey>, Vec<VertexKey>, FaceKey, FaceKey) {
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let rival_offset = 2.0 * 18.975f32.to_radians().tan();
+        let verts: Vec<VertexKey> = [
+            p(0.0, 0.0),
+            p(2.25, 0.0),
+            p(0.25, 2.0),
+            p(0.0, 2.0),
+            p(2.5, 0.0),
+            p(2.5, 2.0),
+            p(2.5 + rival_offset, 2.0),
+        ]
+        .iter()
+        .map(|&position| mesh.create_vertex(position))
+        .collect();
+        let quad_corners: Vec<usize> = (0..4).map(|i| (i + first_corner) % 4).collect();
+        let quad = face_from_indices(mesh, &verts, &quad_corners);
+        let tc = face_from_indices(mesh, &verts, &[2, 1, 5]);
+        let ta = face_from_indices(mesh, &verts, &[1, 4, 5]);
+        let tb = face_from_indices(mesh, &verts, &[4, 6, 5]);
+        (vec![quad, tc, ta, tb], verts, tc, tb)
+    }
+
+    /// §6.3 for a non-parallelogram: with `C`'s edges `Q`'s reversed, the
+    /// alignment depends on `r`, how many corners `C`'s list (from §3.3)
+    /// starts after `Q`'s (from its first loop). By hand from §6.3, with `Q`'s
+    /// edge directions at 180°, 315°, 0°, 90°: `r` of 0 or 3 gives a best
+    /// total of 0, so `a = 1`; `r` of 1 or 2 gives a best total of 90°, so
+    /// `a = 1/2`.
+    ///
+    /// At influence 1.5 the seed is `1/4 × 0.515`, and the aligned key is
+    /// 0.12996 at `a = 1` (multiplier capped at 0.99) or 0.15906 at `a = 1/2`
+    /// (multiplier 0.75). The 0.145 rival loses to the first and beats the
+    /// second, so the merge outcome reads `Q`'s start loop.
+    #[test]
+    fn topology_influence_alignment_reads_quad_from_its_first_loop() {
+        let mut saw_aligned = false;
+        let mut saw_misaligned = false;
+        for first_corner in 0..4 {
+            let mut mesh = LoopMesh::new();
+            let (faces, verts, tc, tb) =
+                build_trapezoid_beside_turned_copy(&mut mesh, first_corner);
+            let quad = faces[0];
+            let quad_list = [verts[0], verts[1], verts[2], verts[3]];
+            let candidate_list = [verts[5], verts[2], verts[1], verts[4]];
+            mesh.calc_face_normals();
+
+            let quad_start = mesh.loop_vertex(mesh.face_first_loop(quad));
+            let quad_offset = quad_list
+                .iter()
+                .position(|&vertex| vertex == quad_start)
+                .unwrap();
+            assert_eq!(quad_offset, first_corner);
+            let diagonal = mesh.query_edge_exists(verts[1], verts[5]).unwrap();
+            let candidate_start = mesh.loop_vertex(mesh.edge_radial_entry(diagonal).unwrap());
+            let candidate_offset = candidate_list
+                .iter()
+                .position(|&vertex| vertex == candidate_start)
+                .unwrap();
+
+            let relative = (candidate_offset + 4 - quad_offset) % 4;
+            let expected_alignment = if relative == 0 || relative == 3 {
+                1.0
+            } else {
+                0.5
+            };
+            let hinge = mesh.query_edge_exists(verts[1], verts[2]).unwrap();
+            let alignment = mesh.join_triangles_hinged_alignment(
+                &mesh.join_triangles_quad_corners_of_face(quad),
+                mesh.face_normal(quad),
+                hinge,
+                diagonal,
+            );
+            assert!(
+                (alignment - expected_alignment).abs() < 1e-3,
+                "first corner {first_corner}, r {relative}: a {alignment}, expected {expected_alignment}"
+            );
+
+            let result = mesh.join_triangles(&faces, influence_params(1.5));
+            if relative == 0 || relative == 3 {
+                saw_aligned = true;
+                assert_eq!(result.unmerged, vec![tb], "first corner {first_corner}");
+            } else {
+                saw_misaligned = true;
+                assert_eq!(result.unmerged, vec![tc], "first corner {first_corner}");
+            }
+            mesh.validate_topology();
+        }
+        assert!(saw_aligned && saw_misaligned);
+    }
+
+    /// §6.2 compounding through the real walk: a dart `Q` (reflex at `V`)
+    /// with a 20° wedge outside `V` filled by the fan `T1`, `T2`, which share
+    /// the edge `V–X`. That edge is reached once through each triangle, each
+    /// time across its own hinge. §6.3 gives the (concave) candidate quad an
+    /// alignment between 0.66 and 0.81 whatever the start offsets, so at
+    /// influence 2 both multipliers saturate at 0.99. From a key of 1 against
+    /// an influencer error of 0 the key ends at `(1 − 0.99)² = 1e-4`; a single
+    /// re-score would leave `0.01`.
+    #[test]
+    fn topology_influence_fan_edge_is_rescored_once_per_hinge() {
+        let mut mesh = LoopMesh::new();
+        let wedge = 20.0f32.to_radians();
+        let p = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        let positions = [
+            p(0.0, 0.0),                                             // V
+            p(1.0, 0.0),                                             // P1
+            p(wedge.cos(), wedge.sin()),                             // P2
+            p(-3.0, -0.5),                                           // F
+            p(0.5 * (wedge / 2.0).cos(), 0.5 * (wedge / 2.0).sin()), // X
+        ];
+        let verts: Vec<VertexKey> = positions
+            .iter()
+            .map(|&position| mesh.create_vertex(position))
+            .collect();
+        let quad = face_from_indices(&mut mesh, &verts, &[0, 2, 3, 1]);
+        face_from_indices(&mut mesh, &verts, &[0, 1, 4]);
+        face_from_indices(&mut mesh, &verts, &[0, 4, 2]);
+        mesh.calc_face_normals();
+        let fan_edge = mesh.query_edge_exists(verts[0], verts[4]).unwrap();
+
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut current_error = std::collections::HashMap::new();
+        current_error.insert(fan_edge, (1.0f32, 0u32));
+        mesh.join_triangles_reprioritise_quad(
+            quad,
+            mesh.face_normal(quad),
+            0.0,
+            2.0,
+            &mut heap,
+            &mut current_error,
+        );
+        assert_eq!(heap.len(), 2, "one re-score per hinge");
+        let (rescored, _) = current_error[&fan_edge];
+        assert!((rescored - 1e-4).abs() < 1e-7, "{rescored}");
+    }
+
+    /// The slot is a set (§8): a seed quad listed twice seeds once. In the
+    /// sheared-quad family at influence 1.5, one seed leaves the aligned key at
+    /// 0.17328 and a second would compound it to 0.17168, so a rival at 0.1725
+    /// wins only if the duplicate is ignored.
+    #[test]
+    fn topology_influence_duplicate_seed_quad_seeds_once() {
+        let mut mesh = LoopMesh::new();
+        let rival_slant = 0.1725 * 180.0;
+        let (mut faces, [tc, _tb, _, _]) =
+            build_tri_beside_sheared_quad(&mut mesh, rival_slant, None);
+        faces.push(faces[0]);
+        let result = mesh.join_triangles(&faces, influence_params(1.5));
+        assert_eq!(result.unmerged, vec![tc]);
+        mesh.validate_topology();
     }
 
     fn register_uv_layer(mesh: &mut LoopMesh, name: &'static str) -> ElementAttributeKey {
