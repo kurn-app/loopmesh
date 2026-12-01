@@ -252,13 +252,10 @@ impl LoopMesh {
     /// §10 — cap a loose vert cloud with one n-gon. Sort the verts clockwise
     /// about the §10.1 reference normal, starting at the vert farthest from the
     /// centroid (§10.2) — a rotational order, not a hull — then build one n-gon
-    /// over the sorted ring, its boundary edges no-duplicate (§10.3), stamp the
-    /// caller's material / smooth, and pull each corner's loop data from any
-    /// existing face across a shared edge — the caller's stamp survives.
-    ///
-    /// The §10.3 winding vote over ring edges that already carry a face is not
-    /// applied here: every cap follows the sorted order, which is exact for a
-    /// free cloud (no face on any ring edge).
+    /// over the sorted ring, its boundary edges no-duplicate and its winding
+    /// picked by the §10.3 radial-entry vote, stamp the caller's material /
+    /// smooth, and pull each corner's loop data from any existing face across a
+    /// shared edge — the caller's stamp survives.
     fn contextual_create_vert_cloud_ngon(
         &mut self,
         verts: &[VertexKey],
@@ -291,6 +288,30 @@ impl LoopMesh {
             ring_verts.push(previous);
             ring_edges
                 .push(self.create_edge([previous, keyed[index].1], EdgeCreateFlags::NO_DUPLICATE));
+        }
+
+        // §10.3 vote: only each ring edge's radial-entry loop counts. Edges just
+        // minted above carry no face, so voting after the mint is equivalent.
+        let mut with_votes = 0usize;
+        let mut against_votes = 0usize;
+        for (&ring_edge, &edge_start) in ring_edges.iter().zip(&ring_verts) {
+            if let Some(entry) = self.edge_radial_entry(ring_edge) {
+                if self.loop_vertex(entry) == edge_start {
+                    with_votes += 1;
+                } else {
+                    against_votes += 1;
+                }
+            }
+        }
+        if with_votes > against_votes {
+            // s[0], s[n-1], …, s[1]: ring_verts[k] holds s[k-1], so s[0] is
+            // ring_verts[1]; the face's k-th side is ring edge (n-k) mod n.
+            ring_verts = (0..count)
+                .map(|step| ring_verts[(count + 1 - step) % count])
+                .collect();
+            ring_edges = (0..count)
+                .map(|step| ring_edges[(count - step) % count])
+                .collect();
         }
 
         let face = self.face_create(&ring_verts, &ring_edges, FaceCreateFlags::NO_DUPLICATE);
@@ -882,6 +903,67 @@ mod tests {
             vec![plus, far, centre, minus]
         );
         mesh.validate_topology();
+    }
+
+    /// A unit quad `0(0,0) 1(1,0) 2(1,1) 3(0,1)` plus loose verts `4(2.3,-0.2)`
+    /// and `5(2.0,1.4)`. The cloud `{1, 2, 4, 5}` sorts to `s = 4, 1, 2, 5`, so
+    /// ring edge `e_2` is the quad's edge `1–2`, its sorted direction `1 → 2`.
+    fn attached_cloud(quad_runs_one_to_two: bool) -> (LoopMesh, [VertexKey; 6]) {
+        let mut mesh = LoopMesh::new();
+        let corners = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(2.3, -0.2, 0.0),
+            Vec3::new(2.0, 1.4, 0.0),
+        ];
+        let v = corners.map(|position| mesh.create_vertex(position));
+        let quad = if quad_runs_one_to_two {
+            [v[0], v[1], v[2], v[3]]
+        } else {
+            [v[0], v[3], v[2], v[1]]
+        };
+        mesh.face_create_verts(&quad, FaceCreateFlags::NO_DUPLICATE);
+        (mesh, v)
+    }
+
+    fn cloud_cap(mesh: &mut LoopMesh, cloud: [VertexKey; 4]) -> Vec<VertexKey> {
+        let geom: Vec<GeomKey> = cloud.iter().map(|&vertex| vertex.into()).collect();
+        let out = mesh.contextual_create(&geom, ContextualCreateParams::default());
+        assert_eq!(out.faces().len(), 1, "the cloud caps to one n-gon");
+        mesh.validate_topology();
+        face_vertex_cycle(mesh, out.faces()[0])
+    }
+
+    #[test]
+    fn attached_cloud_with_vote_reverses_cap() {
+        // §10.3 — the quad runs `1 → 2`, the sorted direction of `e_2`: one
+        // `with`, no `against`, so the cap is `s[0], s[n−1], …, s[1]`.
+        let (mut mesh, v) = attached_cloud(true);
+        let cycle = cloud_cap(&mut mesh, [v[1], v[2], v[4], v[5]]);
+        assert_eq!(cycle, vec![v[4], v[5], v[2], v[1]], "reversed sort");
+        assert_eq!(mesh.edge_count(), 7, "the quad's edge 1–2 is reused");
+    }
+
+    #[test]
+    fn attached_cloud_against_vote_keeps_sorted_cap() {
+        // §10.3 — the quad runs `2 → 1`: one `against`, so the sorted cycle
+        // from `s[n−1]` stands.
+        let (mut mesh, v) = attached_cloud(false);
+        let cycle = cloud_cap(&mut mesh, [v[1], v[2], v[4], v[5]]);
+        assert_eq!(cycle, vec![v[5], v[4], v[1], v[2]], "sorted cycle");
+    }
+
+    #[test]
+    fn attached_cloud_tied_vote_keeps_sorted_cap() {
+        // §10.3 — the quad votes `with` on `e_2`; a triangle running `1 → 4`
+        // votes `against` on `e_1` (sorted `4 → 1`). A tie keeps the sort.
+        let (mut mesh, v) = attached_cloud(true);
+        let below = mesh.create_vertex(Vec3::new(1.5, -1.0, 0.0));
+        mesh.face_create_verts(&[v[1], v[4], below], FaceCreateFlags::NO_DUPLICATE);
+        let cycle = cloud_cap(&mut mesh, [v[1], v[2], v[4], v[5]]);
+        assert_eq!(cycle, vec![v[5], v[4], v[1], v[2]], "sorted cycle");
     }
 
     #[test]
