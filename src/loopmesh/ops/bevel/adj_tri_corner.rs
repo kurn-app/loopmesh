@@ -31,9 +31,11 @@ impl LoopMesh {
     /// disqualifier), and it *refuses* — with no appeal to the ring's shape — a corner with a
     /// fold past `3·π/4`, the wrong near-flat count, or a signed sum outside the window,
     /// dropping it through to the general grid of §8.5.5.5. The meet-geometry test (equal
-    /// spokes, 60° octant — the symmetric cube corner) stands in for the **one** case the band
-    /// cannot read at all: an open fan or a wire, where no closed fold exists
-    /// ([`DihedralBand::Unmeasurable`]).
+    /// spokes, 60° octant — the symmetric cube corner) stands in only where the band cannot
+    /// be read at all ([`DihedralBand::Unmeasurable`]). An edge-mode open fan never gets that
+    /// far: its slot 0 is an unbeveled end spoke, so the equal-offset clause has already
+    /// refused it. What remains is a closed fan with degenerate geometry — a face meeting
+    /// itself across a spoke, a zero-length spoke, or a corner with no usable normal.
     ///
     /// `custom` is the predicate's **refusal** arm (§8.5.5.5(f.1), the three-valued predicate):
     /// a custom profile is refused outright, before any offset or dihedral is looked at, because
@@ -354,7 +356,9 @@ impl LoopMesh {
     /// corner carries — or [`DihedralBand::Refused`] when one of the band's own hard clauses
     /// fails, or [`DihedralBand::Unmeasurable`] when there is no closed fan to fold across.
     /// The three are not interchangeable: a refusal is final, while an unmeasurable band hands
-    /// the question to the position-only stand-in ([`tri_corner_shape_admits`]).
+    /// the question to the position-only stand-in ([`tri_corner_shape_admits`]). The stand-in
+    /// is reached only from a closed fan with degenerate geometry, because the equal-offset
+    /// clause refuses an edge-mode open fan first.
     ///
     /// The tolerance on the deviation is the caller's: `π/4` for every smooth exponent
     /// ([`Self::junction_dihedral_band_admits`]), tightened to `π/16` at a square exponent

@@ -1265,6 +1265,96 @@ fn cube_corner_in_plane_passenger_adj(segments: u32, profile: f32) -> (LoopMesh,
     (mesh, result)
 }
 
+/// The passenger cube of [`cube_corner_in_plane_passenger_adj`], unbeveled, with every edge
+/// minted by the first face that uses it, closing edge first. That attachment order is what
+/// sets each corner's stored disk order, and so its §7.6.1.2 seed. Returned with its eight
+/// corners in index order.
+fn cube_with_in_plane_passenger_minted_by_faces() -> (LoopMesh, Vec<VertexKey>) {
+    let mut mesh = LoopMesh::new();
+    let vert: Vec<VertexKey> = [
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+    ]
+    .iter()
+    .map(|&position| mesh.create_vertex(position))
+    .collect();
+    let faces: [&[usize]; 7] = [
+        &[0, 1, 2, 3],
+        &[1, 5, 6, 2],
+        &[5, 4, 7, 6],
+        &[4, 0, 3, 7],
+        &[3, 2, 6, 7],
+        &[0, 4, 5],
+        &[0, 5, 1],
+    ];
+    for ring in faces {
+        let corners: Vec<VertexKey> = ring.iter().map(|&index| vert[index]).collect();
+        let side_count = corners.len();
+        let mut edge_at = |mesh: &mut LoopMesh, side: usize| {
+            let (from, to) = (corners[side], corners[(side + 1) % side_count]);
+            mesh.query_edge_exists(from, to)
+                .unwrap_or_else(|| mesh.create_edge([from, to], EdgeCreateFlags::NONE))
+        };
+        let closing = edge_at(&mut mesh, side_count - 1);
+        let mut edges: Vec<EdgeKey> = (0..side_count - 1)
+            .map(|side| edge_at(&mut mesh, side))
+            .collect();
+        edges.push(closing);
+        mesh.face_create(&corners, &edges, FaceCreateFlags::NONE);
+    }
+    (mesh, vert)
+}
+
+/// §8.5.1's equal-offset clause takes slot 0 of the §7.6.1.2 array as its reference, beveled
+/// or not. On the passenger cube both diagonal corners reverse their array, parking the seed in
+/// the last slot: at `v_0` slot 0 is then a beveled cube spoke, at `v_5` the unbeveled
+/// passenger. Under plain `OFFSET` every beveled left offset is the same `0.25`, so only `v_5`,
+/// whose reference is `0`, fails the clause.
+#[test]
+fn adj_tri_corner_clause_refuses_an_unbeveled_slot_zero_under_offset() {
+    let (mesh, vert) = cube_with_in_plane_passenger_minted_by_faces();
+    let far_index = |corner: usize, spoke: EdgeKey| {
+        let [a, b] = mesh.edge_vert_keys(spoke);
+        let far = if a == vert[corner] { b } else { a };
+        vert.iter().position(|&v| v == far).expect("a cube corner")
+    };
+    let clause = |corner: usize, far: [usize; 3]| {
+        let spokes = far.map(|other| {
+            mesh.query_edge_exists(vert[corner], vert[other])
+                .expect("a cube edge")
+        });
+        let is_beveled = |spoke: EdgeKey| spokes.contains(&spoke);
+        let ring = mesh.vertex_bevel_corner_ring(vert[corner], &is_beveled);
+        let sectors = sector_split(&ring, &is_beveled);
+        assert_eq!(
+            sectors.len(),
+            3,
+            "corner {corner}: one sector per beveled spoke"
+        );
+        let stored: Vec<usize> = mesh
+            .iter_disk_edges(vert[corner])
+            .map(|spoke| far_index(corner, spoke))
+            .collect();
+        let slot_zero = far_index(corner, ring[0].incoming_edge);
+        let agree = mesh.junction_left_offsets_agree(
+            vert[corner],
+            &ring,
+            &sectors,
+            EdgeMeasure::new(BevelOffsetType::Offset, 0.25),
+        );
+        (stored, slot_zero, agree)
+    };
+
+    assert_eq!(clause(0, [1, 3, 4]), (vec![3, 1, 4, 5], 4, true));
+    assert_eq!(clause(5, [1, 4, 6]), (vec![1, 6, 4, 0], 0, false));
+}
+
 /// The driver's cube under a shear along `x` by `y`, beveled at the same corner: a
 /// valence-3 junction whose three spokes are no longer mutually orthonormal.
 ///

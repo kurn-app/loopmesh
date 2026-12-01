@@ -468,9 +468,10 @@ impl LoopMesh {
     /// offsets compared are the weighted ones (§8.7.7.6), so distinct edge weights fail the
     /// clause even under `OFFSET` / `ABSOLUTE`.
     ///
-    /// When slot 0 holds an unbeveled spoke §8.5.1 takes `0` as the reference and refuses the
-    /// corner; that refusal is not implemented in any mode, so the beveled spokes are then
-    /// compared against the first of their own number instead.
+    /// An unbeveled spoke in slot 0 carries offset `0`, so the reference is `0` and the clause
+    /// fails as soon as any beveled spoke has a positive left offset (§8.5.5.5(f.1)). This
+    /// holds under every `offset_type`, so the comparison runs even where all beveled
+    /// offsets are equal by construction.
     pub(super) fn junction_left_offsets_agree(
         &self,
         vertex: VertexKey,
@@ -478,14 +479,6 @@ impl LoopMesh {
         sectors: &[Sector],
         measure: EdgeMeasure,
     ) -> bool {
-        if !measure.reads_weights()
-            && matches!(
-                measure.offset_type,
-                BevelOffsetType::Offset | BevelOffsetType::Absolute
-            )
-        {
-            return true;
-        }
         let left_offsets: Vec<(EdgeKey, f32)> = sectors
             .iter()
             .filter_map(|sector| {
@@ -496,15 +489,13 @@ impl LoopMesh {
                 ))
             })
             .collect();
-        let slot_zero = corners.first().map(|corner| corner.incoming_edge);
-        let reference = left_offsets
-            .iter()
-            .find(|&&(spoke, _)| Some(spoke) == slot_zero)
-            .or(left_offsets.first())
-            .map(|&(_, left)| left);
-        let Some(reference) = reference else {
+        let Some(slot_zero) = corners.first().map(|corner| corner.incoming_edge) else {
             return true;
         };
+        let reference = left_offsets
+            .iter()
+            .find(|&&(spoke, _)| spoke == slot_zero)
+            .map_or(0.0, |&(_, left)| left);
         left_offsets
             .iter()
             .all(|&(_, left)| (left - reference).abs() <= TRI_CORNER_OFFSET_TOLERANCE)
