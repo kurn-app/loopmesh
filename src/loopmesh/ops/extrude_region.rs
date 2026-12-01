@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 
+use super::extrude_mixed::DeleteDecisionEdges;
 use crate::loopmesh::*;
 
 impl LoopMesh {
@@ -41,14 +42,20 @@ impl LoopMesh {
     /// The newly-created side ("vertical") edges between old and new verts
     /// take default attribute values.
     ///
+    /// Every edge of a face in `faces` counts as named, so this is the call
+    /// that names the faces' edges too, as an editor selection does: those
+    /// edges are what the delete decision tests (EXTRUDE.md §3.1). For the
+    /// faces-only `geom`, which tests no edge and so keeps and flips every
+    /// original, call [`extrude_region_geom`](Self::extrude_region_geom) with
+    /// `edges` empty.
+    ///
     /// See `bmesh-guides/operators/EXTRUDE.md` for the full algorithm
     /// description and parity contract.
     pub fn extrude_region(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
-        self.extrude_region_geom(&ExtrudeRegionParams {
+        self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             ..Default::default()
         })
-        .into_region_result()
     }
 
     /// [`extrude_region`](Self::extrude_region) with the `use_normal_flip`
@@ -58,13 +65,16 @@ impl LoopMesh {
     /// flipping reverses that choice, so the wall's outward normal points the
     /// other way. Topology (counts, incidence) is identical either way — only
     /// the per-wall loop direction differs.
+    ///
+    /// As with [`extrude_region`](Self::extrude_region), each face's edges
+    /// count as named in the delete decision (EXTRUDE.md §3.1); for a
+    /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_ex(&mut self, faces: &[FaceKey], use_normal_flip: bool) -> ExtrudeResult {
-        self.extrude_region_geom(&ExtrudeRegionParams {
+        self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_normal_flip,
             ..Default::default()
         })
-        .into_region_result()
     }
 
     /// [`extrude_region_ex`](Self::extrude_region_ex) with per-edge wall
@@ -91,6 +101,10 @@ impl LoopMesh {
     /// The kept originals are flipped per §6.1 before the walls are built, and
     /// every region edge keeps its kept face, so an exclude only suppresses
     /// the wall.
+    ///
+    /// As with [`extrude_region`](Self::extrude_region), each face's edges
+    /// count as named in the delete decision (EXTRUDE.md §3.1); for a
+    /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_exclude(
         &mut self,
         faces: &[FaceKey],
@@ -98,14 +112,13 @@ impl LoopMesh {
         use_keep_orig: bool,
         use_normal_flip: bool,
     ) -> ExtrudeResult {
-        self.extrude_region_geom(&ExtrudeRegionParams {
+        self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             edges_exclude,
             use_keep_orig,
             use_normal_flip,
             ..Default::default()
         })
-        .into_region_result()
     }
 
     /// Kept-original region extrude with the EXTRUDE.md §6.1 winding flip
@@ -123,14 +136,17 @@ impl LoopMesh {
     /// both copies for the next iteration but manage the originals' orientation
     /// themselves, so the §6.1 flip — which would reverse the kept originals to
     /// face outward of the wall cavity — must not fire.
+    ///
+    /// As with [`extrude_region`](Self::extrude_region), each face's edges
+    /// count as named in the delete decision (EXTRUDE.md §3.1); for a
+    /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_keep_orig_skip_input_flip(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
-        self.extrude_region_geom(&ExtrudeRegionParams {
+        self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_keep_orig: true,
             skip_input_flip: true,
             ..Default::default()
         })
-        .into_region_result()
     }
 
     /// [`extrude_region_ex`](Self::extrude_region_ex) with the
@@ -157,19 +173,22 @@ impl LoopMesh {
     /// Topology (counts, incidence) is identical to
     /// [`extrude_region_ex`](Self::extrude_region_ex); only per-wall loop
     /// direction can change.
+    ///
+    /// As with [`extrude_region`](Self::extrude_region), each face's edges
+    /// count as named in the delete decision (EXTRUDE.md §3.1); for a
+    /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_ex_normal_from_adjacent(
         &mut self,
         faces: &[FaceKey],
         use_normal_flip: bool,
         use_normal_from_adjacent: bool,
     ) -> ExtrudeResult {
-        self.extrude_region_geom(&ExtrudeRegionParams {
+        self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_normal_flip,
             use_normal_from_adjacent,
             ..Default::default()
         })
-        .into_region_result()
     }
 
     /// [`extrude_region_ex`](Self::extrude_region_ex) with the
@@ -193,19 +212,22 @@ impl LoopMesh {
     /// With `use_dissolve_ortho_edges = false` this is byte-for-byte identical to
     /// [`extrude_region_ex`](Self::extrude_region_ex): the fold walls are
     /// retained as standalone faces.
+    ///
+    /// As with [`extrude_region`](Self::extrude_region), each face's edges
+    /// count as named in the delete decision (EXTRUDE.md §3.1); for a
+    /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_ex_dissolve_ortho(
         &mut self,
         faces: &[FaceKey],
         use_normal_flip: bool,
         use_dissolve_ortho_edges: bool,
     ) -> ExtrudeResult {
-        self.extrude_region_geom(&ExtrudeRegionParams {
+        self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_normal_flip,
             use_dissolve_ortho_edges,
             ..Default::default()
         })
-        .into_region_result()
     }
 
     /// EXTRUDE.md §7 ortho-edge dissolve post-pass. Runs after every pass has
@@ -387,10 +409,12 @@ impl LoopMesh {
     }
 
     /// The face/region pass. `params.edges` and `params.verts` are routed by
-    /// the caller and never read here.
+    /// the caller and never read here; `delete_decision` names the edges the
+    /// delete decision tests (§3.1, §3.2).
     pub(super) fn extrude_region_impl(
         &mut self,
         params: &ExtrudeRegionParams<'_>,
+        delete_decision: DeleteDecisionEdges<'_>,
     ) -> ExtrudeResult {
         let ExtrudeRegionParams {
             faces,
@@ -443,18 +467,43 @@ impl LoopMesh {
             per_face_loops.push((f, loops));
         }
 
+        // §3.2.1: one verdict for the whole call — whether any tested edge has
+        // a face outside the input. It decides whether the delete pass runs.
+        let mut any_external = false;
+
+        // §3.1: only named edges are tested. A named edge on no input face has
+        // only faces outside the input, so any face on it is external.
+        let mut edge_named: Vec<bool> = Vec::new();
+        if let DeleteDecisionEdges::Named(named) = delete_decision {
+            if !named.is_empty() {
+                edge_named = vec![false; edge_watermark];
+            }
+            for &e in named {
+                let slot = e.as_usize();
+                if slot >= edge_watermark {
+                    continue;
+                }
+                edge_named[slot] = true;
+                if !edge_in_region[slot] && self.edge_radial_entry(e).is_some() {
+                    any_external = true;
+                }
+            }
+        }
+        let is_tested = |slot: usize| match delete_decision {
+            DeleteDecisionEdges::FaceClosure => true,
+            DeleteDecisionEdges::Named(_) => edge_named.get(slot).copied().unwrap_or(false),
+        };
+
         // ---- Phase 2: classify each in-region edge from its radial as it
         //               stands before any surgery, and snapshot each selected
         //               loop's vertex: the duplicate face copies that loop's
         //               order, so it is the default winding cue (§5). ----
         struct EdgeInfo {
             is_boundary: bool,
+            deletable: bool,
             selected_loop_verts: SmallVec<[(VertexKey, FaceKey); 4]>,
         }
         let mut edge_info: Vec<Option<EdgeInfo>> = (0..edge_watermark).map(|_| None).collect();
-        // §3.2.1: one verdict for the whole call — whether any input edge has a
-        // face outside the input. It decides whether the delete pass runs.
-        let mut any_external = false;
         for slot in 0..edge_watermark {
             if !edge_in_region[slot] {
                 continue;
@@ -473,9 +522,11 @@ impl LoopMesh {
             }
             // Interior: every radial face selected and at least two of them.
             let is_boundary = has_unselected || selected_loop_verts.len() < 2;
-            any_external |= has_unselected;
+            let tested = is_tested(slot);
+            any_external |= tested && has_unselected;
             edge_info[slot] = Some(EdgeInfo {
                 is_boundary,
+                deletable: tested && !is_boundary,
                 selected_loop_verts,
             });
         }
@@ -516,10 +567,12 @@ impl LoopMesh {
         // input face *becomes* its duplicate, keeping its key, loop data and
         // loop order. On each original edge that is exactly a radial removal,
         // so the original edges' cycles end as a face kill leaves them. Then
-        // the named interior edges go, then the verts that leaves with no edge.
+        // the tested interior edges go, then the verts that leaves with no
+        // edge; an untested interior edge stays as a wire (§6).
         //
-        // Otherwise (`use_keep_orig`, or no surround anywhere, §3.2.1) a fresh
-        // cap is built on the duplicates and the originals stay. ----
+        // Otherwise (`use_keep_orig`, or no tested edge with a face outside the
+        // input, §3.2.1) a fresh cap is built on the duplicates and the
+        // originals stay. ----
         let keep_originals = use_keep_orig || !any_external;
         let mut cap_faces: Vec<FaceKey> = Vec::new();
         // Originals killed by the delete pass or by an exclude (§4.6), keyed by
@@ -564,8 +617,8 @@ impl LoopMesh {
             let mut interior_endpoints: SmallVec<[VertexKey; 16]> = SmallVec::new();
             let mut is_interior_endpoint: Vec<bool> = vec![false; vert_watermark];
             for slot in 0..edge_watermark {
-                let interior = matches!(&edge_info[slot], Some(info) if !info.is_boundary);
-                if !interior {
+                let deletable = matches!(&edge_info[slot], Some(info) if info.deletable);
+                if !deletable {
                     continue;
                 }
                 let e_old = EdgeKey::from_usize(slot);
@@ -2486,10 +2539,14 @@ mod tests {
         let (f0_wrapper, _, _, _) = two_quads_shared_edge(&mut mesh_wrapper);
         let expected = mesh_wrapper.extrude_region(&[f0_wrapper]);
 
+        // The wrapper names the face's edges (§3.1): the geom entry with the
+        // face's closure must agree with it field for field.
         let mut mesh_entry = LoopMesh::new();
         let (f0_entry, _, _, _) = two_quads_shared_edge(&mut mesh_entry);
+        let own_edges = mesh_entry.face_edge_keys(f0_entry);
         let got = mesh_entry.extrude_region_geom(&ExtrudeRegionParams {
             faces: &[f0_entry],
+            edges: &own_edges,
             ..Default::default()
         });
 
@@ -2502,24 +2559,23 @@ mod tests {
         assert_eq!(mesh_snapshot(&mesh_entry), mesh_snapshot(&mesh_wrapper));
         mesh_entry.validate_topology();
 
-        // Naming the face's own edges sends the call down the mixed routing,
-        // which hands them back to the region pass: the faces-only shortcut
-        // must agree with it.
-        let mut mesh_routed = LoopMesh::new();
-        let (f0_routed, _, _, _) = two_quads_shared_edge(&mut mesh_routed);
-        let own_edges = mesh_routed.face_edge_keys(f0_routed);
-        let routed = mesh_routed.extrude_region_geom(&ExtrudeRegionParams {
-            faces: &[f0_routed],
-            edges: &own_edges,
+        // The faces-only entry tests no edge, so f0's surround never sets
+        // `any_external`: f0 is kept beside a fresh cap, where the wrapper
+        // re-anchors it.
+        let mut mesh_faces_only = LoopMesh::new();
+        let (f0_faces_only, _, _, _) = two_quads_shared_edge(&mut mesh_faces_only);
+        let faces_only = mesh_faces_only.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[f0_faces_only],
             ..Default::default()
         });
-        assert_eq!(routed.vert_map, expected.vert_map);
-        assert_eq!(routed.edge_map, expected.edge_map);
-        assert_eq!(routed.side_edges, expected.side_edges);
-        assert_eq!(routed.wall_faces, expected.wall_faces);
-        assert_eq!(routed.cap_faces, expected.cap_faces);
-        assert!(routed.wire_edges.is_empty());
-        assert_eq!(mesh_snapshot(&mesh_routed), mesh_snapshot(&mesh_wrapper));
+        mesh_faces_only.validate_topology();
+        assert!(expected.cap_faces.is_empty());
+        assert_eq!(faces_only.cap_faces.len(), 1);
+        assert_eq!(mesh_faces_only.face_count(), mesh_wrapper.face_count() + 1);
+        assert_ne!(
+            mesh_snapshot(&mesh_faces_only),
+            mesh_snapshot(&mesh_wrapper)
+        );
     }
 
     fn is_rotation_of(cycle: &[VertexKey], reference: &[VertexKey]) -> bool {
@@ -2991,8 +3047,10 @@ mod tests {
         let cap = corner_of_two_ortho_walls(&mut mesh);
         let cap_verts = mesh.face_vert_keys(cap);
         let shared_corner = cap_verts[0];
+        let cap_edges = mesh.face_edge_keys(cap);
         let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
             faces: &[cap],
+            edges: &cap_edges,
             use_dissolve_ortho_edges: true,
             ..Default::default()
         });
@@ -3033,8 +3091,10 @@ mod tests {
         let run = |use_dissolve_ortho_edges: bool| {
             let mut mesh = LoopMesh::new();
             let cap = corner_of_two_ortho_walls(&mut mesh);
+            let cap_edges = mesh.face_edge_keys(cap);
             let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
                 faces: &[cap],
+                edges: &cap_edges,
                 use_dissolve_ortho_edges,
                 ..Default::default()
             });
@@ -3661,5 +3721,270 @@ mod tests {
         assert_eq!(result.vert_map.len(), 3, "v1, v2 and v3 survive");
         assert_eq!(result.geom_out.verts.len(), 5, "4 face duplicates + w's");
         assert_eq!(result.wall_faces.len(), 2);
+    }
+
+    // ---- parity#extrude-region-faces-only-geom witnesses: only the edges named
+    //      in `geom` enter the delete decision (EXTRUDE.md §3.1, §3.2). ----
+
+    // The cube's top and the side face sharing its first edge, with that edge.
+    fn cube_top_and_front(mesh: &mut LoopMesh) -> (FaceKey, FaceKey, EdgeKey) {
+        let top = cube_top_face(mesh);
+        let shared = mesh.face_edge_keys(top)[0];
+        let front = mesh
+            .edge_face_keys(shared)
+            .into_iter()
+            .find(|&f| f != top)
+            .expect("the top's edge has a side face");
+        (top, front, shared)
+    }
+
+    #[test]
+    fn extrude_region_geom_faces_only_cube_top_keeps_and_flips_original() {
+        // §3.1: no edge is named, so none is tested and `any_external` stays
+        // false: the top is kept and flipped beside its cap (§3.2.1, §6.1).
+        let mut mesh = LoopMesh::new();
+        let top = cube_top_face(&mut mesh);
+        let input_cycle = mesh.face_vert_keys(top);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[top],
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        // 6 cube faces (top kept) + 4 walls + 1 cap.
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (12, 20, 11)
+        );
+        assert_eq!(result.cap_faces.len(), 1);
+        assert_eq!(result.wall_faces.len(), 4);
+        assert_eq!(result.geom_out.faces, result.cap_faces);
+        let (cycle, normal) = kept_face_orientation(&mesh, top, &input_cycle);
+        assert_eq!(cycle, Some(false), "the kept top is reversed");
+        assert!(normal.z < -0.9, "flipped top faces -Z: {normal:?}");
+    }
+
+    #[test]
+    fn extrude_region_geom_faces_only_cube_top_skip_input_flip_keeps_winding() {
+        let mut mesh = LoopMesh::new();
+        let top = cube_top_face(&mut mesh);
+        let input_cycle = mesh.face_vert_keys(top);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[top],
+            skip_input_flip: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (12, 20, 11)
+        );
+        assert_eq!(result.cap_faces.len(), 1);
+        let (cycle, normal) = kept_face_orientation(&mesh, top, &input_cycle);
+        assert_eq!(cycle, Some(true), "the kept top keeps its cycle");
+        assert!(normal.z > 0.9, "kept top still faces +Z: {normal:?}");
+    }
+
+    #[test]
+    fn extrude_region_geom_partially_named_interior_edge_survives_as_wire() {
+        // Top and front with their six perimeter edges named. Each has a side
+        // face, so the delete pass runs; the unnamed shared edge is never
+        // tested, so it outlives both faces as a wire edge with its verts (§6).
+        let run = |name_shared: bool| {
+            let mut mesh = LoopMesh::new();
+            let (top, front, shared) = cube_top_and_front(&mut mesh);
+            let mut edges: Vec<EdgeKey> = Vec::new();
+            for face in [top, front] {
+                for e in mesh.face_edge_keys(face) {
+                    if (e != shared || name_shared) && !edges.contains(&e) {
+                        edges.push(e);
+                    }
+                }
+            }
+            assert_eq!(edges.len(), 6 + usize::from(name_shared));
+            let shared_verts = mesh.edge_vertices(shared);
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[top, front],
+                edges: &edges,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+
+            assert!(result.cap_faces.is_empty(), "both originals are deleted");
+            assert_eq!(result.wall_faces.len(), 6);
+            // A killed edge's key may be reissued to a vertical, so look the
+            // shared edge up by its endpoints, which survive either way.
+            for v in shared_verts {
+                assert!(mesh.vertices.try_get(v).is_some());
+            }
+            let [shared_a, shared_b] = shared_verts;
+            let shared_live = mesh.query_edge_exists(shared_a, shared_b) == Some(shared);
+            if shared_live {
+                assert!(mesh.edge_face_keys(shared).is_empty(), "left as a wire");
+            }
+            (
+                (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+                shared_live,
+            )
+        };
+
+        assert_eq!(run(false), ((14, 25, 12), true));
+        assert_eq!(run(true), ((14, 24, 12), false));
+    }
+
+    // Two quads sharing nothing: face 0 on x in [0, 1], face 1 on x in [2, 3].
+    fn two_disjoint_quads(mesh: &mut LoopMesh) -> (FaceKey, FaceKey) {
+        let face0 = unit_quad(mesh);
+        let face1 = create_face_from_verts(
+            mesh,
+            &[
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(3.0, 0.0, 0.0),
+                Vec3::new(3.0, 1.0, 0.0),
+                Vec3::new(2.0, 1.0, 0.0),
+            ],
+        );
+        (face0, face1)
+    }
+
+    #[test]
+    fn extrude_region_geom_named_edge_off_input_sets_any_external() {
+        // §3.2: a named edge on no input face that has a face sees a face
+        // outside the input, so the delete pass runs and face 0 goes, though
+        // its own closure is surround-free. Without it face 0 is kept.
+        let run = |name_extra: bool| {
+            let mut mesh = LoopMesh::new();
+            let (face0, face1) = two_disjoint_quads(&mut mesh);
+            let mut edges = mesh.face_edge_keys(face0);
+            if name_extra {
+                edges.push(mesh.face_edge_keys(face1)[0]);
+            }
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[face0],
+                edges: &edges,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+            (
+                (mesh.vertex_count(), mesh.face_count()),
+                result.cap_faces.len(),
+                result.wall_faces.len(),
+            )
+        };
+
+        // Face 0 re-anchored as the cap, face 1, 4 region walls, 1 edge wall.
+        assert_eq!(run(true), ((14, 7), 0, 5));
+        // Kept face 0, face 1, the cap and 4 walls.
+        assert_eq!(run(false), ((12, 7), 1, 4));
+    }
+
+    // A 4x4 quad grid on the unit lattice. Returns the vert grid, row-major,
+    // and the centre 2x2 patch's faces.
+    fn grid_with_centre_patch(mesh: &mut LoopMesh) -> (Vec<VertexKey>, Vec<FaceKey>) {
+        let mut verts: Vec<VertexKey> = Vec::new();
+        for row in 0..5 {
+            for col in 0..5 {
+                verts.push(mesh.create_vertex(Vec3::new(col as f32, row as f32, 0.0)));
+            }
+        }
+        let mut patch: Vec<FaceKey> = Vec::new();
+        for row in 0..4 {
+            for col in 0..4 {
+                let corner = row * 5 + col;
+                let face = mesh.face_create_verts(
+                    &[
+                        verts[corner],
+                        verts[corner + 1],
+                        verts[corner + 6],
+                        verts[corner + 5],
+                    ],
+                    FaceCreateFlags::NONE,
+                );
+                if (1..3).contains(&row) && (1..3).contains(&col) {
+                    patch.push(face);
+                }
+            }
+        }
+        (verts, patch)
+    }
+
+    #[test]
+    fn extrude_region_geom_unnamed_spoke_keeps_centre_vert() {
+        // The centre 2x2 patch with every edge named but one spoke at the
+        // centre. The perimeter's surround runs the delete pass; the three
+        // named spokes go, the unnamed one stays as a wire, and the centre
+        // vert survives on it (§3.2 vert test, §6).
+        let run = |name_every_spoke: bool| {
+            let mut mesh = LoopMesh::new();
+            let (verts, patch) = grid_with_centre_patch(&mut mesh);
+            let centre = verts[12];
+            let kept_spoke = mesh
+                .query_edge_exists(centre, verts[13])
+                .expect("centre spoke");
+            let mut edges: Vec<EdgeKey> = Vec::new();
+            for &face in &patch {
+                for e in mesh.face_edge_keys(face) {
+                    if (e != kept_spoke || name_every_spoke) && !edges.contains(&e) {
+                        edges.push(e);
+                    }
+                }
+            }
+            assert_eq!(edges.len(), 11 + usize::from(name_every_spoke));
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &patch,
+                edges: &edges,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+
+            assert!(result.cap_faces.is_empty(), "the patch is deleted");
+            assert_eq!(result.wall_faces.len(), 8);
+            let centre_live = mesh.vertices.try_get(centre).is_some()
+                && mesh.query_edge_exists(centre, verts[13]) == Some(kept_spoke);
+            if centre_live {
+                assert_eq!(mesh.vert_edge_keys(centre), vec![kept_spoke]);
+                assert!(mesh.edge_face_keys(kept_spoke).is_empty(), "left as a wire");
+                assert!(result.vert_map.iter().any(|&(o, _)| o == centre));
+            } else {
+                assert!(!result.vert_map.iter().any(|&(o, _)| o == centre));
+            }
+            (
+                (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+                centre_live,
+            )
+        };
+
+        assert_eq!(run(false), ((34, 57, 24), true));
+        assert_eq!(run(true), ((33, 56, 24), false));
+    }
+
+    #[test]
+    fn extrude_region_geom_faces_only_lfold_dissolve_ortho_is_noop() {
+        // §7.5 on the faces-only entry: no edge is tested, so the cap is kept
+        // and flipped. Its surround edges still carry it, and its
+        // mesh-boundary edges carry only the cap, parallel to the lift, so no
+        // wall passes the gate and the flag changes nothing.
+        let run = |use_dissolve_ortho_edges: bool| {
+            let mut mesh = LoopMesh::new();
+            let cap = corner_of_two_ortho_walls(&mut mesh);
+            mesh.calc_face_normals();
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[cap],
+                use_dissolve_ortho_edges,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+            assert_eq!(result.cap_faces.len(), 1, "the cap is kept");
+            assert_eq!(result.wall_faces.len(), 4);
+            assert_eq!(result.side_edges.len(), 4);
+            assert_eq!(
+                (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+                (11, 17, 8)
+            );
+            mesh_snapshot(&mesh)
+        };
+
+        assert_eq!(run(true), run(false));
     }
 }

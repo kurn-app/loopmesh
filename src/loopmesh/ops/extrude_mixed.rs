@@ -27,7 +27,8 @@ pub struct ExtrudeMixedResult {
     /// Newly-created wall quad faces from the face pass and the edge-only pass.
     pub wall_faces: Vec<FaceKey>,
     /// Duplicate cap faces, populated whenever the region pass keeps its
-    /// originals (`use_keep_orig`, or a surround-free input, §3.2.1).
+    /// originals: `use_keep_orig`, or no named edge with a face outside the
+    /// input (§3.1, §3.2.1).
     pub cap_faces: Vec<FaceKey>,
     /// Fresh wire edges joining each isolated input vert to its duplicate
     /// (§3.5). Empty when the input named no isolated verts.
@@ -88,6 +89,17 @@ impl ExtrudeMixedResult {
     }
 }
 
+/// Which edges the region pass's delete decision tests (EXTRUDE.md §3.1).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DeleteDecisionEdges<'a> {
+    /// Every edge of a named face, as if `geom` named each face's edges: the
+    /// faces-only wrappers' form, which needs no edge list.
+    FaceClosure,
+    /// Only these edges of `geom`. One on no input face that has a face
+    /// makes the delete pass run, with `use_keep_orig` clear (§3.2).
+    Named(&'a [EdgeKey]),
+}
+
 /// The whole slot set of region extrude (EXTRUDE.md §1) for
 /// [`LoopMesh::extrude_region_geom`], bar the selection-history bookkeeping.
 ///
@@ -96,11 +108,18 @@ impl ExtrudeMixedResult {
 /// combination is accepted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExtrudeRegionParams<'a> {
-    /// Faces of `geom`. Routed to the region pass, which also owns each
-    /// face's edges and verts (§2).
+    /// Faces of `geom`. Routed to the region pass, which duplicates and walls
+    /// each face with its edges and verts (§2, §3.4). Naming a face does not
+    /// name its edges: only `edges` enter the delete decision (§3.1), so with
+    /// faces alone nothing is deleted and the kept originals are flipped
+    /// (§6.1).
     pub faces: &'a [FaceKey],
-    /// Edges of `geom`. An edge on a named face is owned by the region pass;
-    /// any other gets its own wall from the edge-only pass (§8.3, §10).
+    /// Edges of `geom`, the only edges the delete decision tests (§3.1,
+    /// §3.2). One on a named face is owned by the region pass: it is deleted
+    /// when every face on it is input, at least two, and the delete pass runs.
+    /// Any other gets its own wall from the edge-only pass (§8.3, §10), and,
+    /// if it has a face, makes the delete pass run with `use_keep_orig`
+    /// clear.
     pub edges: &'a [EdgeKey],
     /// Verts of `geom`. A vert on no named face and no routed edge is linked
     /// to its duplicate by a wire edge (§3.5); any other is already covered.
@@ -111,7 +130,9 @@ pub struct ExtrudeRegionParams<'a> {
     /// each endpoint left with no edge; its duplicate stays (§8.3). An
     /// interior region edge is a no-op (§8.9).
     pub edges_exclude: &'a [EdgeKey],
-    /// Keep the original faces beside a fresh duplicate cap (§3.2, §6).
+    /// Keep the original faces beside a fresh duplicate cap (§3.2, §6). They
+    /// are kept anyway when no named edge has a face outside the input
+    /// (§3.2.1).
     pub use_keep_orig: bool,
     /// Reverse every wall's winding (§4.2, §5).
     pub use_normal_flip: bool,
@@ -141,15 +162,47 @@ impl LoopMesh {
     /// the region pass, `use_normal_flip` and `edges_exclude` on both wall
     /// passes, and `use_dissolve_ortho_edges` on every wall built (§7).
     ///
+    /// The geom is taken as given (§3.1): each named face is duplicated and
+    /// walled with all its edges and verts, but only the edges in
+    /// `params.edges` enter the delete decision. An interior edge that is not
+    /// named survives the delete pass as a wire edge (§6). A faces-only call
+    /// tests no edge, so it deletes nothing and keeps the originals, flipped
+    /// unless `skip_input_flip` is set, whatever `use_keep_orig` says. The
+    /// faces-only wrappers ([`extrude_region`](Self::extrude_region) and its
+    /// siblings) instead give the result of naming each face's edges too.
+    ///
     /// A call naming no edges and no verts runs the region pass alone, without
-    /// building the routing tables; its result then has no wire edges and
-    /// equals the faces-only wrappers' [`ExtrudeResult`] field for field.
+    /// building the routing tables; its result then has no wire edges.
     pub fn extrude_region_geom(&mut self, params: &ExtrudeRegionParams<'_>) -> ExtrudeMixedResult {
-        let mut out = if params.edges.is_empty() && params.verts.is_empty() {
-            ExtrudeMixedResult::from_region(self.extrude_region_impl(params))
+        let out = if params.edges.is_empty() && params.verts.is_empty() {
+            ExtrudeMixedResult::from_region(
+                self.extrude_region_impl(params, DeleteDecisionEdges::Named(&[])),
+            )
         } else {
             self.extrude_region_routed(params)
         };
+        self.extrude_region_dissolve_ortho_step(params, out)
+    }
+
+    /// The faces-only wrappers' entry: `params.faces` with each face's edges
+    /// taken as named, without building that list.
+    pub(super) fn extrude_region_faces_closure(
+        &mut self,
+        params: &ExtrudeRegionParams<'_>,
+    ) -> ExtrudeResult {
+        debug_assert!(params.edges.is_empty() && params.verts.is_empty());
+        let out = ExtrudeMixedResult::from_region(
+            self.extrude_region_impl(params, DeleteDecisionEdges::FaceClosure),
+        );
+        self.extrude_region_dissolve_ortho_step(params, out)
+            .into_region_result()
+    }
+
+    fn extrude_region_dissolve_ortho_step(
+        &mut self,
+        params: &ExtrudeRegionParams<'_>,
+        mut out: ExtrudeMixedResult,
+    ) -> ExtrudeMixedResult {
         if params.use_dissolve_ortho_edges {
             self.dissolve_ortho_walls(&out.geom_out.faces, &out);
             out.retain_live(self);
@@ -161,16 +214,22 @@ impl LoopMesh {
     /// routing each element by its kind (EXTRUDE.md §1, §2).
     ///
     /// The geom slot of region extrude accepts all three element kinds at once.
-    /// Per §2.1 a named face *implies* its edges and verts are part of the
-    /// input, and per §3.1 the closure is applied before routing. The
-    /// consequence — and the load-bearing de-duplication rule of §2/§8.5 — is
-    /// that an edge already on a selected face's boundary is **not** processed
-    /// a second time as a free edge: it is owned by the face/region pass, which
+    /// A named face is duplicated and walled with its edges and verts (§3.4),
+    /// so an edge already on a selected face's boundary is **not** processed a
+    /// second time as a free edge: it is owned by the face/region pass, which
     /// classifies it as a boundary or interior edge there. Likewise a vert
     /// already covered by an input face or input edge is **not** routed to the
     /// per-vertex pass.
     ///
-    /// Routing after that closure:
+    /// Only the edges in `edges` enter the delete decision (§3.1): naming a
+    /// face does not name its edges. With faces alone nothing is deleted and
+    /// the originals are kept and flipped (§6.1); an interior edge left
+    /// unnamed survives as a wire edge when the delete pass runs (§6); and a
+    /// named edge on no input face that has a face makes the delete pass run
+    /// with `use_keep_orig` clear (§3.2). See [`extrude_region_geom`](Self::extrude_region_geom).
+    ///
+    /// Routing, with each named face owning the edges and verts it is
+    /// duplicated with (§3.4):
     ///
     /// - **Faces** → the region pass (as in
     ///   [`extrude_region_exclude`](Self::extrude_region_exclude)), which lifts the selected patch, walls its open boundary, and (here)
@@ -206,10 +265,12 @@ impl LoopMesh {
 
     /// [`extrude_region_mixed`](Self::extrude_region_mixed) with
     /// `edges_exclude`, `use_keep_orig` and `use_normal_flip` (EXTRUDE.md §4.6
-    /// / §8.3). The flags apply to the face/region pass exactly as in
+    /// / §8.3). The flags apply to the face/region pass as in
     /// [`extrude_region_exclude`](Self::extrude_region_exclude); the edge-only
     /// pass honours `use_normal_flip`, and neither it nor the per-vertex pass
-    /// has an interior to keep.
+    /// has an interior to keep. Unlike that wrapper, only the edges in `edges`
+    /// enter the delete decision (§3.1), as in
+    /// [`extrude_region_mixed`](Self::extrude_region_mixed).
     ///
     /// An edge in `edges_exclude` gets no side wall built between its original
     /// and its duplicate. One with no face when its wall would be built has its
@@ -259,9 +320,9 @@ impl LoopMesh {
         let vert_watermark = self.vertices.key_watermark();
         let edge_watermark = self.edges.key_watermark();
 
-        // §3.1 input closure, used here only to decide routing ownership: an
-        // edge or vert already reachable from a named face is owned by the
-        // region pass and must not be re-extruded by the edge / vert passes.
+        // Routing ownership: the region pass duplicates each named face with its
+        // edges and verts (§3.4), so an edge or vert of a named face is owned
+        // there and must not be re-extruded by the edge / vert passes.
         let mut vert_on_face: Vec<bool> = vec![false; vert_watermark];
         let mut edge_on_face: Vec<bool> = vec![false; edge_watermark];
         for &f in faces {
@@ -337,10 +398,13 @@ impl LoopMesh {
         let mut ledger = ExtrudeVertDupLedger::new(vert_watermark);
 
         if !faces.is_empty() {
-            let region = self.extrude_region_impl(&ExtrudeRegionParams {
-                edges_exclude: &face_excluded,
-                ..*params
-            });
+            let region = self.extrude_region_impl(
+                &ExtrudeRegionParams {
+                    edges_exclude: &face_excluded,
+                    ..*params
+                },
+                DeleteDecisionEdges::Named(edges),
+            );
             // Seed the ledger from the region result: each duplicated source
             // vert, plus the vertical edge the region lifted at it (if any —
             // an interior region vert has no wall and thus no vertical edge,
