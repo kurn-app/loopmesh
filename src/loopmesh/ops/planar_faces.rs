@@ -5,11 +5,10 @@ use glam::Vec3;
 use crate::loopmesh::math::lerp_one_term;
 use crate::loopmesh::*;
 
-/// Squared distance below which a vertex is considered to have not moved, used
-/// for the per-iteration early-out (PLANAR_FACES.md §5.1 / §5.3). A vertex whose
-/// target is within this band of its current position is left untouched and
-/// triggers no re-marking; an iteration in which every vertex is within the band
-/// breaks the loop.
+/// Squared distance within which a vertex's target counts as on its current
+/// position (PLANAR_FACES.md §5.1 / §5.3). Such a vertex is left untouched (it
+/// still re-marks its faces); an iteration in which every target is within the
+/// band breaks the loop.
 const MOVE_EPSILON_SQ: f32 = 1e-10;
 
 impl LoopMesh {
@@ -17,15 +16,18 @@ impl LoopMesh {
     ///
     /// A **position-only** relaxation (`ΔV = ΔE = ΔF = 0`, no Euler operator):
     /// every element identity, incidence, loop cycle, and customdata byte survives
-    /// unchanged — only the position layer and the cached normals it feeds change.
-    /// The declared `geom.out` slot is never populated, so there is nothing to
-    /// return (§1.1).
+    /// unchanged — only the position layer changes. No stored face or vertex
+    /// normal is written, during the call or on return: every moved element keeps
+    /// the stored normal it had before, and a caller that needs current normals
+    /// refreshes them afterwards. The declared `geom.out` slot is never
+    /// populated, so there is nothing to return (§1.1).
     ///
     /// Each selected **non-triangle** face contributes a point-and-normal plane:
     /// the point is the face's length-weighted median center, **frozen** at the
     /// input geometry and reused every iteration (§3.2 / §4.3); the orientation is
-    /// the face's **live cached normal**, read fresh each pass so the plane pivots
-    /// about the fixed center as the face flattens (§4.1 / §4.3). Triangles are
+    /// the face's **stored normal as the caller left it**, also fixed for the whole
+    /// call, so each face's plane never moves (§4.1 / §4.3). A stale stored normal
+    /// gives a plane that is not the face's geometric one. Triangles are
     /// **skipped on side count** (not planarity): they contribute no plane, their
     /// verts are not registered, and they are never marked (§3.1) — a coplanar
     /// quad, by contrast, stays in the working set and simply does not move.
@@ -33,9 +35,11 @@ impl LoopMesh {
     /// One pass projects every selected face's verts orthogonally onto that face's
     /// plane, folds each projection into the vertex's running **arithmetic mean**
     /// over its incident selected faces (§4.2), then lerps every vertex from its
-    /// **current** position toward that mean by `factor` (§5.1). A moved vertex
-    /// re-marks the non-triangle faces incident to it for the next pass (§5.2). The
-    /// loop breaks the first pass that moves nothing (§5.3). `factor` is not clamped
+    /// **current** position toward that mean by `factor` (§5.1). Every vertex in
+    /// the pass's target map, moved or not, re-marks the non-triangle faces
+    /// incident to it for the next pass (§5.2), so every working face is flattened
+    /// on every pass. The loop breaks the first pass in which every target is
+    /// within epsilon of its vertex's position (§5.3). `factor` is not clamped
     /// to `[0, 1]` — `factor = 0` is a no-op, `factor > 1` overshoots. `iterations
     /// <= 0` and empty input are no-ops (§7).
     ///
@@ -70,10 +74,11 @@ impl LoopMesh {
 
         // The marked set: parallel to `working_faces`, every working face starts
         // marked "to flatten" (§3.1). The flatten phase walks the working faces and
-        // acts only on those currently marked; a moved vertex re-marks the incident
-        // working faces for the next pass (§5.2). Re-marks on faces outside the
-        // working set are inert (the flatten phase never visits them), so we track
-        // marks only on working faces and look them up by `working_index`.
+        // acts only on those currently marked; every vertex in the target map
+        // re-marks its incident working faces for the next pass (§5.2). Re-marks
+        // on faces outside the working set are inert (the flatten phase never
+        // visits them), so we track marks only on working faces and look them up
+        // by `working_index`.
         let mut marked: Vec<bool> = vec![true; working_faces.len()];
 
         let mut targets: HashMap<VertexKey, (Vec3, u32)> = HashMap::new();
@@ -103,75 +108,49 @@ impl LoopMesh {
             }
 
             // §5.1 apply phase — lerp every vertex whose mean target differs from
-            // its current position by more than epsilon, recording that something
-            // moved and re-marking that vertex's incident working faces (§5.2). All
+            // its current position by more than epsilon. `changed` records that a
+            // target was off its position, so `factor = 0` still sets it. All
             // projections above were read before any vertex moved, so the pass is
             // order-independent.
-            let mut moved_verts: smallvec::SmallVec<[VertexKey; 32]> = smallvec::SmallVec::new();
+            let mut changed = false;
             for (&vert, &(target, _)) in &targets {
                 let position = self.vertex_position(vert);
-                if (target - position).length_squared() <= MOVE_EPSILON_SQ {
-                    continue;
+                let off_position = (target - position).length_squared() > MOVE_EPSILON_SQ;
+                if off_position {
+                    self.set_vertex_position(vert, lerp_one_term(position, target, factor));
+                    changed = true;
                 }
-                self.set_vertex_position(vert, lerp_one_term(position, target, factor));
-                moved_verts.push(vert);
+                // §5.2 — re-marking is unconditional: a face whose verts all stayed
+                // put is still flattened next pass, so shared verts keep averaging
+                // every incident face's projection.
+                self.mark_working_faces_of_vertex(vert, &working_index, &mut marked);
             }
 
-            // §5.3 early-out — a pass that moved nothing breaks the loop.
-            if moved_verts.is_empty() {
+            // §5.3 early-out — a pass with every target on its position breaks.
+            if !changed {
                 break;
             }
-
-            // §5.2 re-mark every non-triangle working face incident to a moved
-            // vertex, and refresh the cached normals so the next pass projects
-            // against a normal that tracks the (now flatter) geometry (§4.3).
-            for &vert in &moved_verts {
-                let mut disk = self.disk_edges(vert);
-                while let Some(edge) = disk.next(self) {
-                    let mut radial = self.radial_loops(edge);
-                    while let Some(loop_key) = radial.next(self) {
-                        let face = self.loops.get(loop_key).face;
-                        if let Some(&index) = working_index.get(&face) {
-                            marked[index] = true;
-                        }
-                    }
-                }
-            }
-            self.refresh_planar_normals(&moved_verts);
         }
     }
 
-    /// Recompute the cached face normals on every face incident to a moved vertex,
-    /// then the vertex normals on those faces' verts (PLANAR_FACES.md §1 / §4.3,
-    /// the same scoped refresh `smooth_vert` / `transform` use). Keeps each face's
-    /// cached normal current so the next iteration's plane orientation tracks the
-    /// flattening geometry, and leaves the post-op normals valid.
-    fn refresh_planar_normals(&mut self, verts: &[VertexKey]) {
-        let mut affected_faces: smallvec::SmallVec<[FaceKey; 16]> = smallvec::SmallVec::new();
-        for &vert in verts {
-            let mut disk = self.disk_edges(vert);
-            while let Some(edge) = disk.next(self) {
-                let mut radial = self.radial_loops(edge);
-                while let Some(loop_key) = radial.next(self) {
-                    let face = self.loops.get(loop_key).face;
-                    if !affected_faces.contains(&face) {
-                        affected_faces.push(face);
-                    }
+    /// Mark "to flatten" every working face incident to `vert` (§5.2). Faces
+    /// outside the working set are never visited by the flatten phase, so their
+    /// marks would be inert and are not tracked.
+    fn mark_working_faces_of_vertex(
+        &self,
+        vert: VertexKey,
+        working_index: &HashMap<FaceKey, usize>,
+        marked: &mut [bool],
+    ) {
+        let mut disk = self.disk_edges(vert);
+        while let Some(edge) = disk.next(self) {
+            let mut radial = self.radial_loops(edge);
+            while let Some(loop_key) = radial.next(self) {
+                let face = self.loops.get(loop_key).face;
+                if let Some(&index) = working_index.get(&face) {
+                    marked[index] = true;
                 }
             }
-        }
-
-        let mut affected_verts: smallvec::SmallVec<[VertexKey; 32]> = smallvec::SmallVec::new();
-        for &face in &affected_faces {
-            self.face_calc_normal(face);
-            for vert in self.face_vert_keys(face) {
-                if !affected_verts.contains(&vert) {
-                    affected_verts.push(vert);
-                }
-            }
-        }
-        for &vert in &affected_verts {
-            self.vert_normal_update(vert);
         }
     }
 
@@ -250,41 +229,109 @@ mod tests {
         ngon(mesh, &positions)
     }
 
-    /// §2 / §4: the headline flatten. The lifted apex of a non-planar pentagon
-    /// drops onto the face plane after one `factor = 1` pass, and every vertex
-    /// ends coplanar (zero signed distance to the plane through the frozen center
-    /// with the converged normal).
+    /// §2 / §4: the headline flatten. With the stored normal current at the call,
+    /// one `factor = 1` pass drops every vertex onto the plane through the frozen
+    /// center with that stored normal, so the face ends planar: its normal
+    /// recomputed from the new positions is the stored one, which the call left
+    /// as it was.
     #[test]
     fn flattens_nonplanar_pentagon() {
         let mut mesh = LoopMesh::new();
         let (verts, face) = nonplanar_pentagon(&mut mesh, 0.6);
         let apex_before = mesh.vertex_position(verts[0]);
+        let stored_normal = mesh.face_normal(face);
+        let center = mesh.face_plane_center(face);
 
         mesh.planar_faces(&[face], 10, 1.0);
 
-        // The apex moved (it was the only out-of-plane vertex).
         assert!(
             (mesh.vertex_position(verts[0]) - apex_before).length() > 1e-3,
             "apex should have dropped toward the plane"
         );
+        assert_eq!(mesh.face_normal(face), stored_normal);
 
-        // All verts coplanar: fit a plane through the (recomputed) normal and the
-        // centroid and check every vertex's signed distance is ~0.
-        let normal = mesh.face_normal(face);
+        for &v in &verts {
+            let distance = stored_normal.dot(mesh.vertex_position(v) - center).abs();
+            assert!(
+                distance < 1e-5,
+                "vertex {v:?} should lie on the stored plane (dist {distance})"
+            );
+        }
+
+        // Planarity measured independently of the stored normal: the normal
+        // recomputed from the flattened positions, through their centroid.
+        let recomputed = mesh.face_compute_normal(face);
+        assert!(recomputed.dot(stored_normal) > 1.0 - 1e-5);
         let positions: Vec<Vec3> = verts.iter().map(|&v| mesh.vertex_position(v)).collect();
         let centroid =
             positions.iter().fold(Vec3::ZERO, |acc, &p| acc + p) / positions.len() as f32;
         for p in &positions {
             assert!(
-                normal.dot(*p - centroid).abs() < 1e-3,
-                "vertex {p:?} should lie on the flattened plane (dist {})",
-                normal.dot(*p - centroid).abs()
+                recomputed.dot(*p - centroid).abs() < 1e-5,
+                "vertex {p:?} should lie on the recomputed plane (dist {})",
+                recomputed.dot(*p - centroid).abs()
             );
         }
         assert_eq!(
             (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
             (5, 5, 1)
         );
+        mesh.validate_topology();
+    }
+
+    /// §1.1 / §4.3: the plane normal is the stored one as the caller left it, even
+    /// when stale. The apex is raised after the stored normals were set, so the
+    /// stored face normal no longer matches the corners; each pass pulls every
+    /// vertex toward the plane through the frozen center with that stale normal,
+    /// shrinking its distance by `1 - factor` each pass, and no stored face or
+    /// vertex normal is written.
+    #[test]
+    fn projects_onto_stale_stored_normal() {
+        let mut mesh = LoopMesh::new();
+        let (verts, face) = nonplanar_pentagon(&mut mesh, 0.6);
+        for &v in &verts {
+            mesh.vert_normal_update(v);
+        }
+        let apex = mesh.vertex_position(verts[0]);
+        mesh.set_vertex_position(verts[0], apex + Vec3::new(0.0, 0.0, 0.8));
+
+        let stale_face_normal = mesh.face_normal(face);
+        let stale_vertex_normals: Vec<Vec3> =
+            verts.iter().map(|&v| mesh.vertex_normal(v)).collect();
+        let geometric_normal = mesh.face_compute_normal(face);
+        assert!(
+            stale_face_normal.dot(geometric_normal) < 0.99,
+            "fixture must leave the stored normal stale"
+        );
+        let center = mesh.face_plane_center(face);
+        let signed_distance =
+            |mesh: &LoopMesh, v: VertexKey| stale_face_normal.dot(mesh.vertex_position(v) - center);
+        let distances_before: Vec<f32> = verts.iter().map(|&v| signed_distance(&mesh, v)).collect();
+        assert!(
+            distances_before.iter().any(|d| d.abs() > 0.1),
+            "fixture must start well off the stale plane"
+        );
+
+        // With `factor < 1` a refreshed normal would pivot the plane after the
+        // first pass; against the fixed stale plane each pass instead scales every
+        // vertex's signed distance by exactly `1 - factor`.
+        let factor = 0.5;
+        let passes = 4;
+        mesh.planar_faces(&[face], passes, factor);
+
+        let scale = (1.0 - factor).powi(passes);
+        for (index, &v) in verts.iter().enumerate() {
+            let expected = distances_before[index] * scale;
+            let distance = signed_distance(&mesh, v);
+            assert!(
+                (distance - expected).abs() < 1e-5,
+                "vertex {v:?}: distance to the stale plane {distance}, expected {expected}"
+            );
+        }
+        assert_eq!(mesh.face_normal(face), stale_face_normal);
+        let vertex_normals_after: Vec<Vec3> =
+            verts.iter().map(|&v| mesh.vertex_normal(v)).collect();
+        assert_eq!(vertex_normals_after, stale_vertex_normals);
         mesh.validate_topology();
     }
 
@@ -333,16 +380,17 @@ mod tests {
         mesh.validate_topology();
     }
 
-    /// §4.2 / §6: connected-patch convergence. Two quads share an edge; each quad
-    /// is an individually non-planar saddle, so the shared-edge verts belong to
-    /// two non-planar faces and are pulled toward the mean of their two
-    /// projections. Over several iterations with a mid `factor` the patch relaxes
-    /// — every quad ends (near) planar.
+    /// §4.2 / §4.3 / §6: connected-patch convergence. Two quads share an edge:
+    /// the left one is a non-planar saddle, the right one is planar but tilted
+    /// against it. Each face's plane is fixed for the call (frozen center, stored
+    /// normal), so the shared-edge verts, pulled toward the mean of a projection
+    /// onto each plane, creep toward the line where the two planes meet. That is
+    /// slow at this dihedral angle, hence the many passes; the patch relaxes and
+    /// no stored normal changes.
     #[test]
     fn converges_twisted_quad_pair() {
         let mut mesh = LoopMesh::new();
         // Two quads sharing the edge (b, c). Left quad a-b-c-d, right quad b-e-f-c.
-        // Twist each quad into a saddle so it is individually non-planar.
         let twist = 0.4;
         let a = mesh.create_vertex(Vec3::new(-2.0, -1.0, twist));
         let b = mesh.create_vertex(Vec3::new(0.0, -1.0, -twist));
@@ -363,9 +411,10 @@ mod tests {
         let right = make_quad(&mut mesh, [b, e, f, c]);
 
         // Planarity measure: max abs signed distance of each face's corners to the
-        // plane through its centroid with its current normal.
+        // plane through their centroid, with the normal recomputed from the
+        // current positions (the stored normal stays at its input value).
         let planarity = |mesh: &LoopMesh, face: FaceKey| -> f32 {
-            let normal = mesh.face_normal(face);
+            let normal = mesh.face_compute_normal(face);
             let positions: Vec<Vec3> = mesh
                 .face_vert_keys(face)
                 .iter()
@@ -381,13 +430,18 @@ mod tests {
 
         let before = planarity(&mesh, left).max(planarity(&mesh, right));
         assert!(before > 0.1, "fixture must start non-planar");
+        let stored_normals = [mesh.face_normal(left), mesh.face_normal(right)];
 
-        mesh.planar_faces(&[left, right], 40, 0.5);
+        mesh.planar_faces(&[left, right], 200, 0.5);
 
         let after = planarity(&mesh, left).max(planarity(&mesh, right));
         assert!(
             after < before * 0.1,
             "patch should have relaxed: before {before}, after {after}"
+        );
+        assert_eq!(
+            [mesh.face_normal(left), mesh.face_normal(right)],
+            stored_normals
         );
         assert_eq!(
             (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
