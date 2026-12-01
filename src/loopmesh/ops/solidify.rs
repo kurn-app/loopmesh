@@ -53,6 +53,7 @@ impl LoopMesh {
                 side_edges: Vec::new(),
                 wall_faces: Vec::new(),
                 cap_faces: Vec::new(),
+                geom_out: ExtrudeGeomOut::default(),
             };
         }
 

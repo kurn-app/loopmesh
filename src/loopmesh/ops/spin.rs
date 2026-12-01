@@ -422,6 +422,10 @@ impl LoopMesh {
                 side_edges: vresult.wire_edges.clone(),
                 wall_faces: Vec::new(),
                 cap_faces: Vec::new(),
+                geom_out: ExtrudeGeomOut {
+                    verts: vresult.vert_map.iter().map(|&(_, dup)| dup).collect(),
+                    ..Default::default()
+                },
             };
             // §6.4 — the new leading ring is the duplicate verts ONLY. The wire
             // edge is part of the polyline, not the leading edge: a vert

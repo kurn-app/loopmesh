@@ -483,18 +483,44 @@ where
     }
 }
 
+/// The `geom.out` slot of a region extrude (EXTRUDE.md §1, §12): the lifted
+/// duplicate and nothing else.
+///
+/// Holds every duplicated vert and edge, interior ones included, and every cap.
+/// The walls, their vertical edges and the wire edges joining isolated verts to
+/// their duplicates are never members, and neither is any original.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExtrudeGeomOut {
+    /// Every duplicated vert, including interior ones and the duplicates of
+    /// named loose edges' endpoints and of named loose verts.
+    pub verts: Vec<VertexKey>,
+    /// Every duplicated edge, including the interior edges between caps and
+    /// the duplicates of named loose edges.
+    pub edges: Vec<EdgeKey>,
+    /// The caps. When the delete pass runs these are the input faces
+    /// themselves, re-anchored onto the duplicates; otherwise they are the
+    /// fresh duplicates listed in `cap_faces`.
+    pub faces: Vec<FaceKey>,
+}
+
 /// Output of [`LoopMesh::extrude_region`]. The maps name every duplicated
 /// element so callers can displace the new vertices, recompute normals on
 /// the wall faces, etc.
+///
+/// No list names a dead element. A map leaves out a pair whose original was
+/// killed (an interior original the delete pass removes, or an edge or vert the
+/// ortho dissolve removes), and `wall_faces` / `side_edges` leave out what the
+/// dissolve absorbed or collapsed.
 #[derive(Debug)]
 pub struct ExtrudeResult {
     /// `(source_vertex, duplicate)` for every vertex referenced by any face
-    /// in the selection. The duplicate carries a copy of the source's
-    /// customdata.
+    /// in the selection whose source survives. The duplicate carries a copy of
+    /// the source's customdata.
     pub vert_map: Vec<(VertexKey, VertexKey)>,
     /// `(source_edge, duplicate)` for every edge referenced by any face in
-    /// the selection. The duplicate spans the corresponding duplicate
-    /// vertices and carries a copy of the source's customdata.
+    /// the selection whose source survives. The duplicate spans the
+    /// corresponding duplicate vertices and carries a copy of the source's
+    /// customdata.
     pub edge_map: Vec<(EdgeKey, EdgeKey)>,
     /// Newly-created "vertical" edges connecting each source vertex to its
     /// duplicate. One per source vertex (lazy creation; shared across all
@@ -512,6 +538,12 @@ pub struct ExtrudeResult {
     /// original. Empty when the delete path runs, where the original face is
     /// re-anchored to *become* the cap and so is not new geometry.
     pub cap_faces: Vec<FaceKey>,
+    /// The `geom.out` slot (EXTRUDE.md §12), filled by region extrude.
+    /// Standalone edge-only extrude fills it by the same rules as a routed
+    /// edge in a region extrude (its duplicate verts and edges) until §10
+    /// states an output contract of its own. The guide does not yet specify
+    /// discrete extrude's output, so discrete extrude leaves it empty for now.
+    pub geom_out: ExtrudeGeomOut,
 }
 
 /// Cross-pass record of which source vertices have already been duplicated by

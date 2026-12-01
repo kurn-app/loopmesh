@@ -7,6 +7,10 @@ use crate::loopmesh::*;
 /// union of the three per-kind sub-operator results: the region/face pass, the
 /// edge-only pass for genuinely loose input edges, and the per-vertex pass for
 /// isolated input verts.
+///
+/// As with [`ExtrudeResult`], no list names a dead element: a map leaves out a
+/// pair whose original the delete pass or the §7 dissolve killed, and the
+/// dissolve's joined walls and collapsed verticals leave their lists.
 #[derive(Debug, Default)]
 pub struct ExtrudeMixedResult {
     /// `(source, duplicate)` for every duplicated vertex, across all routed
@@ -28,6 +32,10 @@ pub struct ExtrudeMixedResult {
     /// Fresh wire edges joining each isolated input vert to its duplicate
     /// (§3.5). Empty when the input named no isolated verts.
     pub wire_edges: Vec<EdgeKey>,
+    /// The `geom.out` slot (EXTRUDE.md §12): every duplicate across the routed
+    /// kinds, interior ones included, plus the caps. Walls, vertical edges and
+    /// `wire_edges` are not members.
+    pub geom_out: ExtrudeGeomOut,
 }
 
 impl ExtrudeMixedResult {
@@ -39,7 +47,30 @@ impl ExtrudeMixedResult {
             wall_faces: region.wall_faces,
             cap_faces: region.cap_faces,
             wire_edges: Vec::new(),
+            geom_out: region.geom_out,
         }
+    }
+
+    /// Drop every element the §7 dissolve killed from every list. The joins
+    /// and collapses kill walls, original edges and verts, and may reap or weld
+    /// further faces and edges on the side; the dissolve creates nothing, so a
+    /// dead key cannot yet have been reissued and liveness alone finds them all.
+    /// A map loses the pair whose original died.
+    fn retain_live(&mut self, mesh: &LoopMesh) {
+        let vert_live = |v: &VertexKey| mesh.vertices.try_get(*v).is_some();
+        let edge_live = |e: &EdgeKey| mesh.edges.try_get(*e).is_some();
+        let face_live = |f: &FaceKey| mesh.faces.try_get(*f).is_some();
+        self.vert_map
+            .retain(|(original, duplicate)| vert_live(original) && vert_live(duplicate));
+        self.edge_map
+            .retain(|(original, duplicate)| edge_live(original) && edge_live(duplicate));
+        self.side_edges.retain(edge_live);
+        self.wire_edges.retain(edge_live);
+        self.wall_faces.retain(face_live);
+        self.cap_faces.retain(face_live);
+        self.geom_out.verts.retain(vert_live);
+        self.geom_out.edges.retain(edge_live);
+        self.geom_out.faces.retain(face_live);
     }
 
     /// The faces-only view, for wrappers that name no edges or verts and so
@@ -52,6 +83,7 @@ impl ExtrudeMixedResult {
             side_edges: self.side_edges,
             wall_faces: self.wall_faces,
             cap_faces: self.cap_faces,
+            geom_out: self.geom_out,
         }
     }
 }
@@ -116,20 +148,14 @@ impl LoopMesh {
     /// building the routing tables; its result then has no wire edges and
     /// equals the faces-only wrappers' [`ExtrudeResult`] field for field.
     pub fn extrude_region_geom(&mut self, params: &ExtrudeRegionParams<'_>) -> ExtrudeMixedResult {
-        let out = if params.edges.is_empty() && params.verts.is_empty() {
+        let mut out = if params.edges.is_empty() && params.verts.is_empty() {
             ExtrudeMixedResult::from_region(self.extrude_region_impl(params))
         } else {
             self.extrude_region_routed(params)
         };
         if params.use_dissolve_ortho_edges {
-            // Kept originals come back with their duplicate caps listed; the
-            // delete path re-anchors each input face into its own cap.
-            let caps = if out.cap_faces.is_empty() {
-                params.faces
-            } else {
-                out.cap_faces.as_slice()
-            };
-            self.dissolve_ortho_walls(caps, &out);
+            self.dissolve_ortho_walls(&out.geom_out.faces, &out);
+            out.retain_live(self);
         }
         out
     }
@@ -338,6 +364,7 @@ impl LoopMesh {
             out.side_edges.extend(region.side_edges);
             out.wall_faces.extend(region.wall_faces);
             out.cap_faces.extend(region.cap_faces);
+            out.geom_out = region.geom_out;
         }
 
         // The edge-only pass needs no `use_normal_from_adjacent`: its cue is
@@ -367,10 +394,18 @@ impl LoopMesh {
             out.side_edges.extend(edge_res.side_edges);
             out.wall_faces.extend(edge_res.wall_faces);
             out.cap_faces.extend(edge_res.cap_faces);
+            // The pass lists only the duplicates it minted, so a shared corner
+            // stays in the region pass's share of `geom_out`.
+            out.geom_out.verts.extend(edge_res.geom_out.verts);
+            out.geom_out.edges.extend(edge_res.geom_out.edges);
         }
 
         if !routed_verts.is_empty() {
             let vert_res = self.extrude_vert_indiv(&routed_verts);
+            // §8.7: the duplicate joins `geom_out`, the wire to it does not.
+            out.geom_out
+                .verts
+                .extend(vert_res.vert_map.iter().map(|&(_, duplicate)| duplicate));
             out.vert_map.extend(vert_res.vert_map);
             out.wire_edges.extend(vert_res.wire_edges);
         }

@@ -207,7 +207,8 @@ impl LoopMesh {
     /// face, then collapses the boundary verts the absorption strands as
     /// edge-pair vertices. `result` is the merged output of every routed pass,
     /// so walls the edge-only pass built are gated too (§7.2: every
-    /// boundary-map entry).
+    /// boundary-map entry). It kills elements `result` lists but creates
+    /// none, so the caller can drop the dead ones by liveness alone.
     pub(super) fn dissolve_ortho_walls(&mut self, caps: &[FaceKey], result: &ExtrudeMixedResult) {
         // §7.1: average normal of the lifted cap set (the duplicate faces). In
         // the delete path the caps are the re-anchored original faces; with the
@@ -409,6 +410,8 @@ impl LoopMesh {
         // meshes.
         let mut vert_in_region: Vec<bool> = vec![false; vert_watermark];
         let mut edge_in_region: Vec<bool> = vec![false; edge_watermark];
+        let mut region_vert_count = 0usize;
+        let mut region_edge_count = 0usize;
         // §4.6 wall suppression: edges named here keep their original/duplicate
         // pair but get no wall face. Slab-index keyed to match the region flags.
         let mut edge_excluded: Vec<bool> = vec![false; edge_watermark];
@@ -425,6 +428,8 @@ impl LoopMesh {
                 loops.push(l);
                 let v = self.loops.get(l).vertex;
                 let e = self.loops.get(l).edge;
+                region_vert_count += usize::from(!vert_in_region[v.as_usize()]);
+                region_edge_count += usize::from(!edge_in_region[e.as_usize()]);
                 vert_in_region[v.as_usize()] = true;
                 edge_in_region[e.as_usize()] = true;
             }
@@ -808,14 +813,32 @@ impl LoopMesh {
         // Build the output maps in dense-index order. A deleted interior
         // original (its key now freed) is dropped from the maps: the map pairs
         // a *surviving* original with its duplicate, and the duplicate still
-        // supports the lifted region.
+        // supports the lifted region. `geom_out` keeps every duplicate, interior
+        // ones included (§12).
+        let mut geom_out = ExtrudeGeomOut {
+            verts: Vec::with_capacity(region_vert_count),
+            edges: Vec::with_capacity(region_edge_count),
+            faces: if keep_originals {
+                cap_faces.clone()
+            } else {
+                faces.to_vec()
+            },
+        };
         for slot in 0..vert_watermark {
-            if vert_in_region[slot] && !vert_deleted[slot] {
+            if !vert_in_region[slot] {
+                continue;
+            }
+            geom_out.verts.push(vert_to_dup[slot]);
+            if !vert_deleted[slot] {
                 vert_map_out.push((VertexKey::from_usize(slot), vert_to_dup[slot]));
             }
         }
         for slot in 0..edge_watermark {
-            if edge_in_region[slot] && !edge_deleted[slot] {
+            if !edge_in_region[slot] {
+                continue;
+            }
+            geom_out.edges.push(edge_to_dup[slot]);
+            if !edge_deleted[slot] {
                 edge_map_out.push((EdgeKey::from_usize(slot), edge_to_dup[slot]));
             }
         }
@@ -836,6 +859,7 @@ impl LoopMesh {
             side_edges: side_edges_out,
             wall_faces,
             cap_faces,
+            geom_out,
         }
     }
 }
@@ -2175,12 +2199,16 @@ mod tests {
         let result = mesh.extrude_region_ex_dissolve_ortho(&[centre], false, true);
 
         // The centre face still has four boundary edges, so four walls were
-        // built; two of them sat on perpendicular surrounds and were dissolved.
+        // built; two of them sat on perpendicular surrounds and were dissolved,
+        // and the result lists only the two that survive.
         assert_eq!(
             result.wall_faces.len(),
-            4,
-            "four walls built before dissolve"
+            2,
+            "the two joined walls leave the result"
         );
+        for &wall in &result.wall_faces {
+            assert!(mesh.faces.try_get(wall).is_some());
+        }
 
         // Dissolve absorbs the two side walls into the two neighbour faces and
         // collapses the stranded boundary verts: strictly fewer faces than the
@@ -2881,7 +2909,27 @@ mod tests {
                 use_dissolve_ortho_edges,
                 ..Default::default()
             });
-            assert_eq!(result.wall_faces.len(), 1);
+            // A joined wall leaves the result, and so do the foot edge and the
+            // two collapsed foot verts with their verticals.
+            let expected_lists = if use_dissolve_ortho_edges {
+                (0, 0, 0, 0)
+            } else {
+                (1, 1, 2, 2)
+            };
+            assert_eq!(
+                (
+                    result.wall_faces.len(),
+                    result.edge_map.len(),
+                    result.vert_map.len(),
+                    result.side_edges.len()
+                ),
+                expected_lists
+            );
+            assert_eq!(
+                (result.geom_out.verts.len(), result.geom_out.edges.len()),
+                (2, 1),
+                "the dissolve kills no duplicate"
+            );
             assert!(result.cap_faces.is_empty());
             mesh.validate_topology();
             (mesh.vertex_count(), mesh.edge_count(), mesh.face_count())
@@ -2905,44 +2953,8 @@ mod tests {
         // get walls, each rim wall's lone face is a cup side perpendicular to
         // the floor-dominated average normal, so all four join and every rim
         // vert collapses: 12 verts / 10 faces against 16 / 14 with it off.
-        let build_cup = |mesh: &mut LoopMesh| -> Vec<FaceKey> {
-            let f0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
-            let f1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
-            let f2 = mesh.create_vertex(Vec3::new(1.0, 1.0, 0.0));
-            let f3 = mesh.create_vertex(Vec3::new(0.0, 1.0, 0.0));
-            let t0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 1.0));
-            let t1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 1.0));
-            let t2 = mesh.create_vertex(Vec3::new(1.0, 1.0, 1.0));
-            let t3 = mesh.create_vertex(Vec3::new(0.0, 1.0, 1.0));
-            let e_f01 = mesh.create_edge([f0, f1], EdgeCreateFlags::NONE);
-            let e_f12 = mesh.create_edge([f1, f2], EdgeCreateFlags::NONE);
-            let e_f23 = mesh.create_edge([f2, f3], EdgeCreateFlags::NONE);
-            let e_f30 = mesh.create_edge([f3, f0], EdgeCreateFlags::NONE);
-            let mut faces = vec![mesh.face_create(
-                &[f0, f1, f2, f3],
-                &[e_f01, e_f12, e_f23, e_f30],
-                FaceCreateFlags::NONE,
-            )];
-            for (a, b, ta, tb, shared) in [
-                (f0, f1, t0, t1, e_f01),
-                (f1, f2, t1, t2, e_f12),
-                (f2, f3, t2, t3, e_f23),
-                (f3, f0, t3, t0, e_f30),
-            ] {
-                let e_a_ta = mesh.create_edge([a, ta], EdgeCreateFlags::NO_DUPLICATE);
-                let e_ta_tb = mesh.create_edge([ta, tb], EdgeCreateFlags::NO_DUPLICATE);
-                let e_tb_b = mesh.create_edge([tb, b], EdgeCreateFlags::NO_DUPLICATE);
-                faces.push(mesh.face_create(
-                    &[a, ta, tb, b],
-                    &[e_a_ta, e_ta_tb, e_tb_b, shared],
-                    FaceCreateFlags::NONE,
-                ));
-            }
-            faces
-        };
-
         let mut mesh_off = LoopMesh::new();
-        let cup_off = build_cup(&mut mesh_off);
+        let cup_off = open_box_cup(&mut mesh_off);
         mesh_off.extrude_region_geom(&ExtrudeRegionParams {
             faces: &cup_off,
             use_keep_orig: true,
@@ -2952,7 +2964,7 @@ mod tests {
         assert_eq!(mesh_off.face_count(), 14);
 
         let mut mesh_on = LoopMesh::new();
-        let cup_on = build_cup(&mut mesh_on);
+        let cup_on = open_box_cup(&mut mesh_on);
         mesh_on.extrude_region_geom(&ExtrudeRegionParams {
             faces: &cup_on,
             use_keep_orig: true,
@@ -2962,5 +2974,468 @@ mod tests {
         assert_eq!(mesh_on.vertex_count(), 12);
         assert_eq!(mesh_on.face_count(), 10);
         mesh_on.validate_topology();
+    }
+
+    // A floor quad (normal +Z) ringed by four standing walls, open at the top.
+    // Returns the floor followed by the four walls.
+    fn open_box_cup(mesh: &mut LoopMesh) -> Vec<FaceKey> {
+        let f0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
+        let f1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
+        let f2 = mesh.create_vertex(Vec3::new(1.0, 1.0, 0.0));
+        let f3 = mesh.create_vertex(Vec3::new(0.0, 1.0, 0.0));
+        let t0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 1.0));
+        let t1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 1.0));
+        let t2 = mesh.create_vertex(Vec3::new(1.0, 1.0, 1.0));
+        let t3 = mesh.create_vertex(Vec3::new(0.0, 1.0, 1.0));
+        let e_f01 = mesh.create_edge([f0, f1], EdgeCreateFlags::NONE);
+        let e_f12 = mesh.create_edge([f1, f2], EdgeCreateFlags::NONE);
+        let e_f23 = mesh.create_edge([f2, f3], EdgeCreateFlags::NONE);
+        let e_f30 = mesh.create_edge([f3, f0], EdgeCreateFlags::NONE);
+        let mut faces = vec![mesh.face_create(
+            &[f0, f1, f2, f3],
+            &[e_f01, e_f12, e_f23, e_f30],
+            FaceCreateFlags::NONE,
+        )];
+        for (a, b, ta, tb, shared) in [
+            (f0, f1, t0, t1, e_f01),
+            (f1, f2, t1, t2, e_f12),
+            (f2, f3, t2, t3, e_f23),
+            (f3, f0, t3, t0, e_f30),
+        ] {
+            let e_a_ta = mesh.create_edge([a, ta], EdgeCreateFlags::NO_DUPLICATE);
+            let e_ta_tb = mesh.create_edge([ta, tb], EdgeCreateFlags::NO_DUPLICATE);
+            let e_tb_b = mesh.create_edge([tb, b], EdgeCreateFlags::NO_DUPLICATE);
+            faces.push(mesh.face_create(
+                &[a, ta, tb, b],
+                &[e_a_ta, e_ta_tb, e_tb_b, shared],
+                FaceCreateFlags::NONE,
+            ));
+        }
+        faces
+    }
+
+    // Every list of an extrude result, whichever result type carried it.
+    struct ResultLists<'a> {
+        vert_map: &'a [(VertexKey, VertexKey)],
+        edge_map: &'a [(EdgeKey, EdgeKey)],
+        side_edges: &'a [EdgeKey],
+        wall_faces: &'a [FaceKey],
+        cap_faces: &'a [FaceKey],
+        wire_edges: &'a [EdgeKey],
+        geom_out: &'a ExtrudeGeomOut,
+    }
+
+    impl<'a> From<&'a ExtrudeMixedResult> for ResultLists<'a> {
+        fn from(result: &'a ExtrudeMixedResult) -> Self {
+            Self {
+                vert_map: &result.vert_map,
+                edge_map: &result.edge_map,
+                side_edges: &result.side_edges,
+                wall_faces: &result.wall_faces,
+                cap_faces: &result.cap_faces,
+                wire_edges: &result.wire_edges,
+                geom_out: &result.geom_out,
+            }
+        }
+    }
+
+    impl<'a> From<&'a ExtrudeResult> for ResultLists<'a> {
+        fn from(result: &'a ExtrudeResult) -> Self {
+            Self {
+                vert_map: &result.vert_map,
+                edge_map: &result.edge_map,
+                side_edges: &result.side_edges,
+                wall_faces: &result.wall_faces,
+                cap_faces: &result.cap_faces,
+                wire_edges: &[],
+                geom_out: &result.geom_out,
+            }
+        }
+    }
+
+    // DoD clause 2 of the geom.out unit: every key of every list is live and in
+    // its role. `caps` are the faces the slot must list; `loose_edges` and
+    // `loose_verts` are the named loose elements whose duplicates join it.
+    fn assert_keys_live_in_role<'a>(
+        mesh: &LoopMesh,
+        result: impl Into<ResultLists<'a>>,
+        caps: &[FaceKey],
+        loose_edges: &[EdgeKey],
+        loose_verts: &[VertexKey],
+    ) {
+        let lists: ResultLists<'a> = result.into();
+        let slot = lists.geom_out;
+        let vert_live = |v: VertexKey| mesh.vertices.try_get(v).is_some();
+        let edge_live = |e: EdgeKey| mesh.edges.try_get(e).is_some();
+        let face_live = |f: FaceKey| mesh.faces.try_get(f).is_some();
+
+        for &(original, duplicate) in lists.vert_map {
+            assert!(vert_live(original), "vert_map original {original} is dead");
+            assert!(
+                vert_live(duplicate),
+                "vert_map duplicate {duplicate} is dead"
+            );
+            assert_eq!(
+                mesh.vertex_position(original),
+                mesh.vertex_position(duplicate),
+                "vert_map pairs coincide"
+            );
+        }
+        for &(original, duplicate) in lists.edge_map {
+            assert!(edge_live(original), "edge_map original {original} is dead");
+            assert!(
+                edge_live(duplicate),
+                "edge_map duplicate {duplicate} is dead"
+            );
+        }
+        for &e in lists.side_edges.iter().chain(lists.wire_edges) {
+            assert!(edge_live(e), "side or wire edge {e} is dead");
+        }
+        for &f in lists.wall_faces.iter().chain(lists.cap_faces) {
+            assert!(face_live(f), "wall or cap face {f} is dead");
+        }
+        for &v in &slot.verts {
+            assert!(vert_live(v), "slot vert {v} is dead");
+        }
+        for &e in &slot.edges {
+            assert!(edge_live(e), "slot edge {e} is dead");
+        }
+        for &f in &slot.faces {
+            assert!(face_live(f), "slot face {f} is dead");
+        }
+
+        let slot_verts: HashSet<VertexKey> = slot.verts.iter().copied().collect();
+        let slot_edges: HashSet<EdgeKey> = slot.edges.iter().copied().collect();
+        let slot_faces: HashSet<FaceKey> = slot.faces.iter().copied().collect();
+        assert_eq!(slot_verts.len(), slot.verts.len(), "slot verts repeat");
+        assert_eq!(slot_edges.len(), slot.edges.len(), "slot edges repeat");
+        assert_eq!(slot_faces.len(), slot.faces.len(), "slot faces repeat");
+
+        // The slot faces are the caps.
+        assert_eq!(slot_faces, caps.iter().copied().collect::<HashSet<_>>());
+
+        // The slot verts are exactly the caps' verts, the named loose edges'
+        // duplicate endpoints and the named loose verts' duplicates.
+        let mut expected_verts: HashSet<VertexKey> = HashSet::new();
+        let mut cap_edges: HashSet<EdgeKey> = HashSet::new();
+        for &cap in caps {
+            expected_verts.extend(mesh.face_vert_keys(cap));
+            cap_edges.extend(mesh.face_edge_keys(cap));
+        }
+        for &(original, duplicate) in lists.edge_map {
+            if loose_edges.contains(&original) {
+                expected_verts.extend(mesh.edge_vertices(duplicate));
+            }
+        }
+        for &(original, duplicate) in lists.vert_map {
+            if loose_verts.contains(&original) {
+                expected_verts.insert(duplicate);
+            }
+        }
+        assert_eq!(slot_verts, expected_verts, "slot verts in their role");
+
+        for &e in &slot.edges {
+            for v in mesh.edge_vertices(e) {
+                assert!(
+                    slot_verts.contains(&v),
+                    "slot edge {e} leaves the slot at {v}"
+                );
+            }
+        }
+        for e in &cap_edges {
+            assert!(slot_edges.contains(e), "cap edge {e} missing from the slot");
+        }
+
+        for &(original, duplicate) in lists.vert_map {
+            assert!(
+                slot_verts.contains(&duplicate),
+                "vert duplicate {duplicate} not in slot"
+            );
+            assert!(
+                !slot_verts.contains(&original),
+                "original {original} listed in slot"
+            );
+        }
+        for &(original, duplicate) in lists.edge_map {
+            assert!(
+                slot_edges.contains(&duplicate),
+                "edge duplicate {duplicate} not in slot"
+            );
+            assert!(
+                !slot_edges.contains(&original),
+                "original {original} listed in slot"
+            );
+        }
+
+        for &wall in lists.wall_faces {
+            assert!(!slot_faces.contains(&wall), "wall {wall} listed in slot");
+        }
+        for &e in lists.side_edges {
+            assert!(!slot_edges.contains(&e), "vertical {e} listed in slot");
+            let in_slot = mesh
+                .edge_vertices(e)
+                .iter()
+                .filter(|v| slot_verts.contains(v))
+                .count();
+            assert_eq!(
+                in_slot, 1,
+                "vertical {e} joins an original to its duplicate"
+            );
+        }
+        for &e in lists.wire_edges {
+            assert!(
+                !slot_edges.contains(&e),
+                "isolated-vert wire {e} listed in slot"
+            );
+        }
+    }
+
+    #[test]
+    fn extrude_region_geom_out_lfold_dissolve_keys_live_in_role() {
+        // EXTRUDE.md §7.3–§7.4 on the L-fold: both surround walls join (their
+        // cap edges c0–c1 and c3–c0 die) and c0 collapses up its vertical. The
+        // result lists none of them; the slot is the four duplicates, four
+        // duplicate edges and the re-anchored cap.
+        let mut mesh = LoopMesh::new();
+        let cap = corner_of_two_ortho_walls(&mut mesh);
+        let cap_verts = mesh.face_vert_keys(cap);
+        let shared_corner = cap_verts[0];
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[cap],
+            use_dissolve_ortho_edges: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        assert_eq!(
+            (result.geom_out.verts.len(), result.geom_out.edges.len()),
+            (4, 4)
+        );
+        assert_eq!(result.geom_out.faces, vec![cap]);
+        assert_eq!(
+            result.vert_map.len(),
+            3,
+            "the collapsed corner c0 is dropped"
+        );
+        assert!(!result.vert_map.iter().any(|&(v, _)| v == shared_corner));
+        assert_eq!(
+            result.edge_map.len(),
+            2,
+            "the two joined cap edges are dropped"
+        );
+        assert_eq!(
+            result.wall_faces.len(),
+            2,
+            "the two joined walls are dropped"
+        );
+        assert_eq!(
+            result.side_edges.len(),
+            3,
+            "c0's collapsed vertical is dropped"
+        );
+        assert_keys_live_in_role(&mesh, &result, &[cap], &[], &[]);
+    }
+
+    #[test]
+    fn extrude_region_geom_out_lfold_same_with_and_without_dissolve() {
+        // §7.3–§7.4 kill originals, walls and verticals only, never a duplicate.
+        let run = |use_dissolve_ortho_edges: bool| {
+            let mut mesh = LoopMesh::new();
+            let cap = corner_of_two_ortho_walls(&mut mesh);
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[cap],
+                use_dissolve_ortho_edges,
+                ..Default::default()
+            });
+            assert_keys_live_in_role(&mesh, &result, &[cap], &[], &[]);
+            let positions: HashSet<[u32; 3]> = result
+                .geom_out
+                .verts
+                .iter()
+                .map(|&v| pos_key(mesh.vertex_position(v)))
+                .collect();
+            let slot = result.geom_out;
+            (
+                slot.verts.into_iter().collect::<HashSet<_>>(),
+                slot.edges.into_iter().collect::<HashSet<_>>(),
+                slot.faces,
+                positions,
+            )
+        };
+        let (verts_off, edges_off, faces_off, positions_off) = run(false);
+        let (verts_on, edges_on, faces_on, positions_on) = run(true);
+        assert_eq!(verts_off.len(), 4);
+        assert_eq!(verts_on, verts_off);
+        assert_eq!(edges_on, edges_off);
+        assert_eq!(faces_on, faces_off);
+        assert_eq!(positions_on, positions_off);
+    }
+
+    #[test]
+    fn extrude_region_geom_out_open_box_cup_keep_orig_dissolve_keys_live_in_role() {
+        // §7.5: all four rim walls join into the kept cup walls and every rim
+        // vert collapses. The maps lose the rim verts and rim edges, the walls
+        // and verticals are all gone, and the slot keeps every duplicate.
+        let mut mesh = LoopMesh::new();
+        let cup = open_box_cup(&mut mesh);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &cup,
+            use_keep_orig: true,
+            use_dissolve_ortho_edges: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert_eq!(mesh.vertex_count(), 12);
+        assert_eq!(mesh.face_count(), 10);
+
+        assert_eq!(result.cap_faces.len(), 5);
+        assert_eq!(
+            (
+                result.geom_out.verts.len(),
+                result.geom_out.edges.len(),
+                result.geom_out.faces.len()
+            ),
+            (8, 12, 5)
+        );
+        assert_eq!(result.vert_map.len(), 4, "the four rim verts are dropped");
+        assert_eq!(result.edge_map.len(), 8, "the four rim edges are dropped");
+        assert!(result.wall_faces.is_empty(), "every rim wall joined");
+        assert!(result.side_edges.is_empty(), "every rim vertical collapsed");
+        let caps = result.cap_faces.clone();
+        assert_keys_live_in_role(&mesh, &result, &caps, &[], &[]);
+    }
+
+    #[test]
+    fn extrude_region_geom_out_two_adjacent_cube_faces_has_fifteen_members() {
+        // EXTRUDE.md §12: 6 duplicate verts, 7 duplicate edges (the seventh the
+        // interior edge between the caps) and the 2 re-anchored caps.
+        let mut mesh = LoopMesh::new();
+        let top = cube_top_face(&mut mesh);
+        let (neighbour, shared_edge) = mesh
+            .face_edge_keys(top)
+            .into_iter()
+            .find_map(|e| {
+                mesh.edge_face_keys(e)
+                    .into_iter()
+                    .find(|&f| f != top)
+                    .map(|f| (f, e))
+            })
+            .expect("top face has a neighbour");
+        let [shared_a, shared_b] = mesh.edge_vertices(shared_edge);
+
+        let result = mesh.extrude_region(&[top, neighbour]);
+        mesh.validate_topology();
+
+        let slot = &result.geom_out;
+        assert_eq!(
+            (slot.verts.len(), slot.edges.len(), slot.faces.len()),
+            (6, 7, 2)
+        );
+        let dup_of = |v: VertexKey| {
+            result
+                .vert_map
+                .iter()
+                .find(|&&(original, _)| original == v)
+                .map(|&(_, duplicate)| duplicate)
+                .expect("shared-edge endpoint is a boundary vert")
+        };
+        let interior_duplicate = mesh
+            .query_edge_exists(dup_of(shared_a), dup_of(shared_b))
+            .expect("the interior edge's duplicate joins the two caps");
+        assert!(slot.edges.contains(&interior_duplicate));
+        assert!(!result
+            .edge_map
+            .iter()
+            .any(|&(original, _)| original == shared_edge));
+        assert_keys_live_in_role(&mesh, &result, &[top, neighbour], &[], &[]);
+    }
+
+    #[test]
+    fn extrude_region_geom_out_mixed_geom_holds_loose_duplicates() {
+        // Face 0 of the strip with its closure, a disjoint wire edge and a loose
+        // vert: 4 + 2 + 1 verts, 4 + 1 edges and face 0 re-anchored as the cap.
+        let mut mesh = LoopMesh::new();
+        let (f0, _, _, _) = two_quads_shared_edge(&mut mesh);
+        let wire_a = mesh.create_vertex(Vec3::new(4.0, 0.0, 0.0));
+        let wire_b = mesh.create_vertex(Vec3::new(5.0, 0.0, 0.0));
+        let wire = mesh.create_edge([wire_a, wire_b], EdgeCreateFlags::NONE);
+        let loose = mesh.create_vertex(Vec3::new(7.0, 7.0, 0.0));
+        let mut edges = mesh.face_edge_keys(f0);
+        edges.push(wire);
+        let mut verts = mesh.face_vert_keys(f0);
+        verts.extend([wire_a, wire_b, loose]);
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[f0],
+            edges: &edges,
+            verts: &verts,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        let slot = &result.geom_out;
+        assert_eq!(
+            (slot.verts.len(), slot.edges.len(), slot.faces.len()),
+            (7, 5, 1)
+        );
+        assert_eq!(result.wire_edges.len(), 1);
+        assert_keys_live_in_role(&mesh, &result, &[f0], &[wire], &[loose]);
+    }
+
+    #[test]
+    fn extrude_region_geom_out_cube_u_dissolve_keys_live_in_role() {
+        // Top, +X and bottom of a cube with their closure. The caps' normals sum
+        // to +X, so the walls on the ±Y sides are orthogonal and gated; each ±Y
+        // face is the surround of three of them, so later joins into a grown
+        // surround may be declined and the collapses may reap or weld. Whatever
+        // the kernel decides, every listed key must be live and in its role.
+        let mut mesh = LoopMesh::new();
+        mesh_add_cube(&mut mesh);
+        mesh.all_indices_ensure();
+        mesh.calc_face_normals();
+        let face_facing = |mesh: &LoopMesh, axis: Vec3| {
+            mesh.face_keys()
+                .into_iter()
+                .find(|&f| mesh.face_normal(f).dot(axis) > 0.9)
+                .expect("cube has a face on each axis")
+        };
+        let caps = [
+            face_facing(&mesh, Vec3::Z),
+            face_facing(&mesh, Vec3::X),
+            face_facing(&mesh, -Vec3::Z),
+        ];
+        let mut edges: Vec<EdgeKey> = Vec::new();
+        let mut verts: Vec<VertexKey> = Vec::new();
+        for &cap in &caps {
+            for e in mesh.face_edge_keys(cap) {
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+            }
+            for v in mesh.face_vert_keys(cap) {
+                if !verts.contains(&v) {
+                    verts.push(v);
+                }
+            }
+        }
+
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &caps,
+            edges: &edges,
+            verts: &verts,
+            use_dissolve_ortho_edges: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+
+        assert_eq!(
+            (
+                result.geom_out.verts.len(),
+                result.geom_out.edges.len(),
+                result.geom_out.faces.len()
+            ),
+            (8, 10, 3)
+        );
+        assert_keys_live_in_role(&mesh, &result, &caps, &[], &[]);
     }
 }

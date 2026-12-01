@@ -164,6 +164,8 @@ impl LoopMesh {
         //               one. ----
         let mut vert_to_dup: Vec<VertexKey> =
             vec![VertexKey::from_usize(usize::MAX); vert_watermark];
+        // A duplicate reused from another pass is in that pass's `geom_out`.
+        let mut vert_dup_minted: Vec<bool> = vec![false; vert_watermark];
         for slot in 0..vert_watermark {
             if !vert_in_input[slot] {
                 continue;
@@ -175,6 +177,7 @@ impl LoopMesh {
                     let dup = self.create_vertex(self.vertex_position(v_old));
                     self.vertex_attribs.copy_into(dup.as_usize(), slot);
                     ledger.record_dup(v_old, dup);
+                    vert_dup_minted[slot] = true;
                     dup
                 }
             };
@@ -327,17 +330,22 @@ impl LoopMesh {
             wall_faces.push(wall);
         }
 
-        // Build the output maps in dense-index order.
+        // Build the output maps and `geom_out` in dense-index order.
+        let mut geom_out = ExtrudeGeomOut::default();
         let mut vert_map_out: Vec<(VertexKey, VertexKey)> = Vec::new();
         for slot in 0..vert_watermark {
             if vert_in_input[slot] && !vert_dup_killed[slot] {
                 vert_map_out.push((VertexKey::from_usize(slot), vert_to_dup[slot]));
+                if vert_dup_minted[slot] {
+                    geom_out.verts.push(vert_to_dup[slot]);
+                }
             }
         }
         let mut edge_map_out: Vec<(EdgeKey, EdgeKey)> = Vec::new();
         for slot in 0..edge_watermark {
             if edge_in_input[slot] && !edge_dup_killed[slot] {
                 edge_map_out.push((EdgeKey::from_usize(slot), edge_to_dup[slot]));
+                geom_out.edges.push(edge_to_dup[slot]);
             }
         }
         ExtrudeResult {
@@ -346,6 +354,7 @@ impl LoopMesh {
             side_edges: side_edges_out,
             wall_faces,
             cap_faces: Vec::new(),
+            geom_out,
         }
     }
 }
