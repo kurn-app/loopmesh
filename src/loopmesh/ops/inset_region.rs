@@ -150,6 +150,10 @@ impl LoopMesh {
     ///    `(v0_old, v1_old, v1_new, v0_new)` with edges `(e_old, side_v1,
     ///    e_new, side_v0)`. Side edges between matched tagged/untagged
     ///    endpoints are cached so adjacent walls share them.
+    ///
+    /// Reads the stored face and vertex normals as they are, so the caller must
+    /// have refreshed them (e.g. `mesh_normals_update`): a freshly built mesh
+    /// stores zero normals.
     pub fn inset_region(
         &mut self,
         faces: &[FaceKey],
@@ -254,9 +258,8 @@ impl LoopMesh {
             return InsetRegionResult::default();
         }
 
-        // Phase 2: snapshot face normals (the tangent calculation needs them),
-        // then seam-separate every seam edge.
-        self.calc_face_normals();
+        // Phase 2: tangents from the stored face normals, then seam-separate
+        // every seam edge.
         for i in 0..split_edges.len() {
             let s = &split_edges[i];
             let face = s.face;
@@ -634,9 +637,9 @@ impl LoopMesh {
             // the inset face's normal makes each wall contribute the same
             // per-face shell term as its source inset face instead of a
             // near-tangent term the §8.2.3 guard would clamp to 1. The inset
-            // face's stored normal at this point is its pre-offset value
-            // (computed in phase two, never recomputed by the offset solver or
-            // phase four), which is the value §6.1 intends the wall to inherit.
+            // face's stored normal at this point is the one the caller left
+            // (never recomputed by the offset solver or phase four), which is
+            // the value §6.1 intends the wall to inherit.
             let inset_face_normal = self.face_normal(s.face);
             self.faces.get_mut(face).normal = inset_face_normal;
 
@@ -1676,6 +1679,7 @@ mod tests {
         let faces = make_grid_3x3_faces(&mut mesh);
         let centre = faces[4];
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -1706,6 +1710,7 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let faces = make_grid_3x3_faces(&mut mesh);
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[faces[4]],
             InsetRegionParams {
@@ -1753,6 +1758,7 @@ mod tests {
         let e0 = mesh.edge_count();
         let f0 = mesh.face_count();
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[face],
             InsetRegionParams {
@@ -1775,6 +1781,7 @@ mod tests {
 
         // Two adjacent centre-row faces. Their shared edge is interior to
         // the selection (radial-2, both tagged) and must not be a seam.
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[faces[3], faces[4]],
             InsetRegionParams {
@@ -1854,6 +1861,7 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let (faces, _c, far) = make_rail_fan(&mut mesh);
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &faces,
             InsetRegionParams {
@@ -1884,6 +1892,7 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let (faces, _c, far) = make_rail_fan(&mut mesh);
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &faces,
             InsetRegionParams {
@@ -1912,6 +1921,7 @@ mod tests {
         // produce the same result as the default bisector path.
         let mut rail = LoopMesh::new();
         let rail_faces = make_grid_3x3_faces(&mut rail);
+        rail.calc_face_normals();
         rail.inset_region(
             &[rail_faces[4]],
             InsetRegionParams {
@@ -1923,6 +1933,7 @@ mod tests {
 
         let mut plain = LoopMesh::new();
         let plain_faces = make_grid_3x3_faces(&mut plain);
+        plain.calc_face_normals();
         plain.inset_region(
             &[plain_faces[4]],
             InsetRegionParams {
@@ -2020,6 +2031,7 @@ mod tests {
         let proj_corners: Vec<Vec2> = orig_pos.iter().map(|&p| projection.project(p)).collect();
         let corner_uvs: Vec<[f32; 2]> = orig_pos.iter().map(|&p| [p.x * p.y, p.x * p.x]).collect();
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2076,6 +2088,7 @@ mod tests {
             neigh_orig.push(uv_val);
         }
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2118,6 +2131,7 @@ mod tests {
         let projection = PlaneProjection::from_normal(Vec3::Z);
         let proj_corners: Vec<Vec2> = orig_pos.iter().map(|&p| projection.project(p)).collect();
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2172,6 +2186,7 @@ mod tests {
         };
         set_uv_from_pos(&mut mesh, uv);
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2272,6 +2287,7 @@ mod tests {
         };
         let centre_idx = face_keys.iter().position(|&f| f == centre).unwrap() as i32;
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2333,6 +2349,7 @@ mod tests {
             acc
         };
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2420,6 +2437,7 @@ mod tests {
             }
         }
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &l_region,
             InsetRegionParams {
@@ -2509,6 +2527,7 @@ mod tests {
             }
         }
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2562,6 +2581,7 @@ mod tests {
                 .set_vec2(uv, l.as_usize(), [p.x, p.y]);
         }
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2647,6 +2667,7 @@ mod tests {
             }
         }
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2717,6 +2738,7 @@ mod tests {
             }
         }
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -2807,6 +2829,7 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let faces = make_one_seam_two_quads(&mut mesh);
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &faces,
             InsetRegionParams {
@@ -2854,6 +2877,7 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let faces = make_one_seam_two_quads(&mut mesh);
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &faces,
             InsetRegionParams {
@@ -3153,6 +3177,7 @@ mod tests {
         let before = mesh.vertex_position(centre);
 
         let depth = 0.37_f32;
+        mesh.calc_face_normals();
         mesh.inset_region(
             &block,
             InsetRegionParams {
@@ -3190,6 +3215,7 @@ mod tests {
         let before = mesh.vertex_position(centre);
 
         let depth = 0.4_f32;
+        mesh.calc_face_normals();
         mesh.inset_region(
             &block,
             InsetRegionParams {
@@ -3227,6 +3253,7 @@ mod tests {
         let faces = make_grid_3x3_faces(&mut mesh);
         let centre = faces[4];
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &[centre],
             InsetRegionParams {
@@ -3257,6 +3284,7 @@ mod tests {
         mesh.set_vertex_normal(centre, Vec3::ZERO);
         let before = mesh.vertex_position(centre);
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &block,
             InsetRegionParams {
@@ -3312,6 +3340,7 @@ mod tests {
 
         let mut even_on = LoopMesh::new();
         let (on_faces, _r0, _r1) = make_folded_strip(&mut even_on, tilt);
+        even_on.calc_face_normals();
         even_on.inset_region(
             &on_faces,
             InsetRegionParams {
@@ -3326,6 +3355,7 @@ mod tests {
 
         let mut even_off = LoopMesh::new();
         let (off_faces, _r0b, _r1b) = make_folded_strip(&mut even_off, tilt);
+        even_off.calc_face_normals();
         even_off.inset_region(
             &off_faces,
             InsetRegionParams {
@@ -3366,7 +3396,7 @@ mod tests {
 
         // Capture the two tagged inset faces' stored normals as they stand
         // entering the wall-building phase — i.e. the pre-offset normals the
-        // operator computes in phase two and never recomputes. They are the
+        // operator reads in phase two and never recomputes. They are the
         // values §6.1 says each wall must inherit.
         mesh.calc_face_normals();
         let tagged_normals: Vec<Vec3> = tagged_faces.iter().map(|&f| mesh.face_normal(f)).collect();
@@ -3443,6 +3473,7 @@ mod tests {
         let tilt = 35.0_f32.to_radians();
         let mut mesh = LoopMesh::new();
         let (tagged_faces, _r0, _r1) = make_folded_strip(&mut mesh, tilt);
+        mesh.calc_face_normals();
 
         // The copied normal is a body-level value (`BMESH.md` §11.3): read it
         // from inside an outer operator, then check the refresh on return.
@@ -3669,6 +3700,7 @@ mod tests {
             let p = mesh.vertex_position(mesh.loop_vertex(l));
             mesh.loop_attribs_mut().set_vec2(uv, l.as_usize(), uv_fn(p));
         }
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -3761,6 +3793,7 @@ mod tests {
             let p = mesh.vertex_position(mesh.loop_vertex(l));
             mesh.loop_attribs_mut().set_vec2(uv, l.as_usize(), uv_fn(p));
         }
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -3850,6 +3883,7 @@ mod tests {
             let p = mesh.vertex_position(mesh.loop_vertex(l));
             mesh.loop_attribs_mut().set_vec2(uv, l.as_usize(), uv_fn(p));
         }
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -3926,6 +3960,7 @@ mod tests {
             mesh.loop_attribs_mut().set_vec2(uv, l.as_usize(), uv_fn(p));
         }
 
+        mesh.calc_face_normals();
         let result = mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -4084,6 +4119,7 @@ mod tests {
             mesh.loop_attribs_mut().set_vec2(uv, l.as_usize(), uv_fn(p));
         }
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -4261,6 +4297,7 @@ mod tests {
                 }
             }
 
+            mesh.calc_face_normals();
             let result = mesh.inset_region(
                 &tagged,
                 InsetRegionParams {
@@ -4460,6 +4497,7 @@ mod tests {
             }
         }
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -4621,6 +4659,7 @@ mod tests {
             mesh.loop_attribs_mut().set_f32(mask, l.as_usize(), value);
         }
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -4668,6 +4707,7 @@ mod tests {
             );
         }
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -4919,6 +4959,7 @@ mod tests {
         }
         let middle_hub_loop = middle_hub_loop.unwrap();
 
+        mesh.calc_face_normals();
         mesh.inset_region(
             &tagged,
             InsetRegionParams {
@@ -4951,5 +4992,45 @@ mod tests {
             "low-valence corner must not propagate the midpoint onto the interior \
              hub loop; got {got:?} merged {merged:?}"
         );
+    }
+
+    /// §4.3 / §8.2.1.1: tangents and depth read stored face normals. Lifting
+    /// a corner of the refreshed grid's centre face without a refresh leaves
+    /// every stored normal at +Z, so every tangent stays horizontal and each
+    /// inset corner rises exactly `depth` above its source corner's height.
+    #[test]
+    fn depth_reads_stale_stored_face_normals() {
+        let mut mesh = LoopMesh::new();
+        let faces = make_grid_3x3_faces(&mut mesh);
+        let centre = faces[4];
+        mesh.calc_face_normals();
+        let corners = mesh.face_vert_keys(centre);
+        let lift = 0.5_f32;
+        let lifted = mesh.vertex_position(corners[0]) + Vec3::Z * lift;
+        mesh.set_vertex_position(corners[0], lifted);
+        let depth = 0.3_f32;
+        mesh.inset_region(
+            &[centre],
+            InsetRegionParams {
+                thickness: 0.1,
+                depth,
+                ..Default::default()
+            },
+        );
+
+        let mut heights: Vec<f32> = mesh
+            .face_vert_keys(centre)
+            .iter()
+            .map(|&v| mesh.vertex_position(v).z)
+            .collect();
+        heights.sort_by(f32::total_cmp);
+        let expected = [depth, depth, depth, lift + depth];
+        for (got, want) in heights.iter().zip(expected) {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "inset corner heights {heights:?}, expected {expected:?} along the stored +Z normals"
+            );
+        }
+        mesh.validate_topology();
     }
 }

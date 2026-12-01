@@ -77,6 +77,10 @@ impl LoopMesh {
     /// the moved inset-side (`near_*`) corners take the post-rebake value
     /// (`use_interpolate` on), or both take the verbatim pre-offset value
     /// (`use_interpolate` off).
+    ///
+    /// Reads the stored face normals as they are, so the caller must have
+    /// refreshed them (e.g. `mesh_normals_update`): a freshly built mesh stores
+    /// zero normals.
     pub fn inset_individual(
         &mut self,
         faces: &[FaceKey],
@@ -93,7 +97,6 @@ impl LoopMesh {
         if faces.is_empty() {
             return InsetIndividualResult::default();
         }
-        self.calc_face_normals();
         let mut wall_faces: Vec<FaceKey> = Vec::new();
         for &f in faces {
             self.inset_one_face(f, &params, &mut wall_faces);
@@ -393,6 +396,7 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
         ];
         let face = create_face_from_verts(&mut mesh, &verts);
+        mesh.calc_face_normals();
         let result = mesh.inset_individual(
             &[face],
             InsetIndividualParams {
@@ -407,8 +411,10 @@ mod tests {
         mesh.validate_topology();
     }
 
-    /// A unit-square quad whose corners carry a UV layer. Returns the registered
-    /// UV layer key and the four perimeter loop keys keyed by vertex.
+    /// A unit-square quad whose corners carry a UV layer, its face normal
+    /// refreshed as a caller leaves it (the operator reads the stored one).
+    /// Returns the registered UV layer key and the four perimeter loop keys
+    /// keyed by vertex.
     fn unit_quad_with_uv(
         mesh: &mut LoopMesh,
         uv_at: impl Fn(Vec3) -> [f32; 2],
@@ -424,6 +430,7 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
         ];
         let face = create_face_from_verts(mesh, &verts);
+        mesh.calc_face_normals();
         let uv = mesh
             .register_loop_attribute(ElementAttributeDesc::numeric(
                 AttributeKey::custom("uv"),
@@ -949,5 +956,52 @@ mod tests {
             any_gradient,
             "a non-affine UV with use_interpolate on must give walls a far->near gradient"
         );
+    }
+
+    /// §4.3 / §10: depth lifts along the face's stored normal. Lifting a corner
+    /// of the refreshed flat quad without a refresh leaves the stored normal at
+    /// +Z, so each inset corner rises straight up from its source corner.
+    #[test]
+    fn depth_reads_stale_stored_face_normal() {
+        let mut mesh = LoopMesh::new();
+        let face = create_face_from_verts(
+            &mut mesh,
+            &[
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+        );
+        mesh.calc_face_normals();
+        let corners = mesh.face_vert_keys(face);
+        mesh.set_vertex_position(corners[2], Vec3::new(1.0, 1.0, 0.5));
+        let corner_positions: Vec<Vec3> =
+            corners.iter().map(|&v| mesh.vertex_position(v)).collect();
+        let depth = 0.3_f32;
+        mesh.inset_individual(
+            &[face],
+            InsetIndividualParams {
+                thickness: 0.0,
+                depth,
+                ..Default::default()
+            },
+        );
+
+        let inset_positions: Vec<Vec3> = mesh
+            .face_vert_keys(face)
+            .iter()
+            .map(|&v| mesh.vertex_position(v))
+            .collect();
+        for corner in corner_positions {
+            let expected = corner + Vec3::Z * depth;
+            assert!(
+                inset_positions
+                    .iter()
+                    .any(|&p| (p - expected).length() < 1e-5),
+                "no inset corner at {expected:?} along the stored +Z normal; got {inset_positions:?}"
+            );
+        }
+        mesh.validate_topology();
     }
 }

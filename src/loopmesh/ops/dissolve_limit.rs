@@ -276,6 +276,10 @@ impl LoopMesh {
     /// Returns the §1 `region.out` analogue: the surviving merge anchors. A
     /// `delimit` value with an undocumented bit set declines via
     /// [`DissolveLimitResult::Unsupported`].
+    ///
+    /// Reads the stored face normals as they are, so the caller must have
+    /// refreshed them (e.g. `mesh_normals_update`): a freshly built mesh stores
+    /// zero normals.
     pub fn dissolve_limit(
         &mut self,
         edges: &[EdgeKey],
@@ -328,11 +332,6 @@ impl LoopMesh {
                 self.edge_op_flag_set(wire_on_entry, edge, WIRE_BIT);
             }
         }
-
-        // Face normals drive the edge-pass cost; refresh them so a freshly
-        // built mesh (whose faces may carry an un-computed normal) scores
-        // correctly. The edge pass refreshes each merged face itself.
-        self.calc_face_normals();
 
         let region_out = self.dissolve_limit_edge_pass(edges, edge_threshold, delimit);
 
@@ -1139,6 +1138,8 @@ mod tests {
     /// `interior_edges[i]` is the vertical edge shared between quad `i` and quad
     /// `i+1` (the edge `b_{i+1} – t_{i+1}`), and `interior_verts` are the
     /// two-per-seam rim verts `b_{i+1}` / `t_{i+1}` that the vert pass collapses.
+    /// Face normals are refreshed, as a caller leaves them: the operator reads
+    /// the stored ones.
     fn build_coplanar_strip(
         mesh: &mut LoopMesh,
         n: usize,
@@ -1167,6 +1168,7 @@ mod tests {
             );
         }
 
+        mesh.calc_face_normals();
         let mut verts: Vec<VertexKey> = bottom.clone();
         verts.extend_from_slice(&top);
 
@@ -1344,6 +1346,7 @@ mod tests {
                 FaceCreateFlags::NONE,
             );
         }
+        mesh.calc_face_normals();
         let flat_seam = mesh.query_edge_exists(b[1], t[1]).unwrap();
         let ridge_seam = mesh.query_edge_exists(b[2], t[2]).unwrap();
 
@@ -1405,6 +1408,7 @@ mod tests {
                 FaceCreateFlags::NONE,
             );
 
+            mesh.calc_face_normals();
             let seam = mesh.query_edge_exists(v[1], v[2]).unwrap();
             let params = DissolveLimitParams {
                 angle_limit,
@@ -1453,6 +1457,7 @@ mod tests {
             FaceCreateFlags::NONE,
         );
 
+        mesh.calc_face_normals();
         let seam = mesh.query_edge_exists(v[1], v[2]).unwrap();
         let params = DissolveLimitParams {
             angle_limit: std::f32::consts::FRAC_PI_4,
@@ -1526,6 +1531,7 @@ mod tests {
             FaceCreateFlags::NONE,
         );
 
+        mesh.calc_face_normals();
         // false branch at a tight angle_limit: the 90° corners are rejected.
         {
             let mut probe = LoopMesh::new();
@@ -1549,6 +1555,7 @@ mod tests {
                 &[pe0, pe1, pe2, pe3],
                 FaceCreateFlags::NONE,
             );
+            probe.calc_face_normals();
             let params = DissolveLimitParams {
                 angle_limit: std::f32::consts::FRAC_PI_4,
                 use_dissolve_boundaries: false,
@@ -1604,6 +1611,7 @@ mod tests {
                 FaceCreateFlags::NONE,
             );
         }
+        mesh.calc_face_normals();
         let seam1 = mesh.query_edge_exists(b[1], t[1]).unwrap();
         let seam2 = mesh.query_edge_exists(b[2], t[2]).unwrap();
         let params = DissolveLimitParams {
@@ -1665,6 +1673,7 @@ mod tests {
         mesh.face_attribs_mut()
             .set_vec3(color, face_second.as_usize(), second_color);
 
+        mesh.calc_face_normals();
         let seam = mesh.query_edge_exists(v[1], v[2]).unwrap();
         let params = DissolveLimitParams {
             angle_limit: FRAC_PI_2,
@@ -2142,6 +2151,7 @@ mod tests {
             FaceCreateFlags::NONE,
         );
 
+        mesh.calc_face_normals();
         let shared = mesh.query_edge_exists(v[1], v[2]).unwrap();
         (mesh, shared)
     }
@@ -2154,7 +2164,6 @@ mod tests {
         // delimiter so its cost becomes the COST_INVALID sentinel and it is
         // never popped.
         let (mut mesh, shared) = build_noncontiguous_coplanar_pair();
-        mesh.calc_face_normals();
         assert!(
             !mesh.dissolve_limit_edge_is_contiguous(shared),
             "the engineered pair shares a same-direction edge (non-contiguous)"
@@ -2254,6 +2263,7 @@ mod tests {
                 .set_vec2(uv, l.as_usize(), [p.x + off, p.y]);
         }
 
+        mesh.calc_face_normals();
         let shared = mesh.query_edge_exists(v[1], v[2]).unwrap();
         (mesh, shared)
     }
@@ -2343,8 +2353,8 @@ mod tests {
         mesh.validate_topology();
     }
 
-    /// Build a single CCW face in the XY plane from `positions` and return
-    /// `(vert keys in order, face)`.
+    /// Build a single CCW face in the XY plane from `positions`, its normal
+    /// refreshed, and return `(vert keys in order, face)`.
     fn build_single_face(mesh: &mut LoopMesh, positions: &[Vec3]) -> (Vec<VertexKey>, FaceKey) {
         let verts: Vec<VertexKey> = positions.iter().map(|&p| mesh.create_vertex(p)).collect();
         let mut edges: Vec<EdgeKey> = Vec::with_capacity(verts.len());
@@ -2354,6 +2364,7 @@ mod tests {
             edges.push(mesh.create_edge([a, b], EdgeCreateFlags::NO_DUPLICATE));
         }
         let face = mesh.face_create(&verts, &edges, FaceCreateFlags::NONE);
+        mesh.calc_face_normals();
         (verts, face)
     }
 
@@ -2512,6 +2523,7 @@ mod tests {
             FaceCreateFlags::NONE,
         );
 
+        mesh.calc_face_normals();
         let result = mesh.dissolve_limit(
             &[e_pv, e_vq],
             &[],
@@ -2573,6 +2585,30 @@ mod tests {
         assert!(
             mesh.vertices.try_get(stub_end).is_some(),
             "and so its far end lives"
+        );
+        mesh.validate_topology();
+    }
+
+    /// §5.1: the edge cost reads stored face normals. A refreshed flat pair
+    /// whose second quad is then folded 60° without a refresh still scores
+    /// −1, so the π/4 gate that keeps a current 60° fold dissolves the seam.
+    #[test]
+    fn edge_cost_reads_stale_stored_normals() {
+        let mut mesh = LoopMesh::new();
+        let (verts, edges, _interior_verts) = build_coplanar_strip(&mut mesh, 2);
+        let fold = 60.0_f32.to_radians();
+        mesh.set_vertex_position(verts[2], Vec3::new(1.0 + fold.cos(), 0.0, fold.sin()));
+        mesh.set_vertex_position(verts[5], Vec3::new(1.0 + fold.cos(), 1.0, fold.sin()));
+        let params = DissolveLimitParams {
+            angle_limit: std::f32::consts::FRAC_PI_4,
+            use_dissolve_boundaries: false,
+            delimit: 0,
+        };
+        mesh.dissolve_limit(&edges, &[], &params);
+        assert_eq!(
+            mesh.face_count(),
+            1,
+            "the stale flat normals dissolve the seam"
         );
         mesh.validate_topology();
     }

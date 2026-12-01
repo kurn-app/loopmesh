@@ -116,6 +116,10 @@ impl LoopMesh {
     ///
     /// See `bmesh-guides/operators/WIREFRAME.md` for the full algorithm
     /// and parity contract.
+    ///
+    /// Reads the stored face and vertex normals as they are, so the caller must
+    /// have refreshed them (e.g. `mesh_normals_update`): a freshly built mesh
+    /// stores zero normals.
     pub fn wireframe(
         &mut self,
         faces: &[FaceKey],
@@ -449,11 +453,6 @@ impl LoopMesh {
         if faces.is_empty() {
             return WireframeResult::default();
         }
-
-        // The shell offset (§5) and the in-plane tangent (§4.3) both read the
-        // stored normals, so freshen them first — exactly the precondition the
-        // oracle carries.
-        self.mesh_normals_update();
 
         // §5.1: the bias `b` slides the cross-section. The near distance
         // retreats from the surface by the fraction `(1 - b)/2` of the
@@ -988,9 +987,10 @@ mod tests {
     use crate::loopmesh::*;
 
     /// A unit quad lying flat in the z = 0 plane, wound so its face normal
-    /// points +Z.
+    /// points +Z. Normals are refreshed, as a caller leaves them: the operator
+    /// reads the stored ones.
     fn flat_quad(mesh: &mut LoopMesh) -> FaceKey {
-        create_face_from_verts(
+        let face = create_face_from_verts(
             mesh,
             &[
                 Vec3::new(0.0, 0.0, 0.0),
@@ -998,7 +998,9 @@ mod tests {
                 Vec3::new(1.0, 1.0, 0.0),
                 Vec3::new(0.0, 1.0, 0.0),
             ],
-        )
+        );
+        mesh.mesh_normals_update();
+        face
     }
 
     #[test]
@@ -1102,6 +1104,7 @@ mod tests {
         let surround: Vec<FaceKey> = faces.iter().copied().filter(|&f| f != centre).collect();
         let verts_before = mesh.vertex_count();
 
+        mesh.mesh_normals_update();
         let result = mesh.wireframe(&[centre], 0.2, false);
 
         assert_eq!(
@@ -1267,6 +1270,7 @@ mod tests {
                 }
             }
             let centre = faces[4];
+            mesh.mesh_normals_update();
             mesh.wireframe_with_replace(&[centre], 0.1, 0.0, false, use_replace);
             mesh
         };
@@ -1306,17 +1310,19 @@ mod tests {
 
     /// A flat equilateral triangle lying in z = 0, wound so its face normal
     /// points +Z. Every interior corner is 60°, so the §4.3 even-offset factor
-    /// is `1/cos(60°) = 1/sin(30°) = 2.0`.
+    /// is `1/cos(60°) = 1/sin(30°) = 2.0`. Normals are refreshed.
     fn flat_equilateral_tri(mesh: &mut LoopMesh) -> FaceKey {
         let h = (3.0_f32).sqrt() / 2.0;
-        create_face_from_verts(
+        let face = create_face_from_verts(
             mesh,
             &[
                 Vec3::new(0.0, 0.0, 0.0),
                 Vec3::new(1.0, 0.0, 0.0),
                 Vec3::new(0.5, h, 0.0),
             ],
-        )
+        );
+        mesh.mesh_normals_update();
+        face
     }
 
     #[test]
@@ -1467,6 +1473,7 @@ mod tests {
             mesh.create_edge([verts[3], verts[0]], EdgeCreateFlags::NO_DUPLICATE),
         ];
         let face = mesh.face_create(&verts, &edges, FaceCreateFlags::NONE);
+        mesh.mesh_normals_update();
         (verts, face)
     }
 
@@ -1559,6 +1566,7 @@ mod tests {
 
         let thickness = 0.2_f32;
         let half = thickness * 0.5;
+        mesh.mesh_normals_update();
         mesh.wireframe_with_relative_offset(&[face], thickness, 0.0, false, true);
 
         // Topology unchanged: lone quad → 8 struts + 1 retained source, 16 verts.
@@ -1728,6 +1736,7 @@ mod tests {
 
         let thickness = 0.2_f32;
         let half = thickness * 0.5;
+        mesh.mesh_normals_update();
         mesh.wireframe_with_relative_offset(&tagged, thickness, 0.0, false, true);
 
         // The grid is planar (+Z normal everywhere, including the interior verts
@@ -1811,6 +1820,7 @@ mod tests {
                 FaceCreateFlags::NONE,
             );
         }
+        mesh.mesh_normals_update();
         (spine, faces)
     }
 
@@ -2211,6 +2221,7 @@ mod tests {
             FaceCreateFlags::NONE,
         );
 
+        mesh.mesh_normals_update();
         let result = mesh.wireframe(&[a, b], 0.2, false);
 
         assert_eq!(
@@ -2229,6 +2240,38 @@ mod tests {
         // shared by A's and B's neg struts, so its radial edge fan is richer
         // than an open-rim shell vert's. Topology validity is the load-bearing
         // assertion — the four quads must weld into a manifold tube.
+        mesh.validate_topology();
+    }
+
+    /// §5.2: the shell verts sit along each vertex's stored normal. Lifting a
+    /// corner of the refreshed flat quad without a refresh leaves every stored
+    /// vertex normal at +Z, so each corner's shell pair lands straight above
+    /// and below it rather than along the tilted surface normal.
+    #[test]
+    fn shell_offset_reads_stale_stored_vertex_normals() {
+        let mut mesh = LoopMesh::new();
+        let face = flat_quad(&mut mesh);
+        let corners = mesh.face_vert_keys(face);
+        mesh.set_vertex_position(corners[2], Vec3::new(1.0, 1.0, 1.0));
+        let corner_positions: Vec<Vec3> =
+            corners.iter().map(|&v| mesh.vertex_position(v)).collect();
+        let half = 0.125_f32;
+        mesh.wireframe(&[face], 2.0 * half, false);
+
+        let positions: Vec<Vec3> = mesh
+            .vert_keys()
+            .iter()
+            .map(|&v| mesh.vertex_position(v))
+            .collect();
+        for corner in corner_positions {
+            for side in [-half, half] {
+                let expected = corner + Vec3::Z * side;
+                assert!(
+                    positions.iter().any(|&p| (p - expected).length() < 1e-5),
+                    "no shell vert at {expected:?} along the stored +Z normal"
+                );
+            }
+        }
         mesh.validate_topology();
     }
 }

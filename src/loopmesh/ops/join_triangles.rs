@@ -323,6 +323,10 @@ impl LoopMesh {
     ///   grid-continuing neighbour candidate edges (§6.3), reordering the heap
     ///   so the merge front flows into existing grid topology. At `0` (default)
     ///   none of §6 runs and the order is pure §5.1 quality.
+    ///
+    /// Reads the stored face normals as they are, so the caller must have
+    /// refreshed them (e.g. `mesh_normals_update`): a freshly built mesh stores
+    /// zero normals.
     pub fn join_triangles(
         &mut self,
         faces: &[FaceKey],
@@ -337,10 +341,6 @@ impl LoopMesh {
         params: JoinTrianglesParams,
     ) -> JoinTrianglesResult {
         let delimit = self.join_triangles_build_delimit(&params);
-
-        // Face normals drive the §4.3 fold gate and the §5.1 quad-error
-        // planarity term; refresh them so a freshly built mesh scores correctly.
-        self.calc_face_normals();
 
         // §3.1 — tag the input triangles. A pushed op-flag layer that vanishes
         // when the operator returns.
@@ -1196,7 +1196,8 @@ mod tests {
 
     /// Build a single triangle from three fresh verts at the given positions,
     /// returning the face key. Edges are deduplicated so two triangles sharing
-    /// an edge share its edge key.
+    /// an edge share its edge key. Every test builder stores each new face's
+    /// normal, as a caller leaves them: the operator reads the stored ones.
     fn build_tri(mesh: &mut LoopMesh, positions: [Vec3; 3]) -> FaceKey {
         let verts: Vec<VertexKey> = positions.iter().map(|&p| mesh.create_vertex(p)).collect();
         build_tri_from_verts(mesh, [verts[0], verts[1], verts[2]])
@@ -1206,7 +1207,9 @@ mod tests {
         let e0 = mesh.create_edge([verts[0], verts[1]], EdgeCreateFlags::NO_DUPLICATE);
         let e1 = mesh.create_edge([verts[1], verts[2]], EdgeCreateFlags::NO_DUPLICATE);
         let e2 = mesh.create_edge([verts[2], verts[0]], EdgeCreateFlags::NO_DUPLICATE);
-        mesh.face_create(&verts, &[e0, e1, e2], FaceCreateFlags::NONE)
+        let face = mesh.face_create(&verts, &[e0, e1, e2], FaceCreateFlags::NONE);
+        mesh.face_calc_normal(face);
+        face
     }
 
     /// Two coplanar triangles forming the unit square `{0,1,2,3}` split along
@@ -2019,7 +2022,9 @@ mod tests {
                     )
                 })
                 .collect();
-            mesh.face_create(&verts, &edges, FaceCreateFlags::NONE)
+            let face = mesh.face_create(&verts, &edges, FaceCreateFlags::NONE);
+            mesh.face_calc_normal(face);
+            face
         };
 
         let q = make_face(mesh, &[0, 1, 4, 3]);
@@ -2132,7 +2137,9 @@ mod tests {
                     )
                 })
                 .collect();
-            mesh.face_create(&verts, &edges, FaceCreateFlags::NONE)
+            let face = mesh.face_create(&verts, &edges, FaceCreateFlags::NONE);
+            mesh.face_calc_normal(face);
+            face
         };
 
         let q = make_face(mesh, &[0, 1, 4, 3]);
@@ -2264,7 +2271,9 @@ mod tests {
                 )
             })
             .collect();
-        mesh.face_create(&corners, &edges, FaceCreateFlags::NONE)
+        let face = mesh.face_create(&corners, &edges, FaceCreateFlags::NONE);
+        mesh.face_calc_normal(face);
+        face
     }
 
     fn influence_params(topology_influence: f32) -> JoinTrianglesParams {
@@ -2890,6 +2899,30 @@ mod tests {
                 "a vertex of the lone quad takes the quad's refreshed normal"
             );
         }
+        mesh.validate_topology();
+    }
+
+    /// §4.3: the fold gate reads the triangles' stored normals. A flat pair
+    /// whose apex is then folded 90° without a refresh still stores coplanar
+    /// normals, so the tight gate that blocks a current 90° fold lets it merge.
+    #[test]
+    fn fold_gate_reads_stale_stored_normals() {
+        let mut mesh = LoopMesh::new();
+        let (lower, upper, verts) = two_tris_shared_edge(&mut mesh);
+        mesh.set_vertex_position(verts[3], Vec3::new(0.0, 0.0, 1.0));
+        let result = mesh.join_triangles(
+            &[lower, upper],
+            JoinTrianglesParams {
+                angle_face_threshold: 0.1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            result.joined.len(),
+            1,
+            "the stale flat normals pass the gate"
+        );
+        assert_eq!(mesh.face_count(), 1);
         mesh.validate_topology();
     }
 }
