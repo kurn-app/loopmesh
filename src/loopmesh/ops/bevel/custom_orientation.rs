@@ -325,28 +325,14 @@ impl LoopMesh {
         }
         let [face_left, face_right] = [radial_faces[0], radial_faces[1]];
         let legs = self.terminal_leg_layout(endpoint, edge)?;
-        let (left_leg, right_leg) = if legs.start_face == face_left {
-            (legs.start_leg, legs.end_leg)
-        } else {
-            (legs.end_leg, legs.start_leg)
-        };
         let sides = self.terminal_side_offsets(endpoint, edge, &legs, measure);
-        let flank = |leg: EdgeKey, face: FaceKey| {
-            let leg_precedes_edge = leg == legs.start_leg;
-            let side_offset = sides.beside(leg_precedes_edge);
-            self.terminal_flank_position(
-                endpoint,
-                edge,
-                leg,
-                face,
-                leg_precedes_edge,
-                side_offset,
-                measure,
-            )
+        let flank = |face: FaceKey| {
+            let side_offset = sides.beside(face == legs.start_face);
+            self.terminal_flank_position(endpoint, edge, &legs, face, side_offset, measure)
         };
         Some(SectorEnds {
-            start: flank(left_leg, face_left),
-            end: flank(right_leg, face_right),
+            start: flank(face_left),
+            end: flank(face_right),
             start_face: face_left,
             end_face: face_right,
         })

@@ -21,8 +21,7 @@ impl LoopMesh {
     ///   `s == 2` "through" junction adds no patch face.
     ///
     /// Every placement reads `offset` as `offset_type` measures it (§7.9). A non-manifold
-    /// edge, or one whose endpoint has no terminal close at all (valence < 3, §7.5), is
-    /// skipped.
+    /// edge, or one whose endpoint has no terminal close at all (§7.5), is skipped.
     pub(super) fn bevel_edges(&mut self, geom: &[GeomKey], options: &BevelOptions) -> BevelResult {
         let material = options.material;
         let mut result = BevelResult::default();
@@ -45,10 +44,9 @@ impl LoopMesh {
             return result;
         }
 
-        // §7.5: a terminal endpoint needs two flanking legs to meet its strip verts
-        // against, so a valence-2 endpoint has no close at all. Decline such an edge
-        // here, whole, or the strip build finds no corner to land on at that end. The plan
-        // hands back the junctions (§7.6) of the surviving set along with it.
+        // §7.5: an endpoint with no terminal close declines its edge here, whole, or the
+        // strip build finds no corner to land on at that end. The plan hands back the
+        // junctions (§7.6) of the surviving set along with it.
         let (beveled, junctions) = self.buildable_beveled_edges(&beveled);
         if beveled.is_empty() {
             return result;
@@ -361,8 +359,8 @@ impl LoopMesh {
         let face_left = radial_faces[0];
         let face_right = radial_faces[1];
 
-        // §7.5: both endpoints must *have* a terminal close — two flanking legs for the
-        // strip verts to meet against (valence ≥ 3). A zero-length `E` is *not* declined
+        // §7.5: both endpoints must *have* a terminal close — flanking legs for the strip
+        // verts to meet against, or §7.5.5's two-spoke push. A zero-length `E` is *not* declined
         // (§7.5.4): it bevels like any other edge, its boundverts collapsing onto the
         // shared endpoint in the leg meet. Both endpoints are probed ahead of the first
         // mint: the close is placement-before-surgery, so declining `b` after `a` had been

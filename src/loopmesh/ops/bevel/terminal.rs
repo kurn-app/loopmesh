@@ -5,9 +5,12 @@ use super::*;
 impl LoopMesh {
     /// Place a terminal's boundverts and build its single edge's chain (BEVEL.md
     /// §8.3.0.1 / §8.3.0.2). The two E-flanking boundverts (`start`/`end`) are E's
-    /// two perpendicular strip verts (the §7.5.1 leg-meet) and the chain runs
-    /// between them across E. The close then splits on terminal valence:
+    /// two strip verts ([`terminal_flank_position`](Self::terminal_flank_position)) and the
+    /// chain runs between them across E. The close then splits on terminal valence:
     ///
+    /// - **two spokes** (§7.5.5): each strip vert is pushed square to E into its own face,
+    ///   a third boundvert slides along the other spoke, and the three-boundvert ring is
+    ///   fanned from it. The far-end plane override is not applied.
     /// - **valence 3** (§8.3.0.1): no fill face — the surviving third face(s) absorb
     ///   the whole `segments + 1` run through the terminal.
     /// - **valence ≥ 4** (§8.3.0.2): one **fill** — one vert slid the plain offset along
@@ -81,33 +84,23 @@ impl LoopMesh {
         // §7.9.1: the strip vert on `start_leg`'s side reads `E`'s left offset, the one on
         // `end_leg`'s side its right one.
         let sides = self.terminal_side_offsets(vertex, edge, &legs, measure);
-        let strip_for_leg =
-            |this: &mut Self, leg: EdgeKey, face: FaceKey, result: &mut BevelResult| {
-                let leg_precedes_edge = leg == legs.start_leg;
-                let side_offset = sides.beside(leg_precedes_edge);
-                let position = this.terminal_flank_position(
-                    vertex,
-                    edge,
-                    leg,
-                    face,
-                    leg_precedes_edge,
-                    side_offset,
-                    measure,
-                );
-                // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
-                let strip_vert = this.mint_bevel_vertex(position, vertex);
-                result.verts.push(strip_vert);
-                strip_vert
-            };
+        let strip_for_face = |this: &mut Self, face: FaceKey, result: &mut BevelResult| {
+            let side_offset = sides.beside(face == legs.start_face);
+            let position =
+                this.terminal_flank_position(vertex, edge, &legs, face, side_offset, measure);
+            // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
+            let strip_vert = this.mint_bevel_vertex(position, vertex);
+            result.verts.push(strip_vert);
+            strip_vert
+        };
 
-        let strip_left = strip_for_leg(self, left_leg, face_left, result);
-        let strip_right = strip_for_leg(self, right_leg, face_right, result);
+        let strip_left = strip_for_face(self, face_left, result);
+        let strip_right = strip_for_face(self, face_right, result);
 
         // The chain crosses E between the two strip verts (§8.3.0.1). face_left's
         // strip vert is the chain's `start`, face_right's its `end` — matching the
-        // strip builder's face_left-first ordering of E's radial faces. This is a
-        // valence-≥3 terminal (any terminal endpoint reaching this point), so the
-        // §8.2.2.1 terminal-far-end plane override applies: pass the terminal vertex.
+        // strip builder's face_left-first ordering of E's radial faces. The §8.2.2.1
+        // terminal-far-end plane override applies at three or more spokes only (§7.5.5).
         let terminal_position = self.vertex_position(vertex);
         // A terminal endpoint carries exactly one beveled edge, so §8.2.2.1's tier-2 gate
         // (`s ≥ 3`) can never open here — no corner ring needed to find that out.
@@ -116,6 +109,7 @@ impl LoopMesh {
         // still carries the run's physical flank — and at a single-edge run it is the end that
         // takes the parity flip.
         let reverse = orientation.reverse(edge, vertex);
+        let plane_override = (!legs.two_spoke()).then_some(terminal_position);
         let (interior, cell) = self.build_chain_between(
             strip_left,
             strip_right,
@@ -124,12 +118,13 @@ impl LoopMesh {
             profile,
             custom.map(|chains| CustomChainRead::edge_sector(chains, reverse)),
             rescue,
-            Some(terminal_position),
+            plane_override,
             ChainEmission::Raw,
             result,
         );
 
-        // Each E-adjacent radial face collapses its corner to its one strip vert.
+        // Each E-adjacent radial face collapses its corner to its one strip vert (a
+        // two-spoke terminal overrides this below, once its third boundvert exists).
         for &(face, strip_vert) in &[(face_left, strip_left), (face_right, strip_right)] {
             set_face_substitution(face_subst, vertex, face, vec![strip_vert]);
         }
@@ -140,7 +135,7 @@ impl LoopMesh {
         // because the layout demands the ring cover the whole disk; testing the disk count
         // here would take this branch with an empty ring and mint the chain's interior rungs
         // with no face to absorb them (§7.5).
-        if !legs.middle.is_empty() {
+        if !legs.middle.is_empty() || legs.two_spoke() {
             // §8.3.0.2 endpoint fill: one vert slid the plain offset along each unbeveled
             // leg NOT adjacent to E, and one fill over the through-chain plus the leg
             // verts. The original terminal vertex is consumed — every incident face
@@ -186,6 +181,17 @@ impl LoopMesh {
                 result.verts.push(leg_vert);
                 leg_verts.push(leg_vert);
                 leg_near.push((leg, leg_vert));
+            }
+            if legs.two_spoke() {
+                leg_verts.push(self.close_two_spoke_corners(
+                    vertex,
+                    edge,
+                    &legs,
+                    sides.left,
+                    [(face_left, strip_left), (face_right, strip_right)],
+                    face_subst,
+                    result,
+                ));
             }
 
             // §8.3.0.4: the boundverts, in ring order — the two flanking rungs (`start`
@@ -520,15 +526,19 @@ impl LoopMesh {
     /// [`terminal_close_legs`](Self::terminal_close_legs) so a declined endpoint strands
     /// nothing and records no fill.
     ///
-    /// Each strip vert is the §7.5.1 **leg meet**: the pairwise offset-line meet of `E`
-    /// (carrying the offset) against the flanking unbeveled leg (carrying 0) — **not**
-    /// the §7.3 perpendicular-in-face slide, which only coincides at a planar, square
-    /// terminal and diverges at an irregular non-planar one. The two `E`-flanking legs
-    /// are `E`'s two disk neighbours, which are also the legs it shares with its own
-    /// radial faces.
+    /// At three or more spokes each strip vert is the §7.5.1 **leg meet**: the pairwise
+    /// offset-line meet of `E` (carrying the offset) against the flanking unbeveled leg
+    /// (carrying 0) — **not** the §7.3 perpendicular-in-face slide, which only coincides
+    /// at a planar, square terminal and diverges at an irregular non-planar one. The two
+    /// `E`-flanking legs are `E`'s two disk neighbours, which are also the legs it shares
+    /// with its own radial faces. At two spokes there is no leg to meet: each strip vert
+    /// is pushed square to `E` into its own face (§7.5.5).
     ///
     /// What closes the corner then depends only on the valence (§7.5):
     ///
+    /// - **two spokes** (§7.5.5) — a third boundvert slides along the other spoke, each of
+    ///   `E`'s faces absorbs its strip vert and that boundvert, and the three-boundvert
+    ///   fill `[start, end, extra]` closes the corner.
     /// - **valence 3** — the two legs are all there is, and the single surviving face
     ///   between them **absorbs** the corner as the 1-for-2 run of both strip verts
     ///   (§7.4). No new vert, no fill face. (On a boundary terminal there is no such face
@@ -579,21 +589,12 @@ impl LoopMesh {
         //
         // §7.9.1: the spec each side reconciles from is `E`'s left offset on `start_leg`'s
         // side and its right offset on `end_leg`'s.
-        let start_leg = legs.start_leg;
         let sides = self.terminal_side_offsets(vertex, edge, &legs, measure);
-        let mut strip_for_leg = |this: &mut Self, leg: EdgeKey, face: FaceKey| {
-            let leg_precedes_edge = leg == start_leg;
-            let spec = sides.beside(leg_precedes_edge);
+        let mut strip_for_face = |this: &mut Self, face: FaceKey| {
+            let spec = sides.beside(face == legs.start_face);
             let face_offset = reconciled_offset(reconciled, edge, face, spec);
-            let position = this.terminal_flank_position(
-                vertex,
-                edge,
-                leg,
-                face,
-                leg_precedes_edge,
-                face_offset,
-                measure,
-            );
+            let position =
+                this.terminal_flank_position(vertex, edge, &legs, face, face_offset, measure);
             // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
             let strip_vert = this.mint_bevel_vertex(position, vertex);
             result.verts.push(strip_vert);
@@ -601,12 +602,27 @@ impl LoopMesh {
         };
         // §8.3.0.1: `start` is the meet against `E`'s disk-*preceding* leg (it owns the
         // chain), `end` the meet against its disk-*following* one.
-        let strip_start = strip_for_leg(self, legs.start_leg, legs.start_face);
-        let strip_end = strip_for_leg(self, legs.end_leg, legs.end_face);
+        let strip_start = strip_for_face(self, legs.start_face);
+        let strip_end = strip_for_face(self, legs.end_face);
 
-        // 1-for-1 on each of `E`'s radial faces.
-        for &(face, strip_vert) in &[(legs.start_face, strip_start), (legs.end_face, strip_end)] {
-            set_face_substitution(substitutions, vertex, face, vec![strip_vert]);
+        // 1-for-1 on each of `E`'s radial faces — or, at a two-spoke terminal, the strip vert
+        // and the third boundvert slid the plain left offset along the other spoke (§7.5.5),
+        // which then stands in the fill ring as its one leg vert.
+        let mut leg_verts: Vec<VertexKey> = Vec::with_capacity(legs.middle.len() + 1);
+        if legs.two_spoke() {
+            leg_verts.push(self.close_two_spoke_corners(
+                vertex,
+                edge,
+                &legs,
+                sides.left,
+                [(legs.start_face, strip_start), (legs.end_face, strip_end)],
+                substitutions,
+                result,
+            ));
+        } else {
+            for (face, strip_vert) in [(legs.start_face, strip_start), (legs.end_face, strip_end)] {
+                set_face_substitution(substitutions, vertex, face, vec![strip_vert]);
+            }
         }
 
         // §7.5 / §8.3.0.1: one on-edge vert per leg not flanking `E`, slid along that leg
@@ -619,7 +635,6 @@ impl LoopMesh {
         let leg_slide = terminal_leg_slide_distance(sides.left, profile, custom);
         let mut leg_near: Vec<(EdgeKey, VertexKey)> =
             vec![(legs.start_leg, strip_start), (legs.end_leg, strip_end)];
-        let mut leg_verts: Vec<VertexKey> = Vec::with_capacity(legs.middle.len());
         for &leg in &legs.middle {
             // §7.5 / §4.1: a plain slide, so the lengthened distance meets the
             // shared primitive's guard — the knee sits at `|leg| / √2` on the
@@ -717,25 +732,28 @@ impl LoopMesh {
     /// no sector, and it does not raise `n`. The wire's whole interaction with the bevel is
     /// the §8.3.0.4 post-pass, which re-points it onto the finished ring.
     ///
-    /// `None` only when there is no layout at all: face-bearing valence < 3 (nothing for the
-    /// strip verts to meet against), a non-manifold `E`, an open fan whose `E` sits at an arc
-    /// end and so has a leg on one side only, or a faced disk the corner ring does not cover
-    /// (a malformed fan). A **zero-length** `E` is admitted (§7.5.4): it lays out like any
-    /// other edge and its strip verts collapse onto the endpoint in the leg meet.
+    /// A closed face-bearing valence of 2 lays out with `start_leg == end_leg`: the other
+    /// spoke flanks `E` on both sides (§7.5.5, [`TerminalLegs::two_spoke`]).
+    ///
+    /// `None` only when there is no layout at all: face-bearing valence < 2, a non-manifold
+    /// `E`, an open fan whose `E` sits at an arc end and so has a leg on one side only, or a
+    /// faced disk the corner ring does not cover (a malformed fan). A **zero-length** `E` is
+    /// admitted (§7.5.4): it lays out like any other edge and its strip verts collapse onto
+    /// the endpoint in the leg meet.
     pub(super) fn terminal_leg_layout(
         &self,
         vertex: VertexKey,
         edge: EdgeKey,
     ) -> Option<TerminalLegs> {
-        // A terminal meets its strip verts against the two legs flanking `E`, so a
-        // face-bearing valence of 2 has no close, and a non-manifold `E` has no two-sided
-        // strip to close onto. A zero-length `E` still lays out (§7.5.4).
+        // A non-manifold `E` has no two-sided strip to close onto. A closed valence-2 disk
+        // lays out (§7.5.5) and an open one fails the arc-end guard below. A zero-length `E`
+        // still lays out (§7.5.4).
         let faced: Vec<EdgeKey> = self
             .iter_disk_edges(vertex)
             .filter(|&spoke| self.edge_radial_iter(spoke).next().is_some())
             .collect();
         let valence = faced.len();
-        if valence < 3 || self.edge_loop_keys(edge).len() != 2 {
+        if valence < 2 || self.edge_loop_keys(edge).len() != 2 {
             return None;
         }
 
@@ -766,7 +784,10 @@ impl LoopMesh {
         }
         let start_leg = disk[(seat + count - 1) % count];
         let end_leg = disk[(seat + 1) % count];
-        if start_leg == end_leg || start_leg == edge || end_leg == edge {
+        // §7.5.5: only a closed two-spoke disk flanks `E` with one leg on both sides — both
+        // of `E`'s faces then hold the other spoke too.
+        if (start_leg == end_leg && !(closed && count == 2)) || start_leg == edge || end_leg == edge
+        {
             return None;
         }
         // The face a flanking leg bounds with `E` is the corner between them: the ring
@@ -881,25 +902,94 @@ impl LoopMesh {
     }
 
     /// Place one of a terminal's two `E`-flanking boundverts `side_offset` from `E` against
-    /// `leg` (BEVEL.md §7.5.1 / §7.5.3). The angle modes take the leg meet; `PERCENT` and
-    /// `ABSOLUTE` define the offset as a length along the leg and slide it there instead,
-    /// through §4.1's primitive, so §7.5.2's span clamp is never armed for them.
-    #[allow(clippy::too_many_arguments)]
+    /// the leg `face` bounds with `E` (BEVEL.md §7.5.1 / §7.5.3); `face` is one of `E`'s two
+    /// radial faces. The angle modes take the leg meet; `PERCENT` and `ABSOLUTE` define the
+    /// offset as a length along the leg and slide it there instead, through §4.1's
+    /// primitive, so §7.5.2's span clamp is never armed for them.
+    ///
+    /// At a two-spoke terminal there is no leg to meet or slide along — the one other
+    /// spoke flanks both sides — so the vert is pushed square to `E` into `face` instead,
+    /// under every measure (§7.5.5).
     pub(super) fn terminal_flank_position(
         &self,
         vertex: VertexKey,
         edge: EdgeKey,
-        leg: EdgeKey,
+        legs: &TerminalLegs,
         face: FaceKey,
-        leg_precedes_edge: bool,
         side_offset: f32,
         measure: EdgeMeasure,
     ) -> Vec3 {
+        if legs.two_spoke() {
+            return self.two_spoke_push(vertex, edge, face, side_offset);
+        }
+        let leg_precedes_edge = face == legs.start_face;
+        let leg = if leg_precedes_edge {
+            legs.start_leg
+        } else {
+            legs.end_leg
+        };
         if measure.slides_along_edges() {
             self.slide_along_incident_edge(vertex, leg, side_offset)
         } else {
             self.terminal_strip_vert(vertex, edge, leg, face, leg_precedes_edge, side_offset)
         }
+    }
+
+    /// §7.5.5: a two-spoke terminal's strip vert, `offset` from the endpoint square to `E`,
+    /// in `face`'s plane and into it. Which way "into" is depends on whether the face's
+    /// corner at `vertex` arrives along `E` or leaves along it.
+    pub(super) fn two_spoke_push(
+        &self,
+        vertex: VertexKey,
+        edge: EdgeKey,
+        face: FaceKey,
+        offset: f32,
+    ) -> Vec3 {
+        let endpoint = self.vertex_position(vertex);
+        let along_edge = (self.edge_far_position(edge, vertex) - endpoint).normalize_or_zero();
+        let normal = self.sector_plane_normal(face);
+        let arrives_along_edge = self
+            .face_corner_edges(face, vertex)
+            .is_some_and(|(incoming, _)| incoming == edge);
+        let square = if arrives_along_edge {
+            along_edge.cross(normal)
+        } else {
+            normal.cross(along_edge)
+        };
+        endpoint + square.normalize_or_zero() * offset
+    }
+
+    /// §7.5.5: mint a two-spoke terminal's third boundvert, slid `left_offset` (plain)
+    /// along the other spoke, and lay each of `E`'s radial faces' corners as its strip vert
+    /// and that boundvert, in the face's own winding order (the [`FaceSubstitution`]
+    /// run-order contract). Returns the third boundvert, the fill ring's one leg vert.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn close_two_spoke_corners(
+        &mut self,
+        vertex: VertexKey,
+        edge: EdgeKey,
+        legs: &TerminalLegs,
+        left_offset: f32,
+        strips: [(FaceKey, VertexKey); 2],
+        substitutions: &mut Vec<FaceSubstitution>,
+        result: &mut BevelResult,
+    ) -> VertexKey {
+        let extra_position = self.slide_along_incident_edge(vertex, legs.start_leg, left_offset);
+        // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
+        let extra = self.mint_bevel_vertex(extra_position, vertex);
+        result.verts.push(extra);
+        for (face, strip_vert) in strips {
+            let arrives_along_edge = self
+                .face_corner_edges(face, vertex)
+                .is_some_and(|(incoming, _)| incoming == edge);
+            let run = if arrives_along_edge {
+                vec![strip_vert, extra]
+            } else {
+                vec![extra, strip_vert]
+            };
+            set_face_substitution(substitutions, vertex, face, run);
+        }
+        extra
     }
 
     /// Place one terminal strip vert as the §7.5.1 **leg meet**: the pairwise
@@ -1095,6 +1185,13 @@ pub(super) struct TerminalLegs {
     pub(super) end_face: FaceKey,
     pub(super) middle: Vec<EdgeKey>,
     pub(super) disk: Vec<EdgeKey>,
+}
+
+impl TerminalLegs {
+    /// BEVEL.md §7.5.5: the disk is `E` and one other spoke, which flanks `E` on both sides.
+    pub(super) fn two_spoke(&self) -> bool {
+        self.start_leg == self.end_leg
+    }
 }
 
 /// The distance a valence-≥4 terminal's non-`E`-adjacent leg vert slides along its
