@@ -734,6 +734,12 @@ impl LoopMesh {
     /// `cuts == 0` is a no-op returning empty slots; `cuts >= 2` runs the
     /// multi-cut path instead — `N` evenly spaced cut verts per edge (§3.3) and
     /// the §9.5 lattice and fan fills.
+    ///
+    /// `smooth` and `fractal` read the cut edges' endpoint vertex normals as
+    /// they are stored (§9.1.1, §9.2.3), so the caller must have refreshed them
+    /// (e.g. `mesh_normals_update`): a freshly built mesh stores zero normals,
+    /// which leave `smooth` a no-op and drop `fractal` to the `x`/`y` frame
+    /// with no normal term (§9.1.1).
     pub fn subdivide_edges(
         &mut self,
         edges: &[EdgeKey],
@@ -752,15 +758,6 @@ impl LoopMesh {
         }
         if params.cuts >= 2 {
             return self.subdivide_edges_multicut(edges, params);
-        }
-
-        // §9.1.1 / §9.2.3 — both the off-chord offset and the fractal basis read
-        // the cut edge's endpoint vertex normals, which must be current before
-        // placement. Freshen all cached normals once up front; the chord-only
-        // core (`smooth == 0 && fractal == 0`) skips this and stays bit-identical
-        // to the no-displacement path.
-        if params.smooth != 0.0 || params.fractal != 0.0 {
-            self.mesh_normals_update();
         }
 
         // §9.2.1 — the seed is consumed exactly once, up front, into a fixed
@@ -809,7 +806,7 @@ impl LoopMesh {
             let placement = (!params.use_sphere && params.smooth != 0.0)
                 .then(|| self.smooth_placement(edge, near, 0.5, &params));
             // §9.2.3 — snapshot the cut edge's fractal basis (endpoint positions,
-            // length, and angle-weighted endpoint normals) before the split
+            // length, and stored endpoint normals) before the split
             // rewrites the far endpoint.
             let fractal_ctx = fractal_offset.map(|_| self.fractal_edge_context(edge, near));
             let (m, e_new) = self.edge_split(edge, near, 0.5);
@@ -852,15 +849,9 @@ impl LoopMesh {
     }
 
     /// Read the §9.1 smooth-placement context for the cut edge `e = {near, far}`
-    /// — the two endpoint positions and **angle-weighted** vertex normals
-    /// (§9.1.5). `near` is the edge's first endpoint `v_a`, so the directional
-    /// cut parameter `t` (§3.2 / §3.3) is measured from it.
-    ///
-    /// The endpoint normals are computed here rather than read from the cached
-    /// vertex-normal field because the cached normals are area-weighted, whereas
-    /// the §9.1.2 arc demands the angle-weighted (Thürmer–Wüthrich) convention
-    /// (§9.1.5). Face normals must be current (the caller freshens them via
-    /// [`Self::mesh_normals_update`] before the cut).
+    /// — the two endpoint positions and stored vertex normals, as the caller
+    /// left them (§9.1.1). `near` is the edge's first endpoint `v_a`, so the
+    /// directional cut parameter `t` (§3.2 / §3.3) is measured from it.
     fn smooth_endpoint_context(&self, edge: EdgeKey, near: VertexKey) -> SmoothEndpointContext {
         let far = self
             .edges
@@ -870,45 +861,8 @@ impl LoopMesh {
         SmoothEndpointContext {
             co_a: self.vertex_position(near),
             co_b: self.vertex_position(far),
-            no_a: self.angle_weighted_vertex_normal(near),
-            no_b: self.angle_weighted_vertex_normal(far),
-        }
-    }
-
-    /// §9.1.5 — the angle-weighted (Thürmer–Wüthrich) vertex normal: each
-    /// incident face contributes its **unit** face normal scaled by the interior
-    /// corner angle the vertex subtends in that face, summed and renormalised.
-    /// This is the convention the §9.1.2 smooth arc reads; it is *not* the
-    /// area-weighted [`Self::vertex_normal`] cache. Assumes face normals are
-    /// current. Falls back to `Vec3::ZERO` for a vertex with no incident faces.
-    fn angle_weighted_vertex_normal(&self, vertex: VertexKey) -> Vec3 {
-        let vertex_co = self.vertex_position(vertex);
-        let mut accumulated = Vec3::ZERO;
-
-        let mut disk = self.disk_edges(vertex);
-        while let Some(edge) = disk.next(self) {
-            let mut radial = self.radial_loops(edge);
-            while let Some(corner) = radial.next(self) {
-                // Only count the corner whose vertex is `vertex` (each incident
-                // face has exactly one such loop). The radial walk visits both
-                // sides of every incident edge, so guard on the corner vertex.
-                if self.loops.get(corner).vertex != vertex {
-                    continue;
-                }
-                let prev_co = self.vertex_position(self.loops.get(self.loop_prev(corner)).vertex);
-                let next_co = self.vertex_position(self.loops.get(self.loop_next(corner)).vertex);
-                let to_prev = (prev_co - vertex_co).normalize_or_zero();
-                let to_next = (next_co - vertex_co).normalize_or_zero();
-                let angle = to_prev.dot(to_next).clamp(-1.0, 1.0).acos();
-                let face_normal = self.face_normal(self.loops.get(corner).face);
-                accumulated += face_normal * angle;
-            }
-        }
-
-        if accumulated.length_squared() > 0.0 {
-            accumulated.normalize()
-        } else {
-            Vec3::ZERO
+            no_a: self.vertex_normal(near),
+            no_b: self.vertex_normal(far),
         }
     }
 
@@ -958,9 +912,8 @@ impl LoopMesh {
 
     /// §9.2.3 — snapshot the cut edge's fractal basis before the split: the
     /// endpoint positions, the edge length (the displacement scales with it),
-    /// and the **angle-weighted** endpoint vertex normals (the §9.1.5 convention,
-    /// shared with the smooth path; assumes face normals are current). `near` is
-    /// the edge's first endpoint `v_a`.
+    /// and the stored endpoint vertex normals, as the caller left them (§9.1.1).
+    /// `near` is the edge's first endpoint `v_a`.
     fn fractal_edge_context(&self, edge: EdgeKey, near: VertexKey) -> FractalEdgeContext {
         let far = self
             .edges
@@ -971,8 +924,8 @@ impl LoopMesh {
         let co_b = self.vertex_position(far);
         FractalEdgeContext {
             edge_len: (co_a - co_b).length(),
-            no_a: self.angle_weighted_vertex_normal(near),
-            no_b: self.angle_weighted_vertex_normal(far),
+            no_a: self.vertex_normal(near),
+            no_b: self.vertex_normal(far),
             va: near,
             co_a,
             vb: far,
@@ -2034,13 +1987,6 @@ impl LoopMesh {
     ) -> SubdivideResult {
         let cuts = params.cuts;
 
-        // §9.1.1 / §9.2.3 — endpoint vertex normals must be current before any
-        // off-chord or fractal placement. Freshen once; the chord-only path
-        // (`smooth == 0 && fractal == 0`) keeps the core untouched.
-        if params.smooth != 0.0 || params.fractal != 0.0 {
-            self.mesh_normals_update();
-        }
-
         // §9.2.1 — the seed is consumed exactly once, shared by every inserted
         // vert. `None` when fractal is off.
         let fractal_offset = self.fractal_offset(&params);
@@ -2713,7 +2659,7 @@ impl LoopMesh {
 }
 
 /// The §9.1 smooth-placement inputs for one cut edge: the endpoint positions
-/// and (current) vertex normals. Pure geometry — independent of the mesh, so
+/// and stored vertex normals. Pure geometry — independent of the mesh, so
 /// the offset can be evaluated after the edge is split without re-reading the
 /// rewritten edge.
 #[derive(Clone, Copy, Debug)]
@@ -3041,8 +2987,10 @@ mod tests {
     use super::*;
     use crate::loopmesh::test_support::create_face_from_verts;
 
+    /// A flat 2×2 quad in `z = 0`, its normals refreshed as a caller leaves
+    /// them: `smooth` and `fractal` read the stored vertex normals.
     fn unit_quad(mesh: &mut LoopMesh) -> FaceKey {
-        create_face_from_verts(
+        let face = create_face_from_verts(
             mesh,
             &[
                 Vec3::new(0.0, 0.0, 0.0),
@@ -3050,7 +2998,9 @@ mod tests {
                 Vec3::new(2.0, 2.0, 0.0),
                 Vec3::new(0.0, 2.0, 0.0),
             ],
-        )
+        );
+        mesh.mesh_normals_update();
+        face
     }
 
     fn unit_tri(mesh: &mut LoopMesh) -> FaceKey {
@@ -3251,7 +3201,8 @@ mod tests {
     /// The hinge verts `v1`/`v2` get bisector normals (divergent from the flat
     /// face normal), so the edge `{v0, v1}` — flat endpoint `v0`, hinge endpoint
     /// `v1` — has the divergent endpoint normals §9.1 needs to bow a midpoint
-    /// off the chord. Returns `(mesh, [v0,v1,v2,v3,v4,v5], e01)`.
+    /// off the chord. Normals are refreshed. Returns
+    /// `(mesh, [v0,v1,v2,v3,v4,v5], e01)`.
     fn folded_two_quads(angle: f32) -> (LoopMesh, [VertexKey; 6], EdgeKey) {
         let mut mesh = LoopMesh::new();
         let (c, s) = (angle.cos(), angle.sin());
@@ -3281,6 +3232,7 @@ mod tests {
             &[e14, e45, e52, e12],
             FaceCreateFlags::NONE,
         );
+        mesh.mesh_normals_update();
         (mesh, [v0, v1, v2, v3, v4, v5], e01)
     }
 
@@ -5250,9 +5202,10 @@ mod tests {
 
     #[test]
     fn smooth_uses_angle_weighted_normals() {
-        // §9.1.5 — the smooth arc reads angle-weighted (not area-weighted)
-        // endpoint normals. On a fixture where the two weightings disagree, the
-        // bow direction differs. Build a fan around a hub vertex whose incident
+        // §9.1.1 / §9.1.5 — the smooth arc reads the stored endpoint normals,
+        // which the refresh computes angle-weighted (not area-weighted). On a
+        // fixture where the two weightings disagree, the bow direction
+        // differs. Build a fan around a hub vertex whose incident
         // faces have very different areas but equal corner angles at the hub: the
         // angle-weighted normal is the equal-weight average of the face normals,
         // whereas an area-weighted normal would be dominated by the large face.
@@ -5292,6 +5245,7 @@ mod tests {
                 &[e14, e45, e52, e12],
                 FaceCreateFlags::NONE,
             );
+            mesh.mesh_normals_update();
             let res = mesh.subdivide_edges(
                 &[e01],
                 SubdivideParams::default()
@@ -5309,6 +5263,10 @@ mod tests {
         // gives the same hub normal and therefore the same bow at both stretches.
         let near = placed_for(1.0);
         let far = placed_for(4.0);
+        assert!(
+            near.z.abs() > 1e-3,
+            "the fold bows the midpoint off the chord: {near:?}"
+        );
         assert!(
             near.distance(far) < 1.0e-5,
             "angle-weighted normals make the bow stretch-independent: \
@@ -5366,9 +5324,9 @@ mod tests {
     /// §9.4 "corners already on the hull" cage). Loop order
     /// `[(1,1,1),(1,1,-1),(1,-1,-1),(1,-1,1)]`, so the edge `{v0,v1}` runs
     /// `(1,1,1)→(1,1,-1)` with chord midpoint `(1,1,0)` (radius √2). Returns the
-    /// mesh and the face; the sphere radius is √3.
+    /// mesh and the face, normals refreshed; the sphere radius is √3.
     fn sphere_cage_quad(mesh: &mut LoopMesh) -> FaceKey {
-        create_face_from_verts(
+        let face = create_face_from_verts(
             mesh,
             &[
                 Vec3::new(1.0, 1.0, 1.0),
@@ -5376,7 +5334,9 @@ mod tests {
                 Vec3::new(1.0, -1.0, -1.0),
                 Vec3::new(1.0, -1.0, 1.0),
             ],
-        )
+        );
+        mesh.mesh_normals_update();
+        face
     }
 
     const SPHERE_R: f32 = 1.732_050_8; // √3, the cage-corner radius
@@ -6073,7 +6033,7 @@ mod tests {
 
         // Self-check: the placement is exactly the §9.2 displacement applied to
         // the sphere point (the base position fractal reads, §9.2.3 step 2 /
-        // §9.2.6). The cut edge's basis (length, angle-weighted endpoint normals)
+        // §9.2.6). The cut edge's basis (length, stored endpoint normals)
         // is read from a clean reference mesh *before* the re-split moves things,
         // matching what the operator captures pre-split.
         let offset = {
@@ -6091,8 +6051,8 @@ mod tests {
         let ctx = FractalEdgeContext {
             edge_len: (reference.vertex_position(ref_fv[0]) - reference.vertex_position(ref_fv[1]))
                 .length(),
-            no_a: reference.angle_weighted_vertex_normal(ref_fv[0]),
-            no_b: reference.angle_weighted_vertex_normal(ref_fv[1]),
+            no_a: reference.vertex_normal(ref_fv[0]),
+            no_b: reference.vertex_normal(ref_fv[1]),
             // Inert for this midpoint self-check (only edge_len / normals read).
             va: ref_fv[0],
             co_a: reference.vertex_position(ref_fv[0]),
@@ -7600,5 +7560,109 @@ mod tests {
             !straight(&mut mesh, &[e01, e12], face),
             "5° off straight is outside the collinearity tolerance"
         );
+    }
+
+    /// Move `folded_two_quads`' folded quad flat without a refresh: the cut
+    /// edge `{v0, v1}` keeps its positions, and its stored endpoint normals stay
+    /// the fold's, while the current geometry's normals are near +Z.
+    fn flatten_fold_without_refresh(mesh: &mut LoopMesh, verts: &[VertexKey; 6]) {
+        mesh.set_vertex_position(verts[4], Vec3::new(2.0, -0.5, 0.0));
+        mesh.set_vertex_position(verts[5], Vec3::new(2.0, 1.0, 0.0));
+    }
+
+    fn inserted_positions(mesh: &LoopMesh, geom: &SubdivideGeom) -> Vec<Vec3> {
+        geom.verts
+            .iter()
+            .map(|&v| mesh.vertex_position(v))
+            .collect()
+    }
+
+    /// §9.1.1: smooth reads the endpoints' stored `v.no`. With the fold
+    /// flattened but not refreshed, every inserted vert lands where it lands on
+    /// the refreshed fold itself (same edge, same stored normals), off the
+    /// chord — at `cuts = 1` and on the multi-cut path.
+    #[test]
+    fn smooth_reads_stale_stored_endpoint_normals() {
+        for cuts in [1, 2] {
+            let params = SubdivideParams::default()
+                .cuts(cuts)
+                .smooth(1.0)
+                .smooth_falloff(SmoothFalloff::Linear);
+            let (mut reference, _v, e_ref) = folded_two_quads(FRAC_PI_3);
+            let reference_geom = match reference.subdivide_edges(&[e_ref], params) {
+                SubdivideResult::Ran(g) => g,
+                _ => panic!("expected Ran"),
+            };
+            let expected = inserted_positions(&reference, &reference_geom);
+            assert!(
+                expected.iter().any(|p| p.z.abs() > 1e-3),
+                "cuts = {cuts}: the fold bows the cut off the chord"
+            );
+
+            let (mut mesh, verts, e01) = folded_two_quads(FRAC_PI_3);
+            flatten_fold_without_refresh(&mut mesh, &verts);
+            let geom = match mesh.subdivide_edges(&[e01], params) {
+                SubdivideResult::Ran(g) => g,
+                _ => panic!("expected Ran"),
+            };
+            let got = inserted_positions(&mesh, &geom);
+            assert_eq!(got.len(), expected.len());
+            for (got, want) in got.iter().zip(&expected) {
+                assert!(
+                    got.distance(*want) < 1e-6,
+                    "cuts = {cuts}: {got:?} != {want:?} from the stored normals"
+                );
+            }
+        }
+    }
+
+    /// §9.2.3: the fractal basis reads the endpoints' stored `v.no`. With the
+    /// fold flattened but not refreshed, `along_normal = 1` jitters the cut
+    /// edge's verts exactly as on the refreshed fold.
+    #[test]
+    fn fractal_reads_stale_stored_endpoint_normals() {
+        let params = SubdivideParams::default()
+            .fractal(1.0)
+            .along_normal(1.0)
+            .seed(1);
+        let edge_verts = |mesh: &LoopMesh, verts: &[VertexKey; 6], geom: &SubdivideGeom| {
+            let mut positions = inserted_positions(mesh, geom);
+            positions.push(mesh.vertex_position(verts[0]));
+            positions.push(mesh.vertex_position(verts[1]));
+            positions
+        };
+        let (mut reference, reference_verts, e_ref) = folded_two_quads(FRAC_PI_3);
+        let reference_geom = match reference.subdivide_edges(&[e_ref], params) {
+            SubdivideResult::Ran(g) => g,
+            _ => panic!("expected Ran"),
+        };
+        let expected = edge_verts(&reference, &reference_verts, &reference_geom);
+        let unjittered = [
+            Vec3::new(0.5, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        assert!(
+            expected
+                .iter()
+                .zip(&unjittered)
+                .any(|(jittered, flat)| jittered.distance(*flat) > 1e-3),
+            "fractal displaces the cut edge's verts: {expected:?}"
+        );
+
+        let (mut mesh, verts, e01) = folded_two_quads(FRAC_PI_3);
+        flatten_fold_without_refresh(&mut mesh, &verts);
+        let geom = match mesh.subdivide_edges(&[e01], params) {
+            SubdivideResult::Ran(g) => g,
+            _ => panic!("expected Ran"),
+        };
+        let got = edge_verts(&mesh, &verts, &geom);
+        assert_eq!(got.len(), expected.len());
+        for (got, want) in got.iter().zip(&expected) {
+            assert!(
+                got.distance(*want) < 1e-6,
+                "{got:?} != {want:?} from the stored normals"
+            );
+        }
     }
 }

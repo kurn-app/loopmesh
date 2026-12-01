@@ -55,6 +55,10 @@ impl LoopMesh {
     /// Returns a [`PokeResult`] whose `verts` lists each new centre vertex in
     /// input order, and whose `faces` concatenates each face's `n` new triangles
     /// (in that face's loop-cycle order) in input order.
+    ///
+    /// Reads each input face's stored normal as it is (the lift and the
+    /// resample plane, §4.1 / §6.1), so the caller must have refreshed it (e.g.
+    /// `mesh_normals_update`): a freshly built mesh stores zero normals.
     pub fn poke(
         &mut self,
         faces: &[FaceKey],
@@ -98,6 +102,10 @@ impl LoopMesh {
     /// [`CenterMode::Mean`] (the uniform centroid). Existing callers that
     /// want the uniform centre keep this entry point; new callers select a
     /// centre formula explicitly through `face_poke_mode`.
+    ///
+    /// When a vertex or loop layer exists, the §6.1 resample projects along the
+    /// face's stored normal as it is, so the caller must have refreshed it
+    /// (e.g. `mesh_normals_update`): a freshly built mesh stores zero normals.
     pub fn face_poke(&mut self, face: FaceKey) -> VertexKey {
         self.face_poke_mode(face, CenterMode::Mean)
     }
@@ -107,6 +115,10 @@ impl LoopMesh {
     /// ([`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §3).
     /// Only the centre position differs across modes; the fan-triangulation
     /// surgery and customdata interpolation are identical.
+    ///
+    /// When a vertex or loop layer exists, the §6.1 resample projects along the
+    /// face's stored normal as it is, so the caller must have refreshed it
+    /// (e.g. `mesh_normals_update`): a freshly built mesh stores zero normals.
     pub fn face_poke_mode(&mut self, face: FaceKey, center_mode: CenterMode) -> VertexKey {
         self.face_poke_offset(face, center_mode, 0.0, false)
     }
@@ -115,12 +127,13 @@ impl LoopMesh {
     /// centre vertex along the input face's normal by `offset`
     /// ([`POKE.md`](../../../../bmesh-guides/operators/POKE.md) §4).
     ///
-    /// The lift direction is the face's outward unit normal (§4.1), recomputed
-    /// for the input face just before the surgery so the displacement follows
-    /// the face's current geometry. A degenerate (zero-area) face has no
-    /// well-defined normal; when the recomputed normal is non-finite or
-    /// effectively zero-length the lift collapses to nothing and the centre
-    /// stays at the flat base, regardless of `offset` (§8 degenerate case).
+    /// The lift direction is the face's stored normal (§4.1), read as it is, as
+    /// is the projection plane of the centre's attribute resample (§6.1): the
+    /// caller must have refreshed it (e.g. `mesh_normals_update`), since a
+    /// freshly built mesh stores zero normals. When the stored normal is
+    /// non-finite or effectively zero-length (a degenerate, zero-area face) the
+    /// lift collapses to nothing and the centre stays at the flat base,
+    /// regardless of `offset` (§8 degenerate case).
     ///
     /// `offset` is a signed world-space distance by default; positive lifts
     /// along the normal, negative against it. When `use_relative_offset` is set
@@ -230,17 +243,14 @@ impl LoopMesh {
         };
 
         // §4 — the optional normal lift. The direction is the input face's
-        // current outward unit normal (§4.1); recompute it for this face so a
-        // stale stored normal can't tilt the lift. A degenerate (zero-area)
-        // face has no well-defined normal — the normal-computation fallback can
-        // hand back a non-finite or zero-length vector — so we treat any such
-        // normal as "no lift" and the centre stays at the flat base, regardless
-        // of `offset` (§8 degenerate case). The scale (§4.2) is the mean
+        // stored normal, as the caller left it (§4.1). A degenerate (zero-area)
+        // face stores a non-finite or zero-length normal once refreshed, so we
+        // treat any such normal as "no lift" and the centre stays at the flat
+        // base, regardless of `offset` (§8 degenerate case). The scale (§4.2) is the mean
         // corner-to-base-centre distance under `use_relative_offset`, measured
         // at the flat base centre before the lift; otherwise 1.0.
         const NORMAL_EPS_SQ: f32 = 1e-12;
         let lift = if offset != 0.0 {
-            self.face_normal_update(face);
             let face_normal = self.face_normal(face);
             if face_normal.is_finite() && face_normal.length_squared() > NORMAL_EPS_SQ {
                 let scale = if use_relative_offset {
@@ -280,7 +290,6 @@ impl LoopMesh {
         // into the face's plane, shared by the centre vertex and the apex
         // corners. Uniform weights would be exact only on a regular polygon.
         let resample_weights: Vec<f32> = if do_vertex_interp || do_loop_interp {
-            self.face_normal_update(face);
             let projection = PlaneProjection::from_normal(self.face_normal(face));
             let projected: smallvec::SmallVec<[Vec2; 8]> =
                 positions.iter().map(|&p| projection.project(p)).collect();
@@ -369,6 +378,11 @@ impl LoopMesh {
             let base = self.vertex_position(v_center);
             self.set_vertex_position(v_center, base + lift);
         }
+        // §4.1 / §5.1 step 6 — the centre takes the face's stored normal. Under
+        // `poke`, the refresh on the outermost return replaces it; the
+        // single-face entry points leave it as set here.
+        let source_normal = self.face_normal(face);
+        self.set_vertex_normal(v_center, source_normal);
 
         // Now safe to kill the original face — its loops were the source
         // for the copies above and are no longer needed.
@@ -523,6 +537,7 @@ mod tests {
         let corners = unit_square();
         let mut mesh = LoopMesh::new();
         let face = create_face_from_verts(&mut mesh, &corners);
+        mesh.calc_face_normals();
         let v_center = mesh.face_poke_offset(face, CenterMode::Mean, 2.0, false);
         let got = mesh.vertex_position(v_center);
         assert!((got.x - 0.5).abs() < 1e-5 && (got.y - 0.5).abs() < 1e-5);
@@ -553,11 +568,13 @@ mod tests {
         let corners = unit_square();
         let mut up_mesh = LoopMesh::new();
         let up_face = create_face_from_verts(&mut up_mesh, &corners);
+        up_mesh.calc_face_normals();
         let up = up_mesh.face_poke_offset(up_face, CenterMode::Mean, 1.0, false);
         let up_z = up_mesh.vertex_position(up).z;
 
         let mut down_mesh = LoopMesh::new();
         let down_face = create_face_from_verts(&mut down_mesh, &corners);
+        down_mesh.calc_face_normals();
         let down = down_mesh.face_poke_offset(down_face, CenterMode::Mean, -1.0, false);
         let down_z = down_mesh.vertex_position(down).z;
 
@@ -576,6 +593,7 @@ mod tests {
         let corners = unit_square();
         let mut mesh = LoopMesh::new();
         let face = create_face_from_verts(&mut mesh, &corners);
+        mesh.calc_face_normals();
         let v_center = mesh.face_poke_offset(face, CenterMode::Mean, 1.0, true);
         let lift = mesh.vertex_position(v_center).z.abs();
         let expected = 0.5_f32.sqrt();
@@ -592,11 +610,13 @@ mod tests {
         let corners = unit_square();
         let mut abs_mesh = LoopMesh::new();
         let abs_face = create_face_from_verts(&mut abs_mesh, &corners);
+        abs_mesh.calc_face_normals();
         let abs_v = abs_mesh.face_poke_offset(abs_face, CenterMode::Mean, 1.0, false);
         let abs_z = abs_mesh.vertex_position(abs_v).z.abs();
 
         let mut rel_mesh = LoopMesh::new();
         let rel_face = create_face_from_verts(&mut rel_mesh, &corners);
+        rel_mesh.calc_face_normals();
         let rel_v = rel_mesh.face_poke_offset(rel_face, CenterMode::Mean, 1.0, true);
         let rel_z = rel_mesh.vertex_position(rel_v).z.abs();
 
@@ -626,6 +646,7 @@ mod tests {
         for use_relative in [false, true] {
             let mut mesh = LoopMesh::new();
             let face = create_face_from_verts(&mut mesh, &corners);
+            mesh.calc_face_normals();
             let v_center = mesh.face_poke_offset(face, CenterMode::Mean, 5.0, use_relative);
             let got = mesh.vertex_position(v_center);
             assert!(
@@ -831,6 +852,7 @@ mod tests {
         let corners = irregular_corners();
         let mut mesh = LoopMesh::new();
         let face = create_face_from_verts(&mut mesh, &corners);
+        mesh.calc_face_normals();
         let mask = mesh
             .register_vertex_attribute(ElementAttributeDesc::numeric("mask", AttrType::F32))
             .unwrap();
@@ -894,5 +916,80 @@ mod tests {
             }
         }
         assert_eq!(apex_corners, 4);
+    }
+
+    /// §4.1: the lift reads the face's stored normal. Lifting a corner of the
+    /// refreshed flat square without a refresh leaves it at +Z, so the centre
+    /// rises straight up from its base, not along the tilted normal.
+    #[test]
+    fn offset_lift_reads_stale_stored_normal() {
+        let corners = unit_square();
+        let mut mesh = LoopMesh::new();
+        let face = create_face_from_verts(&mut mesh, &corners);
+        mesh.calc_face_normals();
+        let lifted_corner = mesh.face_vert_keys(face)[2];
+        mesh.set_vertex_position(lifted_corner, Vec3::new(1.0, 1.0, 1.0));
+        let moved: Vec<Vec3> = mesh
+            .face_vert_keys(face)
+            .iter()
+            .map(|&v| mesh.vertex_position(v))
+            .collect();
+        let offset = 0.5_f32;
+        let v_center = mesh.face_poke_offset(face, CenterMode::Mean, offset, false);
+        let expected = uniform_mean(&moved) + Vec3::Z * offset;
+        let got = mesh.vertex_position(v_center);
+        assert!(
+            got.distance(expected) < 1e-6,
+            "centre {got:?} != base lifted along the stored +Z normal {expected:?}"
+        );
+    }
+
+    /// §6.1 step 1: the resample projects along the face's stored normal. The
+    /// right trapezoid of POKE §6.1 gets unequal mean-value weights at its
+    /// corner average. Lifting a corner by 3 without a refresh keeps the
+    /// stored +Z, whose projection is still the flat trapezoid, so the centre
+    /// takes those weights; the lifted face's own normal is `y`-dominant.
+    #[test]
+    fn resample_plane_reads_stale_stored_normal() {
+        use super::super::mean_value::{mean_value_weights, PlaneProjection};
+
+        let corners = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let values = [0.0_f32, 10.0, 20.0, 30.0];
+        let projection = PlaneProjection::from_normal(Vec3::Z);
+        let projected: Vec<_> = corners.iter().map(|&p| projection.project(p)).collect();
+        let weights = mean_value_weights(&projected, projection.project(uniform_mean(&corners)));
+        let total: f32 = weights.iter().sum();
+        let expected = weights.iter().zip(&values).map(|(w, v)| w * v).sum::<f32>() / total;
+        assert!(
+            (expected - 15.0).abs() > 0.1,
+            "the witness must tell the weights from uniform"
+        );
+
+        let mut mesh = LoopMesh::new();
+        let face = create_face_from_verts(&mut mesh, &corners);
+        mesh.calc_face_normals();
+        let weight = mesh
+            .register_vertex_attribute(ElementAttributeDesc::numeric("weight", AttrType::F32))
+            .unwrap();
+        let face_verts = mesh.face_vert_keys(face);
+        for (&vertex, &value) in face_verts.iter().zip(&values) {
+            mesh.vertex_attribs_mut()
+                .set_f32(weight, vertex.as_usize(), value);
+        }
+        mesh.set_vertex_position(face_verts[2], Vec3::new(1.0, 1.0, 3.0));
+        let v_center = mesh.face_poke_mode(face, CenterMode::Mean);
+        let got = mesh
+            .vertex_attribs()
+            .get_f32(weight, v_center.as_usize())
+            .unwrap();
+        assert!(
+            (got - expected).abs() < 1e-5,
+            "centre weight {got} != {expected} from the stored +Z projection"
+        );
     }
 }

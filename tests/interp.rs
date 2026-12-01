@@ -188,6 +188,8 @@ fn face_poke_centre_vertex_is_uniform_average() {
     mesh.vertex_attribs_mut()
         .set_vec3(color, verts[3].as_usize(), [1.0, 1.0, 1.0]);
 
+    // The §6.1 resample projects along the stored face normal.
+    mesh.calc_face_normals();
     let v_centre = mesh.face_poke(f);
     let got = mesh
         .vertex_attribs()
@@ -505,6 +507,8 @@ fn face_poke_centre_loops_average_corner_uvs() {
         [s[0] / verts.len() as f32, s[1] / verts.len() as f32]
     };
 
+    // The §6.1 resample projects along the stored face normal.
+    mesh.calc_face_normals();
     let v_centre = mesh.face_poke(f);
 
     // For every spawned face, find its loop at v_centre and verify the UV
