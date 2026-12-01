@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use std::f32::consts::{PI, TAU};
+
 use glam::Vec3;
 
 use crate::loopmesh::*;
@@ -247,49 +249,51 @@ impl LoopMesh {
         }
     }
 
-    /// §10 — cap a loose vert cloud with one n-gon. Fit a plane through the
-    /// verts' centroid, sort the verts by angle around the centroid in that
-    /// plane (a best-effort rotational order, not a hull), build one n-gon over
-    /// the sorted ring (its boundary edges no-duplicate), stamp the caller's
-    /// material / smooth, and pull each corner's loop data from any existing
-    /// face across a shared edge — the caller's stamp survives.
+    /// §10 — cap a loose vert cloud with one n-gon. Sort the verts clockwise
+    /// about the §10.1 reference normal, starting at the vert farthest from the
+    /// centroid (§10.2) — a rotational order, not a hull — then build one n-gon
+    /// over the sorted ring, its boundary edges no-duplicate (§10.3), stamp the
+    /// caller's material / smooth, and pull each corner's loop data from any
+    /// existing face across a shared edge — the caller's stamp survives.
+    ///
+    /// The §10.3 winding vote over ring edges that already carry a face is not
+    /// applied here: every cap follows the sorted order, which is exact for a
+    /// free cloud (no face on any ring edge).
     fn contextual_create_vert_cloud_ngon(
         &mut self,
         verts: &[VertexKey],
         params: ContextualCreateParams,
     ) -> FaceKey {
-        let centroid = self.contextual_create_centroid(verts);
-        let normal = self.contextual_create_fit_plane_normal(verts, centroid);
+        let (reference_normal, centroid, far_vert) =
+            self.contextual_create_cloud_reference_normal(verts);
 
-        // In-plane orthonormal basis (axis_u, axis_w) for the angular sort.
-        let reference = if normal.x.abs() < 0.9 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
-        let mut axis_u = (reference - normal * reference.dot(normal)).normalize_or_zero();
-        if axis_u.length_squared() < 1e-12 {
-            axis_u = normal.any_orthonormal_vector();
+        let project = |offset: Vec3| offset - reference_normal * offset.dot(reference_normal);
+        let start_direction = project(self.vertex_position(far_vert) - centroid);
+        let mut keyed: Vec<(f32, VertexKey)> = verts
+            .iter()
+            .map(|&vertex| {
+                let offset = project(self.vertex_position(vertex) - centroid);
+                (
+                    cloud_clockwise_key(start_direction, offset, reference_normal),
+                    vertex,
+                )
+            })
+            .collect();
+        keyed.sort_unstable_by(|lhs, rhs| lhs.0.total_cmp(&rhs.0));
+
+        // Ring edge i joins s[i-1] → s[i], minted closing edge first. The face
+        // starts at the last sorted vert so its loop i runs along ring edge i.
+        let count = keyed.len();
+        let mut ring_verts: Vec<VertexKey> = Vec::with_capacity(count);
+        let mut ring_edges: Vec<EdgeKey> = Vec::with_capacity(count);
+        for index in 0..count {
+            let previous = keyed[(index + count - 1) % count].1;
+            ring_verts.push(previous);
+            ring_edges
+                .push(self.create_edge([previous, keyed[index].1], EdgeCreateFlags::NO_DUPLICATE));
         }
-        let axis_w = normal.cross(axis_u);
 
-        let mut ring: Vec<VertexKey> = verts.to_vec();
-        // Compute each vert's plane-relative angle once (O(n) atan2), keyed on a
-        // monotonic total-order transform of the f32 so the stable sort keeps
-        // input order on ties. Adding 0.0 folds −0.0 onto +0.0, so equal-angle
-        // ties compare equal exactly as the prior `partial_cmp` did.
-        ring.sort_by_cached_key(|&v| {
-            let offset = self.vertex_position(v) - centroid;
-            let angle = offset.dot(axis_w).atan2(offset.dot(axis_u)) + 0.0;
-            let bits = angle.to_bits();
-            if bits >> 31 == 1 {
-                !bits
-            } else {
-                bits | 0x8000_0000
-            }
-        });
-
-        let face = self.face_create_verts(&ring, FaceCreateFlags::NO_DUPLICATE);
+        let face = self.face_create(&ring_verts, &ring_edges, FaceCreateFlags::NO_DUPLICATE);
         self.set_face_material_index(face, params.mat_nr);
         self.set_face_smooth(face, params.use_smooth);
 
@@ -303,51 +307,114 @@ impl LoopMesh {
         face
     }
 
-    fn contextual_create_centroid(&self, verts: &[VertexKey]) -> Vec3 {
-        let mut centroid = Vec3::ZERO;
-        for &vertex in verts {
-            centroid += self.vertex_position(vertex);
-        }
-        centroid / verts.len() as f32
-    }
+    /// §10.1 — the reference normal from the centroid and up to four extreme
+    /// verts, all in single precision and in input order. Every pick keeps its
+    /// running best unless strictly beaten, so ties go to the earliest vert;
+    /// on a mirror-symmetric cloud that tie is what fixes the normal's sign.
+    /// Returns `(reference_normal, centroid, far_vert)`.
+    fn contextual_create_cloud_reference_normal(
+        &self,
+        verts: &[VertexKey],
+    ) -> (Vec3, Vec3, VertexKey) {
+        const NON_EMPTY: &str = "the vert cloud has more than two verts";
+        let position = |vertex: VertexKey| self.vertex_position(vertex);
+        let weight = 1.0 / verts.len() as f32;
+        let centroid = verts
+            .iter()
+            .fold(Vec3::ZERO, |sum, &vertex| sum + position(vertex) * weight);
 
-    /// Least-squares plane normal through `centroid`: the null direction of the
-    /// centered covariance matrix, taken as the longest pairwise cross product
-    /// of its rows (exact for a coplanar cloud, best-effort otherwise). The
-    /// sign is not determinate — §10 compares winding orientation-tolerantly.
-    fn contextual_create_fit_plane_normal(&self, verts: &[VertexKey], centroid: Vec3) -> Vec3 {
-        let mut covariance = [[0.0f32; 3]; 3];
-        for &vertex in verts {
-            let offset = self.vertex_position(vertex) - centroid;
-            let coords = [offset.x, offset.y, offset.z];
-            for row in 0..3 {
-                for col in 0..3 {
-                    covariance[row][col] += coords[row] * coords[col];
-                }
-            }
-        }
-        let rows = [
-            Vec3::from(covariance[0]),
-            Vec3::from(covariance[1]),
-            Vec3::from(covariance[2]),
-        ];
-        let candidates = [
-            rows[0].cross(rows[1]),
-            rows[1].cross(rows[2]),
-            rows[2].cross(rows[0]),
-        ];
-        let mut normal = candidates[0];
-        for candidate in &candidates[1..] {
-            if candidate.length_squared() > normal.length_squared() {
-                normal = *candidate;
-            }
-        }
-        let normal = normal.normalize_or_zero();
-        if normal.length_squared() < 1e-12 {
-            Vec3::Z
+        let far_vert = first_max_by(verts, None, |vertex| {
+            (position(vertex) - centroid).length_squared()
+        })
+        .expect(NON_EMPTY);
+        let far_direction = LoopMesh::normalize_or_zero(position(far_vert) - centroid);
+        let perpendicular = |vertex: VertexKey| {
+            let offset = position(vertex) - centroid;
+            offset - far_direction * offset.dot(far_direction)
+        };
+        let side_vert = first_max_by(verts, Some(far_vert), |vertex| {
+            perpendicular(vertex).length_squared()
+        })
+        .expect(NON_EMPTY);
+
+        let reference_normal = if verts.len() == 3 {
+            LoopMesh::normalize_or_zero(
+                (position(far_vert) - centroid).cross(position(side_vert) - centroid),
+            )
         } else {
-            normal
+            let side_direction = LoopMesh::normalize_or_zero(perpendicular(side_vert));
+            let far_opposite = first_min_by(verts, Some(far_vert), |vertex| {
+                position(vertex).dot(far_direction)
+            })
+            .expect(NON_EMPTY);
+            let side_opposite = first_min_by(verts, Some(side_vert), |vertex| {
+                position(vertex).dot(side_direction)
+            })
+            .expect(NON_EMPTY);
+            LoopMesh::normalize_or_zero(
+                (position(far_vert) - position(far_opposite))
+                    .cross(position(side_vert) - position(side_opposite)),
+            )
+        };
+        (reference_normal, centroid, far_vert)
+    }
+}
+
+/// §10.1 — the first vert in `verts` order (skipping `skip`) whose `measure`
+/// is strictly greatest; a later equal value never replaces it.
+fn first_max_by(
+    verts: &[VertexKey],
+    skip: Option<VertexKey>,
+    measure: impl Fn(VertexKey) -> f32,
+) -> Option<VertexKey> {
+    first_strictly_better_by(verts, skip, measure, |value, best| value > best)
+}
+
+/// §10.1 — the first vert in `verts` order (skipping `skip`) whose `measure`
+/// is strictly least; a later equal value never replaces it.
+fn first_min_by(
+    verts: &[VertexKey],
+    skip: Option<VertexKey>,
+    measure: impl Fn(VertexKey) -> f32,
+) -> Option<VertexKey> {
+    first_strictly_better_by(verts, skip, measure, |value, best| value < best)
+}
+
+fn first_strictly_better_by(
+    verts: &[VertexKey],
+    skip: Option<VertexKey>,
+    measure: impl Fn(VertexKey) -> f32,
+    is_better: impl Fn(f32, f32) -> bool,
+) -> Option<VertexKey> {
+    let mut best: Option<(f32, VertexKey)> = None;
+    for &vertex in verts {
+        if Some(vertex) == skip {
+            continue;
         }
+        let value = measure(vertex);
+        if best.is_none_or(|(best_value, _)| is_better(value, best_value)) {
+            best = Some((value, vertex));
+        }
+    }
+    best.map(|(_, vertex)| vertex)
+}
+
+/// §10.2 — the clockwise sort key of in-plane offset `offset` against
+/// `start_direction`, seen from the tip of `reference_normal`. The half-chord
+/// arcsine keeps the start vert at exactly 0; a zero `offset` (a vert on the
+/// centroid) normalizes to zero and lands on the first arm, keying π/3.
+fn cloud_clockwise_key(start_direction: Vec3, offset: Vec3, reference_normal: Vec3) -> f32 {
+    let start_unit = LoopMesh::normalize_or_zero(start_direction);
+    let offset_unit = LoopMesh::normalize_or_zero(offset);
+    let theta = if start_unit.dot(offset_unit) >= 0.0 {
+        2.0 * ((start_unit - offset_unit).length() / 2.0).min(1.0).asin()
+    } else {
+        PI - 2.0 * ((start_unit + offset_unit).length() / 2.0).min(1.0).asin()
+    };
+    if start_direction.cross(offset).dot(reference_normal) > 0.0 {
+        TAU - theta
+    } else {
+        theta
     }
 }
 
@@ -677,6 +744,143 @@ mod tests {
         assert_eq!(mesh.face_material_index(cap), 0, "default material slot 0");
         assert!(!mesh.is_face_smooth(cap), "default cap is flat");
         assert_eq!(mesh.edge_count(), 5);
+        mesh.validate_topology();
+    }
+
+    fn face_vertex_cycle(mesh: &LoopMesh, face: FaceKey) -> Vec<VertexKey> {
+        mesh.iter_face_loops(face)
+            .map(|corner| mesh.loop_vertex(corner))
+            .collect()
+    }
+
+    #[test]
+    fn free_cloud_winds_clockwise_about_reference_normal() {
+        // §10.1 — an asymmetric cloud with no picking ties: a = p0 (farthest
+        // from c), b = p3, a_opp = p2, b_opp = p1, so
+        // nor = (p0 − p2) × (p3 − p1) = −Z. §10.2 sorts clockwise about −Z
+        // from p0: p0, p1, p2, p3. §10.3 builds the face from s[n−1] in sorted
+        // order, closing edge first, so the face normal is −nor = +Z.
+        let mut mesh = LoopMesh::new();
+        let p0 = mesh.create_vertex(Vec3::new(3.0, 0.0, 0.0));
+        let p1 = mesh.create_vertex(Vec3::new(0.0, 1.0, 0.0));
+        let p2 = mesh.create_vertex(Vec3::new(-1.0, 0.0, 0.0));
+        let p3 = mesh.create_vertex(Vec3::new(0.0, -2.0, 0.0));
+
+        // Listed out of sorted order: the sort, not `geom`, decides the ring.
+        let out = mesh.contextual_create(
+            &[p2.into(), p0.into(), p3.into(), p1.into()],
+            ContextualCreateParams::default(),
+        );
+
+        let cap = out.faces()[0];
+        assert_eq!(
+            face_vertex_cycle(&mesh, cap),
+            vec![p3, p0, p1, p2],
+            "face starts at s[n-1] and follows the sort"
+        );
+        assert!(mesh.face_normal(cap).z > 0.99, "face normal is −nor = +Z");
+        let edge_order: Vec<[VertexKey; 2]> = mesh
+            .edge_keys()
+            .into_iter()
+            .map(|edge| mesh.edge_vertices(edge))
+            .collect();
+        assert_eq!(
+            edge_order,
+            vec![[p3, p0], [p0, p1], [p1, p2], [p2, p3]],
+            "ring edges minted closing edge first, each from s[i-1]"
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn free_pentagon_cloud_winds_against_its_listing() {
+        // §10.3 worked example — five verts listed counter-clockwise on the unit
+        // circle; the reference picks give nor = +Z and the cap runs
+        // 0° → 288° → 216° → 144° → 72°, face normal −Z.
+        let mut mesh = LoopMesh::new();
+        let verts = ring_verts(&mut mesh, 5, 1.0);
+        let geom: Vec<GeomKey> = verts.iter().map(|&v| v.into()).collect();
+
+        let out = mesh.contextual_create(&geom, ContextualCreateParams::default());
+
+        let cap = out.faces()[0];
+        assert!(mesh.face_normal(cap).z < -0.99, "face normal is −Z");
+        let cycle = face_vertex_cycle(&mesh, cap);
+        let start = cycle.iter().position(|&v| v == verts[0]).unwrap();
+        let from_zero: Vec<VertexKey> = (0..5).map(|i| cycle[(start + i) % 5]).collect();
+        assert_eq!(
+            from_zero,
+            vec![verts[0], verts[4], verts[3], verts[2], verts[1]]
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn side_vert_tie_goes_to_earliest_in_input_order() {
+        // §10.1 — the kite's centroid is exactly the origin, so `(−1, ±1)` tie
+        // exactly for `side_vert` and the earlier one in `geom` wins. Listing
+        // them in the other order flips the reference normal, so the cap.
+        let build = |plus_first: bool| {
+            let mut mesh = LoopMesh::new();
+            let far = mesh.create_vertex(Vec3::new(3.0, 0.0, 0.0));
+            let plus = mesh.create_vertex(Vec3::new(-1.0, 1.0, 0.0));
+            let minus = mesh.create_vertex(Vec3::new(-1.0, -1.0, 0.0));
+            let back = mesh.create_vertex(Vec3::new(-1.0, 0.0, 0.0));
+            let geom: Vec<GeomKey> = if plus_first {
+                vec![far.into(), plus.into(), minus.into(), back.into()]
+            } else {
+                vec![far.into(), minus.into(), plus.into(), back.into()]
+            };
+            let out = mesh.contextual_create(&geom, ContextualCreateParams::default());
+            let cap = out.faces()[0];
+            mesh.validate_topology();
+            (
+                face_vertex_cycle(&mesh, cap),
+                mesh.face_normal(cap),
+                [far, plus, minus, back],
+            )
+        };
+
+        // +y first: reference normal +Z, clockwise sort far, minus, back, plus.
+        let (cycle, normal, [far, plus, minus, back]) = build(true);
+        assert_eq!(cycle, vec![plus, far, minus, back]);
+        assert!(normal.z < -0.99, "face normal is −Z");
+
+        // −y first: reference normal −Z, sort far, plus, back, minus.
+        let (cycle, normal, [far, plus, minus, back]) = build(false);
+        assert_eq!(cycle, vec![minus, far, plus, back]);
+        assert!(normal.z > 0.99, "face normal is +Z");
+    }
+
+    #[test]
+    fn centroid_vert_keys_pi_over_three() {
+        // §10.2 — a vert on the centroid has a zero in-plane offset and keys
+        // π/3, after `far_vert` (0) and before `minus` (3π/4). Reference normal
+        // is +Z (`plus` wins the exact `side_vert` tie), so `plus` keys 5π/4.
+        assert_eq!(
+            super::cloud_clockwise_key(Vec3::X, Vec3::ZERO, Vec3::Z),
+            2.0 * 0.5f32.asin()
+        );
+        assert_eq!(
+            super::cloud_clockwise_key(Vec3::X, Vec3::X * 2.0, Vec3::Z),
+            0.0
+        );
+
+        let mut mesh = LoopMesh::new();
+        let far = mesh.create_vertex(Vec3::new(2.0, 0.0, 0.0));
+        let plus = mesh.create_vertex(Vec3::new(-1.0, 1.0, 0.0));
+        let minus = mesh.create_vertex(Vec3::new(-1.0, -1.0, 0.0));
+        let centre = mesh.create_vertex(Vec3::ZERO);
+        let out = mesh.contextual_create(
+            &[far.into(), plus.into(), minus.into(), centre.into()],
+            ContextualCreateParams::default(),
+        );
+
+        let cap = out.faces()[0];
+        assert_eq!(
+            face_vertex_cycle(&mesh, cap),
+            vec![plus, far, centre, minus]
+        );
         mesh.validate_topology();
     }
 
