@@ -287,11 +287,20 @@ impl LoopMesh {
         let mut protected_edges: std::collections::HashSet<EdgeKey> =
             std::collections::HashSet::new();
 
+        // §3 — one fill normal for the whole call, derived from every input
+        // edge, so disjoint regions share a projection and a default winding.
+        let (fill_normal, normal_was_derived) = match params.normal {
+            Some(n) if n.length_squared() > MIN_NORMAL_LEN_SQ => (n.normalize(), false),
+            _ => (self.triangle_fill_derive_normal(edges), true),
+        };
+
         if let Some(loop_verts) = self.triangle_fill_order_single_loop(edges) {
             // Fast path: the whole edge set is one simple closed loop.
             self.triangle_fill_region(
                 &[loop_verts],
                 edges,
+                fill_normal,
+                normal_was_derived,
                 params,
                 &mut interior_edges,
                 &mut created_faces,
@@ -301,10 +310,12 @@ impl LoopMesh {
             // §1.2 region-discovery path: multiple loops, an annulus/hole, an
             // open chain, or loose edges. Decompose the net into regions, trim
             // dangling edges, and fill each region (holes left empty).
-            for region_loops in self.triangle_fill_discover_regions(edges) {
+            for region_loops in self.triangle_fill_discover_regions(edges, fill_normal) {
                 self.triangle_fill_region(
                     &region_loops,
                     edges,
+                    fill_normal,
+                    normal_was_derived,
                     params,
                     &mut interior_edges,
                     &mut created_faces,
@@ -348,6 +359,8 @@ impl LoopMesh {
         &mut self,
         region_loops: &[Vec<VertexKey>],
         boundary_edges: &[EdgeKey],
+        fill_normal: Vec3,
+        normal_was_derived: bool,
         params: &TriangleFillParams,
         interior_edges: &mut Vec<EdgeKey>,
         created_faces: &mut Vec<FaceKey>,
@@ -358,12 +371,6 @@ impl LoopMesh {
             return;
         }
 
-        // §3 — projection-plane normal: supplied (authoritative) or derived
-        // from the outer loop's corner turns.
-        let (fill_normal, normal_was_derived) = match params.normal {
-            Some(n) if n.length_squared() > MIN_NORMAL_LEN_SQ => (n.normalize(), false),
-            _ => (self.triangle_fill_derive_normal(outer), true),
-        };
         // §3 — a supplied normal sets the projection plane *and* the default
         // orientation: the fill must face `+normal` (wound CCW seen from
         // `+normal`). The `+n` frame's third axis is `+n`, so a CCW projected
@@ -613,7 +620,11 @@ impl LoopMesh {
     /// returned region is a list of closed loops: index 0 the outer loop, the
     /// rest enclosed holes. Loose edges and dangling chains (§1.2.2) are
     /// trimmed and contribute no region.
-    fn triangle_fill_discover_regions(&self, edges: &[EdgeKey]) -> Vec<Vec<Vec<VertexKey>>> {
+    fn triangle_fill_discover_regions(
+        &self,
+        edges: &[EdgeKey],
+        fill_normal: Vec3,
+    ) -> Vec<Vec<Vec<VertexKey>>> {
         // §1.2.2 — iterative leaf-trim: repeatedly drop every edge incident to
         // a valence-1 vertex until only edges that lie on a cycle survive.
         let mut surviving: Vec<EdgeKey> = Vec::new();
@@ -681,11 +692,8 @@ impl LoopMesh {
         }
 
         // §1.2.3 — coalesce components whose 2D bounding boxes overlap into one
-        // region (no point-in-polygon / nesting test). The projection plane is
-        // derived per-region later; for the box test, project on whichever
-        // plane the region's first loop derives — close enough for the overlap
-        // decision, which only chooses which loops share a sweep.
-        self.triangle_fill_coalesce_regions(component_loops)
+        // region (no point-in-polygon / nesting test), boxed in the fill plane.
+        self.triangle_fill_coalesce_regions(component_loops, fill_normal)
     }
 
     /// Order one component's vertices into its constituent closed loops. A
@@ -748,23 +756,11 @@ impl LoopMesh {
     fn triangle_fill_coalesce_regions(
         &self,
         component_loops: Vec<Vec<Vec<VertexKey>>>,
+        fill_normal: Vec3,
     ) -> Vec<Vec<Vec<VertexKey>>> {
         let component_count = component_loops.len();
 
-        // Derive one shared projection basis from the first non-empty loop so
-        // the box test is computed in a consistent plane. The overlap decision
-        // only chooses which loops share a sweep, so the exact plane is not
-        // load-bearing (§1.2.3).
-        let mut basis_normal = Vec3::Z;
-        for loops in &component_loops {
-            if let Some(first) = loops.first() {
-                if first.len() >= 3 {
-                    basis_normal = self.triangle_fill_derive_normal(first);
-                    break;
-                }
-            }
-        }
-        let (axis_u, axis_w) = axis_dominant_basis_negated(basis_normal);
+        let (axis_u, axis_w) = axis_dominant_basis_negated(fill_normal);
         let project = |mesh: &LoopMesh, v: VertexKey| {
             let p = mesh.vertex_position(v);
             Vec2::new(axis_u.dot(p), axis_w.dot(p))
@@ -804,13 +800,14 @@ impl LoopMesh {
 
         // Gather each region's loops; order so the largest-box loop is first
         // (the outer boundary, with the rest as holes).
-        let mut regions: HashMap<usize, Vec<Vec<VertexKey>>> = HashMap::new();
+        // Indexed by root component so regions come out in component order.
+        let mut regions: Vec<Vec<Vec<VertexKey>>> = vec![Vec::new(); component_count];
         for (i, loops) in component_loops.into_iter().enumerate() {
             let root = find(&mut target, i);
-            regions.entry(root).or_default().extend(loops);
+            regions[root].extend(loops);
         }
         let mut out: Vec<Vec<Vec<VertexKey>>> = Vec::new();
-        for (_, mut loops) in regions {
+        for mut loops in regions {
             loops.retain(|l| l.len() >= 3);
             if loops.is_empty() {
                 continue;
@@ -847,7 +844,9 @@ impl LoopMesh {
             return None;
         }
 
-        let start = *adjacency.keys().next()?;
+        // Walk from the first input edge's first vertex toward its second, so
+        // the loop order is fixed by the input rather than by hash order.
+        let start = self.edge_vert_keys(*edges.first()?)[0];
         let mut ordered: Vec<VertexKey> = Vec::with_capacity(adjacency.len());
         let mut current = start;
         let mut previous: Option<VertexKey> = None;
@@ -880,33 +879,55 @@ impl LoopMesh {
         Some(ordered)
     }
 
-    /// Derive a robust fill normal from the loop's corner turns (§3).
-    fn triangle_fill_derive_normal(&self, loop_verts: &[VertexKey]) -> Vec3 {
-        let n = loop_verts.len();
-
-        // §3 step 1-2: per-corner cross product, sign-normalised by a fixed,
-        // order-independent edge-length rule so the same corner always yields
-        // the same-signed normal regardless of input edge order.
-        let mut corner_normals: Vec<(f32, Vec3)> = Vec::with_capacity(n);
-        for i in 0..n {
-            let prev = self.vertex_position(loop_verts[(i + n - 1) % n]);
-            let here = self.vertex_position(loop_verts[i]);
-            let next = self.vertex_position(loop_verts[(i + 1) % n]);
-            let incoming = here - prev;
-            let outgoing = next - here;
-            let mut corner = incoming.cross(outgoing);
-            // Order-independent sign rule: flip so the corner normal is
-            // oriented consistently for the unordered pair {incoming, outgoing}.
-            // The tie-broken convention keys off the two edge lengths.
-            let incoming_len = incoming.length_squared();
-            let outgoing_len = outgoing.length_squared();
-            if outgoing_len < incoming_len {
-                corner = -corner;
+    /// Derive a robust fill normal from the corner turns of the input edge net
+    /// (§3), visiting vertices in the order they first appear as input edge
+    /// endpoints.
+    fn triangle_fill_derive_normal(&self, edges: &[EdgeKey]) -> Vec3 {
+        // Per vertex: how many input edges touch it, and the far ends of the
+        // first two (in input order).
+        let mut vertex_order: Vec<VertexKey> = Vec::with_capacity(edges.len());
+        let mut incidence: HashMap<VertexKey, (u32, [VertexKey; 2])> =
+            HashMap::with_capacity(edges.len());
+        for &edge in edges {
+            let [v0, v1] = self.edge_vert_keys(edge);
+            if v0 == v1 {
+                continue;
             }
+            for (here, far) in [(v0, v1), (v1, v0)] {
+                let entry = incidence.entry(here).or_insert_with(|| {
+                    vertex_order.push(here);
+                    (0, [far; 2])
+                });
+                if entry.0 < 2 {
+                    entry.1[entry.0 as usize] = far;
+                }
+                entry.0 += 1;
+            }
+        }
+
+        // §3 step 1-2: at each two-edge vertex, the cross product of the two
+        // outgoing edge directions, signed as longer × shorter so the result
+        // does not depend on which edge is read first. Equal lengths cross the
+        // later input edge's direction with the earlier one's.
+        let mut corner_normals: Vec<(f32, Vec3)> = Vec::with_capacity(vertex_order.len());
+        for &here in &vertex_order {
+            let (count, [first_far, second_far]) = incidence[&here];
+            if count != 2 {
+                continue;
+            }
+            let here_position = self.vertex_position(here);
+            let first_direction = self.vertex_position(first_far) - here_position;
+            let second_direction = self.vertex_position(second_far) - here_position;
+            let corner = if first_direction.length_squared() <= second_direction.length_squared() {
+                second_direction.cross(first_direction)
+            } else {
+                first_direction.cross(second_direction)
+            };
             corner_normals.push((corner.length_squared(), corner));
         }
 
-        // §3 step 3: seed from the squarest corner, align the rest.
+        // §3 step 3: seed from the squarest corner, align the rest. The sort is
+        // stable, so equal magnitudes keep input-vertex order.
         corner_normals.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut accumulated = Vec3::ZERO;
         for (magnitude, corner) in &corner_normals {
@@ -923,7 +944,7 @@ impl LoopMesh {
 
         // §3 step 4: no two-edge corner contributed — average stored normals.
         if accumulated.length_squared() <= MIN_NORMAL_LEN_SQ {
-            for &v in loop_verts {
+            for &v in &vertex_order {
                 accumulated += self.vertex_normal(v);
             }
         }
@@ -1004,7 +1025,10 @@ impl LoopMesh {
         // face never touched by an interior-edge join (e.g. the single triangle
         // of a 3-edge loop) still survives to geom.out (§1/§7).
         let mut surviving_faces: std::collections::HashSet<FaceKey> =
-            created_faces.into_iter().collect();
+            created_faces.iter().copied().collect();
+        // Every face that ever survived, in creation / join order, so geom.out
+        // lists faces in a fixed order rather than hash order.
+        let mut face_order: Vec<FaceKey> = created_faces;
         for &edge in interior_edges {
             // The edge may already be gone (killed when an earlier neighbour
             // edge's join removed it) — skip stale keys.
@@ -1049,7 +1073,9 @@ impl LoopMesh {
                     if let Some(joined) = self.faces_join(&[face_a, face_b]) {
                         surviving_faces.remove(&face_a);
                         surviving_faces.remove(&face_b);
-                        surviving_faces.insert(joined);
+                        if surviving_faces.insert(joined) {
+                            face_order.push(joined);
+                        }
                     } else {
                         result.edges.push(edge);
                     }
@@ -1064,7 +1090,8 @@ impl LoopMesh {
                 }
             }
         }
-        result.faces = surviving_faces.into_iter().collect();
+        face_order.retain(|face| surviving_faces.remove(face));
+        result.faces = face_order;
     }
 }
 
@@ -1430,6 +1457,59 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn face_normal_z_signs(mesh: &mut LoopMesh) -> Vec<bool> {
+        mesh.face_keys()
+            .into_iter()
+            .map(|face| {
+                mesh.face_normal_update(face);
+                mesh.face_normal(face).z > 0.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn derived_winding_is_deterministic_and_shared_across_regions() {
+        // §3: the derived normal comes from the input edges alone, so refilling
+        // the same input on fresh meshes must wind identically every time (no
+        // hash-order dependence), and every region of one call shares it. An
+        // axis-aligned square has exactly equal edge lengths at every corner,
+        // the case where the walk order used to decide the sign.
+        let square = |mesh: &mut LoopMesh, offset: f32| -> Vec<EdgeKey> {
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+            let verts: Vec<VertexKey> = corners
+                .iter()
+                .map(|&(x, y)| mesh.create_vertex(Vec3::new(x + offset, y, 0.0)))
+                .collect();
+            (0..4)
+                .map(|i| {
+                    mesh.create_edge(
+                        [verts[i], verts[(i + 1) % 4]],
+                        EdgeCreateFlags::NO_DUPLICATE,
+                    )
+                })
+                .collect()
+        };
+        let params = TriangleFillParams::default();
+
+        let mut first_signs: Option<Vec<bool>> = None;
+        for _ in 0..16 {
+            let mut mesh = LoopMesh::new();
+            let mut edges = square(&mut mesh, 0.0);
+            edges.extend(wire_ring_at(&mut mesh, 5, Vec3::new(5.0, 0.0, 0.0), 1.0));
+            mesh.triangle_fill(&edges, &params);
+            assert_eq!(mesh.face_count(), 2 + 3);
+            let signs = face_normal_z_signs(&mut mesh);
+            assert!(
+                signs.iter().all(|&up| up == signs[0]),
+                "both regions share one derived normal: {signs:?}"
+            );
+            match &first_signs {
+                None => first_signs = Some(signs),
+                Some(expected) => assert_eq!(&signs, expected, "winding varies run to run"),
+            }
+        }
     }
 
     #[test]
