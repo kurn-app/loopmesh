@@ -843,10 +843,7 @@ impl ElementAttributes {
 
     pub fn get_u8(&self, attr: ElementAttributeKey, slot: usize) -> Option<u8> {
         match self.attributes.get(attr.as_usize())?.storage {
-            AttributeStorage::U8(b) => self
-                .attributes_u8
-                .get(b)
-                .and_then(|v| v.get(slot).copied()),
+            AttributeStorage::U8(b) => self.attributes_u8.get(b).and_then(|v| v.get(slot).copied()),
             _ => None,
         }
     }
@@ -2383,7 +2380,10 @@ mod tests {
         assert!(mesh.vertex_attribs_mut().set_u8(flags, v0.as_usize(), 3));
         assert!(mesh.vertex_attribs_mut().set_u8(flags, v1.as_usize(), 250));
         assert_eq!(mesh.vertex_attribs().get_u8(flags, v0.as_usize()), Some(3));
-        assert_eq!(mesh.vertex_attribs().get_u8(flags, v1.as_usize()), Some(250));
+        assert_eq!(
+            mesh.vertex_attribs().get_u8(flags, v1.as_usize()),
+            Some(250)
+        );
 
         let weight = mesh
             .register_vertex_attribute(ElementAttributeDesc::numeric(
@@ -2391,7 +2391,9 @@ mod tests {
                 AttrType::F32,
             ))
             .unwrap();
-        assert!(mesh.vertex_attribs_mut().set_f32(weight, v0.as_usize(), 0.5));
+        assert!(mesh
+            .vertex_attribs_mut()
+            .set_f32(weight, v0.as_usize(), 0.5));
         assert_eq!(mesh.vertex_attribs().get_u8(weight, v0.as_usize()), None);
         assert!(!mesh.vertex_attribs_mut().set_u8(weight, v0.as_usize(), 9));
         assert_eq!(
