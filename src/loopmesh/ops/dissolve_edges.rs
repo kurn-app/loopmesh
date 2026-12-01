@@ -2,10 +2,16 @@ use smallvec::SmallVec;
 
 use crate::loopmesh::*;
 
-/// Float-noise slack on the `angle_threshold` comparisons (§5.2). Below this
-/// floor `use_verts` is forced off entirely (§1); above `π − ε` every
-/// edge-pair candidate qualifies for collapse.
-const ANGLE_EPS: f32 = 0.0001;
+/// Slack on every `angle_threshold` comparison (§5.2.6): at or below it
+/// `use_verts` is forced off entirely (§1), above `π − ε` every edge-pair
+/// candidate collapses unchecked, and a gated candidate collapses iff its
+/// angle is at most `angle_threshold − ε`. The value is `0.0001` converted
+/// from radians to degrees and then used as radians (≈ 0.0057), not `0.0001`.
+const ANGLE_EPS: f32 = 0.0001 * (180.0 / std::f32::consts::PI);
+
+/// Squared length at or below which a direction normalises to zero instead of
+/// to a NaN in [`unsigned_angle`] (§5.2.4).
+const ZERO_DIRECTION_LENGTH_SQUARED: f32 = 1.0e-35;
 
 /// Parameters controlling [`LoopMesh::dissolve_edges`].
 ///
@@ -20,8 +26,7 @@ const ANGLE_EPS: f32 = 0.0001;
 #[derive(Clone, Copy)]
 pub struct DissolveEdgesParams {
     /// Post-pass: collapse adjacent verts that became edge-pairs after the
-    /// per-edge merges (§5). Supported with a wide or near-zero
-    /// `angle_threshold` (see the type docs).
+    /// per-edge merges (§5), gated by `angle_threshold`.
     pub use_verts: bool,
     /// Pre-pass: triangulate n-gon corners around verts that would become
     /// edge-pairs after the merges (§4). Runs before any per-edge merge.
@@ -30,7 +35,8 @@ pub struct DissolveEdgesParams {
     /// At the default `π` every edge-pair candidate collapses; at `0` the
     /// `use_verts` pass is short-circuited entirely (§1); at an intermediate
     /// value each still-edge-pair candidate's collapse is gated on its
-    /// blended dihedral angle being strictly below `angle_threshold − ε`.
+    /// blended edge-pair angle being at or below `angle_threshold − ε`
+    /// (§5.2.6).
     pub angle_threshold: f32,
 }
 
@@ -65,11 +71,11 @@ enum UseVertsMode {
     /// Post-pass disabled: either `use_verts` was off, or the threshold sits
     /// at/below the epsilon floor and forces it off (§1).
     Off,
-    /// Threshold at/above `π − ε` (the `dissolve_all` fast path): every
+    /// Threshold strictly above `π − ε` (the `dissolve_all` fast path): every
     /// still-edge-pair candidate collapses without an angle test (§5.2
     /// default branch / §6.5 sub-step 3 first bullet).
     CollapseAll,
-    /// Intermediate threshold (above `ε`, below `π − ε`): each still-edge-pair
+    /// Intermediate threshold (above `ε`, at or below `π − ε`): each still-edge-pair
     /// candidate's collapse is gated by the §5.2 blended-angle test against
     /// the carried threshold, unless the candidate was reached via the §5.1
     /// chain-walk (chain verts always collapse — the §6.5 chain override).
@@ -621,7 +627,7 @@ impl LoopMesh {
     ///   math.
     /// - [`UseVertsMode::Gated`] keeps a candidate iff it is a chain terminus
     ///   (`chain_target`, the §6.5 chain override) or its blended angle is
-    ///   strictly below `angle_threshold − ε` (§5.2.6).
+    ///   at or below `angle_threshold − ε` (§5.2.6).
     fn dissolve_edges_collapse_marked_candidates(
         &mut self,
         marked: crate::op_flags::VertOpFlagLayer,
@@ -648,7 +654,7 @@ impl LoopMesh {
                         true
                     } else {
                         let angle = self.blended_edge_pair_angle(vertex);
-                        angle < angle_threshold - ANGLE_EPS
+                        angle <= angle_threshold - ANGLE_EPS
                     }
                 }
             };
@@ -684,12 +690,15 @@ impl LoopMesh {
     /// (§5.2.2) is taken *only* when the vert's primary edge `v.e` still
     /// flanks two distinct faces post-merge; then both flanking faces' normals
     /// are recomputed live (their cached normals are stale after the merges),
-    /// the raw-blend factor `r = clamp(−dot(no_a, no_b), 0, 1)` and the
-    /// normal-axis angle `α_normal = π − ∠axis(v_a, v, v_b, v.no)` are formed,
-    /// and the result is `lerp(α_raw, α_normal, r)`. When the branch is not
-    /// taken — single-face perimeter edge, wire, or non-manifold `v.e` — the
-    /// result is exactly `α_raw` (§5.2.2 no-live-two-face-edge fallback), which
-    /// is the common inverse-of-a-cut case (§5.2.5).
+    /// the raw factor `r = clamp(−dot(no_a, no_b), 0, 1)` and the normal-axis
+    /// angle `α_normal = π − ∠axis(v_a, v, v_b, v.no)` are formed, and the
+    /// result is `r · α_raw + (1 − r) · α_normal`: `r` weights the *raw* angle,
+    /// so every fold up to 90° (`r = 0`) reads the normal-axis angle alone.
+    /// `v.no` is the stored vertex normal, never recomputed or renormalised
+    /// here. When the branch is not taken — single-face perimeter edge, wire,
+    /// or non-manifold `v.e` — the result is exactly `α_raw` (the `r = 1` end
+    /// of the blend, §5.2.2 no-live-two-face-edge fallback), which is the
+    /// common inverse-of-a-cut case (§5.2.5).
     fn blended_edge_pair_angle(&self, vertex: VertexKey) -> f32 {
         let pi = std::f32::consts::PI;
 
@@ -727,14 +736,15 @@ impl LoopMesh {
         // positions; the cached per-face normals are stale after the merges.
         let normal_a = self.face_compute_normal(face_a);
         let normal_b = self.face_compute_normal(face_b);
-        let raw_blend = (-normal_a.dot(normal_b)).clamp(0.0, 1.0);
+        let raw_factor = (-normal_a.dot(normal_b)).clamp(0.0, 1.0);
 
-        // §5.2.3 — unsigned corner angle in the plane ⊥ `v.no`.
+        // §5.2.3 — unsigned corner angle in the plane ⊥ `v.no`. The stored
+        // normal is used as-is: a zero one leaves `α_normal == α_raw` (§5.2.4).
         let axis = self.vertex_normal(vertex);
         let normal_angle = pi - corner_angle_on_axis(position_a, position, position_b, axis);
 
-        // §5.2.2 — lerp toward the normal-axis angle as the dihedral folds.
-        raw_angle + raw_blend * (normal_angle - raw_angle)
+        // §5.2.2 — the raw angle only gains weight past a 90° fold.
+        raw_factor * raw_angle + (1.0 - raw_factor) * normal_angle
     }
 
     /// §5.2.2 helper — the two distinct faces flanking `edge` in the current
@@ -838,27 +848,49 @@ impl LoopMesh {
 }
 
 /// §5.2.1 — the corner angle `∠(corner_a, apex, corner_b)`: the unsigned angle
-/// at `apex` between the two edge directions, in `[0, π]`. Uses glam's
-/// `angle_between`, the safe angle-between-vectors primitive that clamps its
-/// argument and returns a finite angle rather than a NaN on degenerate input
-/// (§5.2.4).
+/// at `apex` between the two edge directions, in `[0, π]`, via
+/// [`unsigned_angle`] so a zero edge direction follows §5.2.4.
 fn corner_angle(corner_a: Vec3, apex: Vec3, corner_b: Vec3) -> f32 {
-    (corner_a - apex).angle_between(corner_b - apex)
+    unsigned_angle(corner_a - apex, corner_b - apex)
+}
+
+/// §5.2.4 — the unsigned angle between two directions, in `[0, π]`, taken from
+/// the chord between their normalised forms. A direction too short to
+/// normalise becomes the zero vector rather than a NaN, which pins the
+/// degenerate outcomes: one zero direction gives `π/3`, two give `0`.
+fn unsigned_angle(direction_a: Vec3, direction_b: Vec3) -> f32 {
+    let unit_a = normalize_or_zero_below_floor(direction_a);
+    let unit_b = normalize_or_zero_below_floor(direction_b);
+    if unit_a.dot(unit_b) >= 0.0 {
+        2.0 * (0.5 * (unit_a - unit_b).length()).asin()
+    } else {
+        std::f32::consts::PI - 2.0 * (0.5 * (unit_a + unit_b).length()).asin()
+    }
+}
+
+fn normalize_or_zero_below_floor(direction: Vec3) -> Vec3 {
+    let length_squared = direction.length_squared();
+    if length_squared > ZERO_DIRECTION_LENGTH_SQUARED {
+        direction / length_squared.sqrt()
+    } else {
+        Vec3::ZERO
+    }
 }
 
 /// §5.2.3 — the corner angle at `apex` after projecting both edge directions
 /// into the plane through the origin perpendicular to `axis`. The result is
 /// the unsigned angle between the projected directions, in `[0, π]`; there is
-/// no winding sign. `axis` is taken as a unit vector (`v.no` is stored
-/// normalised). A near-zero projected direction (an incident edge nearly
-/// parallel to `axis`) flows through the same safe angle primitive as
-/// [`corner_angle`] (§5.2.4).
+/// no winding sign. `axis` is the stored `v.no`, deliberately not
+/// renormalised: a non-unit axis removes the wrong amount from each direction
+/// and a zero axis removes nothing, both as specified (§5.2.4). A zero
+/// projected direction (an incident edge parallel to `axis`) goes through the
+/// same [`unsigned_angle`] rule as [`corner_angle`] (§5.2.4).
 fn corner_angle_on_axis(corner_a: Vec3, apex: Vec3, corner_b: Vec3, axis: Vec3) -> f32 {
     let direction_a = corner_a - apex;
     let direction_b = corner_b - apex;
     let projected_a = direction_a - direction_a.dot(axis) * axis;
     let projected_b = direction_b - direction_b.dot(axis) * axis;
-    projected_a.angle_between(projected_b)
+    unsigned_angle(projected_a, projected_b)
 }
 
 #[cfg(test)]
@@ -1692,7 +1724,7 @@ mod tests {
     /// both endpoints (verts 1 and 2) land on the single merged-face perimeter,
     /// so each candidate's primary edge has only one flanking face — the §5.2.2
     /// face-pair branch is *not* taken and `α = α_raw = π/2 ≈ 1.5708`. Since
-    /// `1.5708 ≥ 0.5 − ε`, both collapses are rejected. Net `−1 E, −1 F`,
+    /// `1.5708 > 0.5 − ε`, both collapses are rejected. Net `−1 E, −1 F`,
     /// 0 V removed: 6 V, 6 E, 1 F.
     #[test]
     fn dissolve_edges_blended_angle_rejects_ninety_degree_fold() {
@@ -1723,8 +1755,8 @@ mod tests {
         );
 
         let live: std::collections::HashSet<VertexKey> = mesh.vert_keys().into_iter().collect();
-        assert!(live.contains(&v[1]), "vert 1 survives — α_raw = π/2 ≥ 0.5");
-        assert!(live.contains(&v[2]), "vert 2 survives — α_raw = π/2 ≥ 0.5");
+        assert!(live.contains(&v[1]), "vert 1 survives — α_raw = π/2 > 0.5");
+        assert!(live.contains(&v[2]), "vert 2 survives — α_raw = π/2 > 0.5");
         let face = mesh.face_keys();
         assert_eq!(face.len(), 1);
         assert_eq!(
@@ -1797,6 +1829,73 @@ mod tests {
         );
         assert!(live.contains(&verts[4]), "vert 4 (still 3-valent) survives");
         mesh.validate_topology();
+    }
+
+    /// §5.2.6 / §1 — `ε` is `0.0001` taken through a radians-to-degrees
+    /// conversion (≈ 0.0057), and `use_verts` is forced off at or below it. On
+    /// the straight-chain fixture above (`α = 0` at vert 1), a threshold of
+    /// `0.003` sits between `0.0001` and `ε`, so the pass is off and vert 1
+    /// survives; `0.01` clears `ε` and the gate (`0 ≤ 0.01 − ε`) collapses it.
+    #[test]
+    fn dissolve_edges_use_verts_epsilon_is_degree_converted() {
+        let mut mesh = LoopMesh::new();
+        let (verts, _faces) = build_face_grid_2x2(&mut mesh);
+        let edge = mesh
+            .query_edge_exists(verts[1], verts[4])
+            .expect("edge {1,4}");
+        let result = mesh.dissolve_edges(&[edge], &use_verts(0.003));
+        assert_eq!(result, DissolveEdgesResult::Ran);
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (9, 11, 3),
+            "threshold 0.003 ≤ ε: use_verts forced off, only the merge runs"
+        );
+        assert!(mesh.vert_keys().contains(&verts[1]));
+        mesh.validate_topology();
+
+        let mut mesh = LoopMesh::new();
+        let (verts, _faces) = build_face_grid_2x2(&mut mesh);
+        let edge = mesh
+            .query_edge_exists(verts[1], verts[4])
+            .expect("edge {1,4}");
+        let result = mesh.dissolve_edges(&[edge], &use_verts(0.01));
+        assert_eq!(result, DissolveEdgesResult::Ran);
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (8, 10, 3),
+            "threshold 0.01 > ε: the gate runs and collapses the straight vert"
+        );
+        assert!(!mesh.vert_keys().contains(&verts[1]));
+        mesh.validate_topology();
+    }
+
+    /// §5.2.4 — a zero projected direction normalises to zero instead of a
+    /// NaN: one incident edge along `v.no` gives a corner angle of `π/3`
+    /// (`α_normal = 2π/3`), both along it give `0` (`α_normal = π`). The same
+    /// rule covers a zero edge direction in the raw corner angle.
+    #[test]
+    fn dissolve_edges_zero_projected_direction_corner_angle() {
+        let third = std::f32::consts::FRAC_PI_3;
+        let apex = Vec3::ZERO;
+        let axis = Vec3::Z;
+
+        let one_along_axis =
+            super::corner_angle_on_axis(Vec3::new(0.0, 0.0, 1.0), apex, Vec3::X, axis);
+        assert!((one_along_axis - third).abs() < 1e-6, "{one_along_axis}");
+
+        let both_along_axis = super::corner_angle_on_axis(
+            Vec3::new(0.0, 0.0, 1.0),
+            apex,
+            Vec3::new(0.0, 0.0, -2.0),
+            axis,
+        );
+        assert_eq!(both_along_axis, 0.0);
+
+        let zero_raw_edge = super::corner_angle(apex, apex, Vec3::new(3.0, 4.0, 0.0));
+        assert!((zero_raw_edge - third).abs() < 1e-6, "{zero_raw_edge}");
+
+        let opposite = super::corner_angle(-Vec3::X, apex, Vec3::X);
+        assert!((opposite - std::f32::consts::PI).abs() < 1e-6, "{opposite}");
     }
 
     // ---- use_face_split pre-pass (§4 / §6.3) ----

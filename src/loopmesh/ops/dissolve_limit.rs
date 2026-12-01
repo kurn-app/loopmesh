@@ -8,7 +8,7 @@ use crate::loopmesh::*;
 const COST_INVALID: f32 = f32::INFINITY;
 
 /// Float-noise slack on the §6.3 flat-collinear short-circuit's
-/// `|cos(corner)| < 1 − ε` gate. Mirrors the dissolve-edges `ANGLE_EPS`.
+/// `|cos(corner)| < 1 − ε` gate.
 const COS_EPS: f32 = 0.0001;
 
 /// Bit numbering of the `delimit` mask (`DISSOLVE_LIMIT.md` §3). The integer
