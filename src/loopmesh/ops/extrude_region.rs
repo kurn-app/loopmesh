@@ -27,18 +27,20 @@ impl LoopMesh {
     /// new vertices after it returns.
     ///
     /// Customdata: every new vertex copies its source vertex's attribs;
-    /// every duplicated edge copies its source edge's attribs; each wall
-    /// face inherits the attribs of the selected face that contributed it.
-    /// Each wall's four corner loops copy from the loop after the wall's own
-    /// in the original edge's radial cycle, read right after the wall is
-    /// built (EXTRUDE.md §4.3). The delete pass and the kept-original flip
+    /// every duplicated edge copies its source edge's attribs; a kept
+    /// original's duplicate cap copies its face attribs and stored normal.
+    /// Each wall copies from the loop after the wall's own in the original
+    /// edge's radial cycle, read right after the wall is built (EXTRUDE.md
+    /// §4.3, §4.7): that loop's face gives the wall's face attribs and stored
+    /// normal, and its corners give the wall's four corner loops. The delete pass and the kept-original flip
     /// have run by then, so that loop is the surround's when the originals
     /// were deleted, and the kept input face's on a mesh-boundary edge when
     /// they were kept. Both the original-side and duplicate-side corners take
     /// the source's corner at the matching endpoint, so each wall column reads
     /// identically top and bottom. A wall alone on its original edge (a
     /// mesh-boundary edge whose input face was deleted) keeps default loop
-    /// customdata.
+    /// and face customdata and a zero stored normal. The kept-original flip
+    /// (§6.1) negates each kept face's stored normal with its winding.
     /// The newly-created side ("vertical") edges between old and new verts
     /// take default attribute values.
     ///
@@ -592,6 +594,7 @@ impl LoopMesh {
                 }
                 let cap = self.face_create(&cap_verts, &cap_edges, FaceCreateFlags::NONE);
                 self.face_attribs.copy_into(cap.as_usize(), f.as_usize());
+                self.faces.get_mut(cap).normal = self.faces.get(*f).normal;
                 if do_loop_cd {
                     let mut cap_loop = self.faces.get(cap).first_edge_loop;
                     for &l_org in loops {
@@ -639,12 +642,15 @@ impl LoopMesh {
             }
         }
 
-        // ---- §6.1: flip the kept originals before any wall reads their loops.
-        //      The flip swaps each face's loop in place on every edge, so the
-        //      radial entries stay on the same faces. ----
+        // ---- §6.1: flip the kept originals, loop cycle and stored normal,
+        //      before any wall reads them. The flip swaps each face's loop in
+        //      place on every edge, so the radial entries stay on the same
+        //      faces. ----
         if keep_originals && !skip_input_flip {
             for &f in faces {
                 self.euler_loop_reverse(f);
+                let flipped = -self.faces.get(f).normal;
+                self.faces.get_mut(f).normal = flipped;
             }
         }
 
@@ -694,7 +700,7 @@ impl LoopMesh {
                 None => true,
             };
 
-            for &(selected_vert, src_face) in &info.selected_loop_verts {
+            for &(selected_vert, _) in &info.selected_loop_verts {
                 debug_assert!(selected_vert == v0_old || selected_vert == v1_old);
                 let reverse_wall = if use_normal_from_adjacent {
                     adjacent_reverse
@@ -728,17 +734,14 @@ impl LoopMesh {
                     &[e_old, side_b, e_new, side_a],
                     FaceCreateFlags::NONE,
                 );
-                self.face_attribs
-                    .copy_into(wall.as_usize(), src_face.as_usize());
 
-                // §4.3: the source is the loop after the wall's own in `e_old`'s
-                // radial cycle, read now that the wall has spliced in after the
-                // entry. A wall alone on `e_old` keeps default loop data. Each
-                // column (original corner and the duplicate corner above it)
-                // copies the source's corner at that column's original vert.
-                if do_loop_cd {
-                    self.wall_copy_loop_data_from_radial_successor(wall, v_a_old, v_b_old);
-                }
+                // §4.3, §4.7: the source is the loop after the wall's own in
+                // `e_old`'s radial cycle, read now that the wall has spliced in
+                // after the entry. Its face gives the wall's face block and
+                // stored normal; each column (original corner and the duplicate
+                // corner above it) copies the source's corner at that column's
+                // original vert. A wall alone on `e_old` keeps defaults.
+                self.wall_copy_from_radial_successor(wall, v_a_old, v_b_old, true, do_loop_cd);
 
                 wall_faces.push(wall);
             }
@@ -795,18 +798,34 @@ impl LoopMesh {
         }
     }
 
-    /// EXTRUDE.md §4.3 wall loop data, shared by the region and edge-only
-    /// passes. `wall`'s first loop sits on the original edge, running from
-    /// `v_a_old` to `v_b_old`, and must be read right after the wall is built.
-    pub(super) fn wall_copy_loop_data_from_radial_successor(
+    /// EXTRUDE.md §4.3 / §4.7 wall data, shared by the region and edge-only
+    /// passes: the source face's face block and stored normal when
+    /// `copy_face_block`, its corners' loop data when `copy_loop_data`.
+    /// `wall`'s first loop sits on the original edge, running from `v_a_old`
+    /// to `v_b_old`, and must be read right after the wall is built.
+    pub(super) fn wall_copy_from_radial_successor(
         &mut self,
         wall: FaceKey,
         v_a_old: VertexKey,
         v_b_old: VertexKey,
+        copy_face_block: bool,
+        copy_loop_data: bool,
     ) {
+        if !copy_face_block && !copy_loop_data {
+            return;
+        }
         let wall_loop_a_old = self.faces.get(wall).first_edge_loop;
         let source_loop = self.loop_radial_next(wall_loop_a_old);
         if source_loop == wall_loop_a_old {
+            return;
+        }
+        if copy_face_block {
+            let source_face = self.loops.get(source_loop).face;
+            self.face_attribs
+                .copy_into(wall.as_usize(), source_face.as_usize());
+            self.faces.get_mut(wall).normal = self.faces.get(source_face).normal;
+        }
+        if !copy_loop_data {
             return;
         }
         let source_loop_next = self.loops.get(source_loop).face_loop_links.next;
@@ -3986,5 +4005,93 @@ mod tests {
         };
 
         assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn extrude_region_wall_face_block_from_radial_successor() {
+        // §4.3, §4.7: face 0 with its closure deletes face 0 before the walls.
+        // The shared edge's wall copies face 1's whole face block, stored
+        // normal included; the three mesh-boundary walls have no source and
+        // keep the default colour and a zero normal.
+        let mut mesh = LoopMesh::new();
+        let (face0, face1, v1, v2) = two_quads_shared_edge(&mut mesh);
+        let colour = mesh
+            .register_face_attribute(ElementAttributeDesc::numeric(
+                AttributeKey::custom("face_colour"),
+                AttrType::Vec3,
+            ))
+            .unwrap();
+        let colour0 = [0.9_f32, 0.1, 0.1];
+        let colour1 = [0.1_f32, 0.2, 0.9];
+        mesh.face_attribs_mut()
+            .set_vec3(colour, face0.as_usize(), colour0);
+        mesh.face_attribs_mut()
+            .set_vec3(colour, face1.as_usize(), colour1);
+        mesh.calc_face_normals();
+        let normal1 = mesh.face_normal(face1);
+        assert!(normal1.z > 0.9);
+
+        let edges = mesh.face_edge_keys(face0);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face0],
+            edges: &edges,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert!(result.cap_faces.is_empty(), "face 0 is deleted");
+        assert_eq!(result.wall_faces.len(), 4);
+
+        let shared_wall = find_wall_on(&mesh, &result.wall_faces, v1, v2);
+        for &wall in &result.wall_faces {
+            let got_colour = mesh
+                .face_attribs()
+                .get_vec3(colour, wall.as_usize())
+                .unwrap();
+            let got_normal = mesh.face_normal(wall);
+            if wall == shared_wall {
+                assert_eq!(got_colour, colour1, "shared wall takes face 1's colour");
+                assert_eq!(got_normal, normal1, "shared wall takes face 1's normal");
+            } else {
+                assert_eq!(got_colour, [0.0; 3], "boundary wall {wall:?} keeps default");
+                assert_eq!(got_normal, Vec3::ZERO, "boundary wall {wall:?} normal");
+            }
+        }
+    }
+
+    #[test]
+    fn extrude_region_keep_orig_wall_normal_follows_kept_quad_flip() {
+        // §4.7, §6.1 on an isolated quad: every wall's source is the kept quad
+        // (§4.3 table). The flip negates its stored normal before the walls
+        // copy it, so each wall carries -n; with `skip_input_flip` the quad
+        // and its walls keep n. The cap carries n either way.
+        let run = |skip_input_flip: bool| {
+            let mut mesh = LoopMesh::new();
+            let top = unit_quad(&mut mesh);
+            mesh.calc_face_normals();
+            let normal = mesh.face_normal(top);
+            assert!(normal.z > 0.9);
+            let edges = mesh.face_edge_keys(top);
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[top],
+                edges: &edges,
+                use_keep_orig: true,
+                skip_input_flip,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+            assert_eq!(result.cap_faces.len(), 1);
+            assert_eq!(mesh.face_normal(result.cap_faces[0]), normal);
+            assert_eq!(result.wall_faces.len(), 4);
+            let kept = mesh.face_normal(top);
+            for &wall in &result.wall_faces {
+                assert_eq!(mesh.face_normal(wall), kept, "wall copies the kept quad");
+            }
+            (normal, kept)
+        };
+
+        let (normal, kept) = run(false);
+        assert_eq!(kept, -normal, "the flip negates the stored normal");
+        let (normal, kept) = run(true);
+        assert_eq!(kept, normal);
     }
 }

@@ -67,7 +67,7 @@ impl LoopMesh {
         use_normal_flip: bool,
         ledger: &mut ExtrudeVertDupLedger,
     ) -> ExtrudeResult {
-        self.extrude_edge_only_seeded_exclude(edges, &[], use_normal_flip, true, ledger)
+        self.extrude_edge_only_seeded_exclude(edges, &[], use_normal_flip, true, false, ledger)
     }
 
     /// [`extrude_edge_only_seeded`](Self::extrude_edge_only_seeded) honouring an
@@ -90,12 +90,17 @@ impl LoopMesh {
     /// gives the reversed cue (§10's adjacent arm, which standalone edge-only
     /// extrude uses on every edge), and clear gives the unreversed one a region
     /// extrude gives a named wire (§5, §8.3).
+    ///
+    /// `copy_wall_face_block` is set for edges a region extrude routes here:
+    /// their walls are boundary-map entries of that operator, so each takes
+    /// its source face's face block and stored normal (§4.3, §4.7).
     pub(crate) fn extrude_edge_only_seeded_exclude(
         &mut self,
         edges: &[EdgeKey],
         edges_exclude: &[EdgeKey],
         use_normal_flip: bool,
         use_normal_from_adjacent: bool,
+        copy_wall_face_block: bool,
         ledger: &mut ExtrudeVertDupLedger,
     ) -> ExtrudeResult {
         let do_loop_cd = !self.loop_attribs.is_empty();
@@ -245,9 +250,13 @@ impl LoopMesh {
             // entry the cue read; the wall splices in right after the entry, so
             // the two coincide only at radial 1. A wire edge's wall is alone and
             // keeps default loop data (§10).
-            if do_loop_cd {
-                self.wall_copy_loop_data_from_radial_successor(wall, v_a_old, v_b_old);
-            }
+            self.wall_copy_from_radial_successor(
+                wall,
+                v_a_old,
+                v_b_old,
+                copy_wall_face_block,
+                do_loop_cd,
+            );
 
             wall_faces.push(wall);
         }

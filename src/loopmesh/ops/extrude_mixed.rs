@@ -433,6 +433,7 @@ impl LoopMesh {
                 edges_exclude,
                 use_normal_flip,
                 use_normal_from_adjacent,
+                true,
                 &mut ledger,
             );
             // The seeded pass reuses any cross-kind shared corner's duplicate
