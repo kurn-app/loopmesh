@@ -1,3 +1,4 @@
+use super::extrude_region::{VerticalEdgeMarks, DUPLICATE_COPIED_FLAGS};
 use crate::loopmesh::*;
 
 impl LoopMesh {
@@ -24,7 +25,12 @@ impl LoopMesh {
     /// the surround face's loop when the input edge has a face on it. For a
     /// genuinely faceless wire input edge there is no surround loop at all, so the
     /// wall's loop customdata is default-initialised (§10 final paragraph). The
-    /// newly-created vertical edges take default attribute values.
+    /// same source face gives the wall its face customdata, stored normal and
+    /// smooth flag; the wall is visible, and with no source face it is flat
+    /// with default face customdata and a zero normal (§4.3). The
+    /// newly-created vertical edges take default attribute values and flags
+    /// (§4.4). Duplicates carry their sources' smooth and hidden flags and
+    /// come out unselected (§3.4).
     ///
     /// See `bmesh-guides/operators/EXTRUDE.md` §10 for the full algorithm
     /// and parity contract.
@@ -67,7 +73,14 @@ impl LoopMesh {
         use_normal_flip: bool,
         ledger: &mut ExtrudeVertDupLedger,
     ) -> ExtrudeResult {
-        self.extrude_edge_only_seeded_exclude(edges, &[], use_normal_flip, true, false, ledger)
+        self.extrude_edge_only_seeded_exclude(
+            edges,
+            &[],
+            use_normal_flip,
+            true,
+            VerticalEdgeMarks::Defaults,
+            ledger,
+        )
     }
 
     /// [`extrude_edge_only_seeded`](Self::extrude_edge_only_seeded) honouring an
@@ -91,19 +104,23 @@ impl LoopMesh {
     /// extrude uses on every edge), and clear gives the unreversed one a region
     /// extrude gives a named wire (§5, §8.3).
     ///
-    /// `copy_wall_face_block` is set for edges a region extrude routes here:
-    /// their walls are boundary-map entries of that operator, so each takes
-    /// its source face's face block and stored normal (§4.3, §4.7).
+    /// `vertical_marks` is [`VerticalEdgeMarks::InferFromRegion`] for edges a
+    /// region extrude routes here: their walls are boundary-map entries of
+    /// that operator, so each vertical edge this pass creates takes the
+    /// region's seam / sharp inference (§4.4). Standalone edge-only extrude
+    /// keeps the defaults.
     pub(crate) fn extrude_edge_only_seeded_exclude(
         &mut self,
         edges: &[EdgeKey],
         edges_exclude: &[EdgeKey],
         use_normal_flip: bool,
         use_normal_from_adjacent: bool,
-        copy_wall_face_block: bool,
+        vertical_marks: VerticalEdgeMarks,
         ledger: &mut ExtrudeVertDupLedger,
     ) -> ExtrudeResult {
         let do_loop_cd = !self.loop_attribs.is_empty();
+        let vertical_mark_layers = (vertical_marks == VerticalEdgeMarks::InferFromRegion)
+            .then(|| self.vertical_edge_mark_layers());
 
         let vert_watermark = self.vertices.key_watermark();
         let edge_watermark = self.edges.key_watermark();
@@ -148,6 +165,8 @@ impl LoopMesh {
                 None => {
                     let dup = self.create_vertex(self.vertex_position(v_old));
                     self.vertex_attribs.copy_into(dup.as_usize(), slot);
+                    self.vertices.get_mut(dup).eflags =
+                        self.vertices.get(v_old).eflags & DUPLICATE_COPIED_FLAGS;
                     ledger.record_dup(v_old, dup);
                     vert_dup_minted[slot] = true;
                     dup
@@ -168,6 +187,7 @@ impl LoopMesh {
             );
             edge_to_dup[slot] = dup;
             self.edge_attribs.copy_into(dup.as_usize(), slot);
+            self.edges.get_mut(dup).eflags = self.edges.get(e_old).eflags & DUPLICATE_COPIED_FLAGS;
         }
 
         // ---- Phase 3: build one wall quad per input edge. Vertical edges are
@@ -224,7 +244,7 @@ impl LoopMesh {
             let side_a = match ledger.side_edge_of(v_a_old) {
                 Some(existing) => existing,
                 None => {
-                    let e = self.create_edge([v_a_old, v_a_new], EdgeCreateFlags::NONE);
+                    let e = self.create_vertical_edge(v_a_old, v_a_new, vertical_mark_layers);
                     ledger.record_side_edge(v_a_old, e);
                     side_edges_out.push(e);
                     e
@@ -233,7 +253,7 @@ impl LoopMesh {
             let side_b = match ledger.side_edge_of(v_b_old) {
                 Some(existing) => existing,
                 None => {
-                    let e = self.create_edge([v_b_old, v_b_new], EdgeCreateFlags::NONE);
+                    let e = self.create_vertical_edge(v_b_old, v_b_new, vertical_mark_layers);
                     ledger.record_side_edge(v_b_old, e);
                     side_edges_out.push(e);
                     e
@@ -250,13 +270,7 @@ impl LoopMesh {
             // entry the cue read; the wall splices in right after the entry, so
             // the two coincide only at radial 1. A wire edge's wall is alone and
             // keeps default loop data (§10).
-            self.wall_copy_from_radial_successor(
-                wall,
-                v_a_old,
-                v_b_old,
-                copy_wall_face_block,
-                do_loop_cd,
-            );
+            self.wall_copy_from_radial_successor(wall, v_a_old, v_b_old, do_loop_cd);
 
             wall_faces.push(wall);
         }
@@ -684,5 +698,67 @@ mod tests {
             same_rotation,
             "extrude_edge_only must equal _ex(false) winding"
         );
+    }
+
+    #[test]
+    fn edge_only_wall_takes_source_face_block_and_smooth() {
+        // §4.3, §10: the standalone wall copies the smooth, hidden source
+        // face's face block, stored normal and smooth flag but stays visible;
+        // the hidden input edge's duplicate is hidden; the verticals keep the
+        // defaults.
+        let mut mesh = LoopMesh::new();
+        let face = unit_quad(&mut mesh);
+        mesh.calc_face_normals();
+        let colour = mesh
+            .register_face_attribute(ElementAttributeDesc::numeric(
+                AttributeKey::custom("colour"),
+                AttrType::Vec3,
+            ))
+            .unwrap();
+        mesh.face_attribs_mut()
+            .set_vec3(colour, face.as_usize(), [0.25, 0.5, 0.75]);
+        mesh.set_face_smooth(face, true);
+        mesh.set_face_hidden(face, true);
+        let edge = mesh.face_edge_keys(face)[0];
+        mesh.set_edge_hidden(edge, true);
+
+        let result = mesh.extrude_edge_only(&[edge]);
+        mesh.validate_topology();
+        assert_eq!(result.wall_faces.len(), 1);
+        let wall = result.wall_faces[0];
+        assert!(mesh.is_face_smooth(wall));
+        assert!(!mesh.is_face_hidden(wall));
+        assert_eq!(
+            mesh.face_attribs().get_vec3(colour, wall.as_usize()),
+            Some([0.25, 0.5, 0.75])
+        );
+        assert_eq!(mesh.face_normal(wall), mesh.face_normal(face));
+        assert!(mesh.is_edge_hidden(result.edge_map[0].1));
+        for &(_, duplicate) in &result.vert_map {
+            assert!(!mesh.is_vert_hidden(duplicate));
+        }
+        for &vertical in &result.side_edges {
+            assert!(!mesh.is_edge_hidden(vertical));
+            assert!(!mesh.edge_seam(vertical));
+            assert!(!mesh.edge_sharp(vertical));
+        }
+    }
+
+    #[test]
+    fn edge_only_wire_wall_is_flat_and_visible() {
+        // §4.3: no source face, so the wall keeps a new face's flags.
+        let mut mesh = LoopMesh::new();
+        let a = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
+        let b = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
+        let wire = mesh.create_edge([a, b], EdgeCreateFlags::NONE);
+        mesh.set_vert_hidden(a, true);
+        let result = mesh.extrude_edge_only(&[wire]);
+        mesh.validate_topology();
+        let wall = result.wall_faces[0];
+        assert_eq!(mesh.face_flags(wall), ElementFlags::NONE);
+        assert_eq!(mesh.face_normal(wall), Vec3::ZERO);
+        for &(original, duplicate) in &result.vert_map {
+            assert_eq!(mesh.is_vert_hidden(duplicate), original == a);
+        }
     }
 }

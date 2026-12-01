@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 
+use super::extrude_region::DUPLICATE_COPIED_FLAGS;
 use crate::loopmesh::*;
 
 impl LoopMesh {
@@ -27,7 +28,11 @@ impl LoopMesh {
     /// corner's original vertex (the §4.3 column pattern, with the original face
     /// as the source since discrete extrude has no surround context). The
     /// vertical edges between original and duplicate verts take default attribute
-    /// values.
+    /// values and flags.
+    ///
+    /// Header flags (§9 steps 2–3): the cap, its verts and edges carry their
+    /// sources' smooth and hidden flags, and each wall the original face's; none
+    /// comes out selected.
     ///
     /// This is a pure-topology op; the caller displaces the new vertices after it
     /// returns.
@@ -84,6 +89,8 @@ impl LoopMesh {
                 let dup = self.create_vertex(self.vertex_position(v_org));
                 self.vertex_attribs
                     .copy_into(dup.as_usize(), v_org.as_usize());
+                self.vertices.get_mut(dup).eflags =
+                    self.vertices.get(v_org).eflags & DUPLICATE_COPIED_FLAGS;
                 vert_map_out.push((v_org, dup));
                 dup_verts.push(dup);
             }
@@ -97,6 +104,8 @@ impl LoopMesh {
                 let dup = self.create_edge([dup_verts[i], dup_verts[next]], EdgeCreateFlags::NONE);
                 self.edge_attribs
                     .copy_into(dup.as_usize(), e_org.as_usize());
+                self.edges.get_mut(dup).eflags =
+                    self.edges.get(e_org).eflags & DUPLICATE_COPIED_FLAGS;
                 edge_map_out.push((e_org, dup));
                 dup_edges.push(dup);
             }
@@ -107,6 +116,8 @@ impl LoopMesh {
             let cap_verts: SmallVec<[VertexKey; 8]> = dup_verts.iter().copied().collect();
             let cap = self.face_create(&cap_verts, &dup_edges, FaceCreateFlags::NONE);
             self.face_attribs.copy_into(cap.as_usize(), face.as_usize());
+            let face_copied_flags = self.faces.get(face).eflags & DUPLICATE_COPIED_FLAGS;
+            self.faces.get_mut(cap).eflags = face_copied_flags;
             if do_loop_cd {
                 let mut cap_loop = self.faces.get(cap).first_edge_loop;
                 for &(l_org, _v, _e) in &org_loops {
@@ -184,6 +195,7 @@ impl LoopMesh {
                 );
                 self.face_attribs
                     .copy_into(wall.as_usize(), face.as_usize());
+                self.faces.get_mut(wall).eflags = face_copied_flags;
 
                 // Wall loop customdata (§4.3): the source face is the original
                 // face itself. Its two loops on e_org are `l_org` (at `va_org`)
@@ -759,5 +771,51 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn discrete_cap_and_walls_copy_smooth_and_hidden() {
+        // §9 steps 2–3: the cap and every wall take the smooth, hidden
+        // original's flags, hidden included, but not its selection; the
+        // duplicate verts and edges carry their sources' hidden flag; the
+        // verticals keep the defaults.
+        let mut mesh = LoopMesh::new();
+        let face = unit_quad(&mut mesh);
+        mesh.set_face_smooth(face, true);
+        mesh.set_face_hidden(face, true);
+        mesh.faces
+            .get_mut(face)
+            .eflags
+            .insert(ElementFlags::SELECTED);
+        for vert in mesh.face_vert_keys(face) {
+            mesh.set_vert_hidden(vert, true);
+        }
+        for edge in mesh.face_edge_keys(face) {
+            mesh.set_edge_hidden(edge, true);
+        }
+
+        let result = mesh.extrude_discrete_faces(&[face]);
+        mesh.validate_topology();
+        assert_eq!(result.wall_faces.len(), 4);
+        let caps: Vec<FaceKey> = mesh
+            .face_keys()
+            .into_iter()
+            .filter(|f| !result.wall_faces.contains(f))
+            .collect();
+        assert_eq!(caps.len(), 1);
+        for &new_face in result.wall_faces.iter().chain(&caps) {
+            assert!(mesh.is_face_smooth(new_face));
+            assert!(mesh.is_face_hidden(new_face));
+            assert!(!mesh.face_flags(new_face).contains(ElementFlags::SELECTED));
+        }
+        for &(_, duplicate) in &result.vert_map {
+            assert!(mesh.is_vert_hidden(duplicate));
+        }
+        for &(_, duplicate) in &result.edge_map {
+            assert!(mesh.is_edge_hidden(duplicate));
+        }
+        for &vertical in &result.side_edges {
+            assert!(!mesh.is_edge_hidden(vertical));
+        }
     }
 }

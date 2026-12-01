@@ -1,5 +1,6 @@
 use smallvec::SmallVec;
 
+use super::extrude_region::VerticalEdgeMarks;
 use crate::loopmesh::*;
 
 /// Output of [`LoopMesh::extrude_region_geom`]. A mixed-input extrude routes
@@ -433,7 +434,7 @@ impl LoopMesh {
                 edges_exclude,
                 use_normal_flip,
                 use_normal_from_adjacent,
-                true,
+                VerticalEdgeMarks::InferFromRegion,
                 &mut ledger,
             );
             // The seeded pass reuses any cross-kind shared corner's duplicate

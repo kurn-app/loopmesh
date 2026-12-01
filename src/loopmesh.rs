@@ -525,7 +525,8 @@ pub struct ExtrudeResult {
     pub edge_map: Vec<(EdgeKey, EdgeKey)>,
     /// Newly-created "vertical" edges connecting each source vertex to its
     /// duplicate. One per source vertex (lazy creation; shared across all
-    /// walls at that vertex). These take default attribute values.
+    /// walls at that vertex). These take default attribute values, bar the
+    /// seam / sharp marks region extrude infers onto them (EXTRUDE.md §4.4).
     pub side_edges: Vec<EdgeKey>,
     /// Newly-created wall quad faces, one per selected loop on the
     /// pre-mutation radial of each boundary edge. On a manifold mesh this

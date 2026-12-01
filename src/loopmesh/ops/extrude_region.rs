@@ -1,7 +1,32 @@
 use smallvec::SmallVec;
 
 use super::extrude_mixed::DeleteDecisionEdges;
+use super::join_triangles::{SEAM_ATTRIBUTE, SHARP_ATTRIBUTE};
 use crate::loopmesh::*;
+
+/// The header flags an extrude duplicate takes from its source (EXTRUDE.md
+/// §3.4, §11.1). Selection never carries over.
+pub(super) const DUPLICATE_COPIED_FLAGS: ElementFlags =
+    ElementFlags::SMOOTH.union(ElementFlags::HIDDEN);
+
+/// Whether the vertical edges an edge-only pass creates take region extrude's
+/// seam / sharp inference (EXTRUDE.md §4.4) or keep the creation defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VerticalEdgeMarks {
+    /// Standalone edge-only extrude.
+    Defaults,
+    /// Edges a region extrude routes to the edge-only pass.
+    InferFromRegion,
+}
+
+/// The seam and sharp edge layers a region extrude's vertical edges read and
+/// write (EXTRUDE.md §4.4), looked up once per call. A missing layer means no
+/// edge carries that mark, so inference never needs to register one.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VerticalEdgeMarkLayers {
+    seam: Option<ElementAttributeKey>,
+    sharp: Option<ElementAttributeKey>,
+}
 
 impl LoopMesh {
     /// Extrude a region of selected faces.
@@ -42,7 +67,13 @@ impl LoopMesh {
     /// and face customdata and a zero stored normal. The kept-original flip
     /// (§6.1) negates each kept face's stored normal with its winding.
     /// The newly-created side ("vertical") edges between old and new verts
-    /// take default attribute values.
+    /// take default attribute values, except that each is marked seam or
+    /// sharp when an edge with two or more faces at its duplicate end is
+    /// (§4.4).
+    ///
+    /// Header flags: every duplicate and cap carries its source's smooth and
+    /// hidden flags; a wall takes its source face's smooth flag and is
+    /// visible (§3.4, §4.3). Nothing new is selected.
     ///
     /// Every edge of a face in `faces` counts as named, so this is the call
     /// that names the faces' edges too, as an editor selection does: those
@@ -544,6 +575,8 @@ impl LoopMesh {
             let dup = self.create_vertex(self.vertex_position(v_old));
             vert_to_dup[slot] = dup;
             self.vertex_attribs.copy_into(dup.as_usize(), slot);
+            self.vertices.get_mut(dup).eflags =
+                self.vertices.get(v_old).eflags & DUPLICATE_COPIED_FLAGS;
         }
         let mut edge_to_dup: Vec<EdgeKey> = vec![EdgeKey::NULL; edge_watermark];
         for slot in 0..edge_watermark {
@@ -557,6 +590,7 @@ impl LoopMesh {
             let dup = self.create_edge([dup_v0, dup_v1], EdgeCreateFlags::NONE);
             edge_to_dup[slot] = dup;
             self.edge_attribs.copy_into(dup.as_usize(), slot);
+            self.edges.get_mut(dup).eflags = self.edges.get(e_old).eflags & DUPLICATE_COPIED_FLAGS;
         }
 
         let do_loop_cd = !self.loop_attribs.is_empty();
@@ -595,6 +629,7 @@ impl LoopMesh {
                 let cap = self.face_create(&cap_verts, &cap_edges, FaceCreateFlags::NONE);
                 self.face_attribs.copy_into(cap.as_usize(), f.as_usize());
                 self.faces.get_mut(cap).normal = self.faces.get(*f).normal;
+                self.faces.get_mut(cap).eflags = self.faces.get(*f).eflags & DUPLICATE_COPIED_FLAGS;
                 if do_loop_cd {
                     let mut cap_loop = self.faces.get(cap).first_edge_loop;
                     for &l_org in loops {
@@ -606,7 +641,10 @@ impl LoopMesh {
                 cap_faces.push(cap);
             }
         } else {
-            for (_f, loops) in &per_face_loops {
+            for (f, loops) in &per_face_loops {
+                // The input face becomes its own duplicate, which comes out
+                // unselected (§3.4).
+                self.faces.get_mut(*f).eflags.remove(ElementFlags::SELECTED);
                 for &l in loops {
                     let old_e = self.loops.get(l).edge;
                     let old_v = self.loops.get(l).vertex;
@@ -659,6 +697,7 @@ impl LoopMesh {
         //               and the flip. Vertical edges are created lazily and
         //               shared across walls at the same source vertex (§4.5). ----
         let mut side_edge_at_v: Vec<EdgeKey> = vec![EdgeKey::NULL; vert_watermark];
+        let vertical_marks = Some(self.vertical_edge_mark_layers());
         let mut wall_faces: Vec<FaceKey> = Vec::new();
         let mut vert_map_out: Vec<(VertexKey, VertexKey)> = Vec::new();
         let mut edge_map_out: Vec<(EdgeKey, EdgeKey)> = Vec::new();
@@ -715,14 +754,14 @@ impl LoopMesh {
                 };
 
                 let side_a = if side_edge_at_v[v_a_old.as_usize()].is_null() {
-                    let e = self.create_edge([v_a_old, v_a_new], EdgeCreateFlags::NONE);
+                    let e = self.create_vertical_edge(v_a_old, v_a_new, vertical_marks);
                     side_edge_at_v[v_a_old.as_usize()] = e;
                     e
                 } else {
                     side_edge_at_v[v_a_old.as_usize()]
                 };
                 let side_b = if side_edge_at_v[v_b_old.as_usize()].is_null() {
-                    let e = self.create_edge([v_b_old, v_b_new], EdgeCreateFlags::NONE);
+                    let e = self.create_vertical_edge(v_b_old, v_b_new, vertical_marks);
                     side_edge_at_v[v_b_old.as_usize()] = e;
                     e
                 } else {
@@ -741,7 +780,7 @@ impl LoopMesh {
                 // stored normal; each column (original corner and the duplicate
                 // corner above it) copies the source's corner at that column's
                 // original vert. A wall alone on `e_old` keeps defaults.
-                self.wall_copy_from_radial_successor(wall, v_a_old, v_b_old, true, do_loop_cd);
+                self.wall_copy_from_radial_successor(wall, v_a_old, v_b_old, do_loop_cd);
 
                 wall_faces.push(wall);
             }
@@ -799,32 +838,31 @@ impl LoopMesh {
     }
 
     /// EXTRUDE.md §4.3 / §4.7 wall data, shared by the region and edge-only
-    /// passes: the source face's face block and stored normal when
-    /// `copy_face_block`, its corners' loop data when `copy_loop_data`.
-    /// `wall`'s first loop sits on the original edge, running from `v_a_old`
-    /// to `v_b_old`, and must be read right after the wall is built.
+    /// passes: the source face's face block, stored normal and smooth flag,
+    /// and its corners' loop data when `copy_loop_data`. The wall stays
+    /// visible whatever the source's hidden flag. `wall`'s first loop sits on
+    /// the original edge, running from `v_a_old` to `v_b_old`, and must be
+    /// read right after the wall is built.
     pub(super) fn wall_copy_from_radial_successor(
         &mut self,
         wall: FaceKey,
         v_a_old: VertexKey,
         v_b_old: VertexKey,
-        copy_face_block: bool,
         copy_loop_data: bool,
     ) {
-        if !copy_face_block && !copy_loop_data {
-            return;
-        }
         let wall_loop_a_old = self.faces.get(wall).first_edge_loop;
         let source_loop = self.loop_radial_next(wall_loop_a_old);
         if source_loop == wall_loop_a_old {
             return;
         }
-        if copy_face_block {
-            let source_face = self.loops.get(source_loop).face;
-            self.face_attribs
-                .copy_into(wall.as_usize(), source_face.as_usize());
-            self.faces.get_mut(wall).normal = self.faces.get(source_face).normal;
-        }
+        let source_face = self.loops.get(source_loop).face;
+        self.face_attribs
+            .copy_into(wall.as_usize(), source_face.as_usize());
+        let source = self.faces.get(source_face);
+        let (source_normal, source_smooth) = (source.normal, source.eflags & ElementFlags::SMOOTH);
+        let wall_face = self.faces.get_mut(wall);
+        wall_face.normal = source_normal;
+        wall_face.eflags |= source_smooth;
         if !copy_loop_data {
             return;
         }
@@ -849,6 +887,73 @@ impl LoopMesh {
             self.loop_attribs
                 .copy_into(wall_loop.as_usize(), source_at(origin_vert).as_usize());
         }
+    }
+
+    pub(super) fn vertical_edge_mark_layers(&self) -> VerticalEdgeMarkLayers {
+        let attribs = self.edge_attribs();
+        VerticalEdgeMarkLayers {
+            seam: attribs.find(&AttributeKey::custom(SEAM_ATTRIBUTE)),
+            sharp: attribs.find(&AttributeKey::custom(SHARP_ATTRIBUTE)),
+        }
+    }
+
+    /// Create the vertical edge from `v_old` up to its duplicate `v_dup`.
+    ///
+    /// With `marks` (region extrude, EXTRUDE.md §4.4) it is a seam when any
+    /// edge carrying two or more faces at `v_dup` is a seam, and sharp when
+    /// any is sharp. Those edges are the duplicates of the region's
+    /// multi-face edges at this column, so they hold the input's marks even
+    /// when the delete pass removed the originals. Without `marks`
+    /// (standalone edge-only) it keeps the creation defaults.
+    pub(super) fn create_vertical_edge(
+        &mut self,
+        v_old: VertexKey,
+        v_dup: VertexKey,
+        marks: Option<VerticalEdgeMarkLayers>,
+    ) -> EdgeKey {
+        let (seam, sharp) = match marks {
+            Some(layers) => self.vertical_edge_inferred_marks(v_dup, layers),
+            None => (false, false),
+        };
+        let vertical = self.create_edge([v_old, v_dup], EdgeCreateFlags::NONE);
+        if let (true, Some(layer)) = (seam, marks.and_then(|layers| layers.seam)) {
+            self.edge_attribs.set_i32(layer, vertical.as_usize(), 1);
+        }
+        if let (true, Some(layer)) = (sharp, marks.and_then(|layers| layers.sharp)) {
+            self.edge_attribs.set_i32(layer, vertical.as_usize(), 1);
+        }
+        vertical
+    }
+
+    fn vertical_edge_inferred_marks(
+        &self,
+        v_dup: VertexKey,
+        layers: VerticalEdgeMarkLayers,
+    ) -> (bool, bool) {
+        if layers.seam.is_none() && layers.sharp.is_none() {
+            return (false, false);
+        }
+        let is_marked = |layer: Option<ElementAttributeKey>, edge: EdgeKey| {
+            layer.is_some_and(|layer| {
+                self.edge_attribs
+                    .get_i32(layer, edge.as_usize())
+                    .unwrap_or(0)
+                    != 0
+            })
+        };
+        let mut seam = false;
+        let mut sharp = false;
+        for edge in self.vertex_disk_iter(v_dup) {
+            let Some(head) = self.edges.get(edge).radial_link else {
+                continue;
+            };
+            if self.loop_radial_next(head) == head {
+                continue;
+            }
+            seam |= is_marked(layers.seam, edge);
+            sharp |= is_marked(layers.sharp, edge);
+        }
+        (seam, sharp)
     }
 }
 
@@ -4093,5 +4198,180 @@ mod tests {
         assert_eq!(kept, -normal, "the flip negates the stored normal");
         let (normal, kept) = run(true);
         assert_eq!(kept, normal);
+    }
+
+    fn vertical_at(mesh: &LoopMesh, side_edges: &[EdgeKey], v_old: VertexKey) -> EdgeKey {
+        side_edges
+            .iter()
+            .copied()
+            .find(|&e| mesh.edge_vertices(e).contains(&v_old))
+            .expect("a vertical edge at the original vert")
+    }
+
+    #[test]
+    fn extrude_region_vertical_marks_register_no_layer() {
+        // §4.4: inference only ever writes a true mark, so a mesh with no seam
+        // or sharp layer gains none.
+        use super::super::join_triangles::{SEAM_ATTRIBUTE, SHARP_ATTRIBUTE};
+        let mut mesh = LoopMesh::new();
+        let (face0, face1, _, _) = two_quads_shared_edge(&mut mesh);
+        let result = mesh.extrude_region(&[face0, face1]);
+        mesh.validate_topology();
+        assert_eq!(result.side_edges.len(), 6);
+        let attribs = mesh.edge_attribs();
+        assert!(attribs
+            .find(&AttributeKey::custom(SEAM_ATTRIBUTE))
+            .is_none());
+        assert!(attribs
+            .find(&AttributeKey::custom(SHARP_ATTRIBUTE))
+            .is_none());
+    }
+
+    #[test]
+    fn extrude_region_vertical_marks_from_multi_face_duplicates() {
+        // §4.4 worked case: a seam + sharp shared edge marks the verticals at
+        // its ends only when both faces are extruded (its duplicate then
+        // carries two faces). Extruding face 0 alone marks nothing.
+        for both in [true, false] {
+            let mut mesh = LoopMesh::new();
+            let (face0, face1, v1, v2) = two_quads_shared_edge(&mut mesh);
+            let shared = mesh.query_edge_exists(v1, v2).unwrap();
+            mesh.set_edge_seam(shared, true);
+            mesh.set_edge_sharp(shared, true);
+            let faces: &[FaceKey] = if both { &[face0, face1] } else { &[face0] };
+            let result = mesh.extrude_region(faces);
+            mesh.validate_topology();
+            assert_eq!(result.side_edges.len(), if both { 6 } else { 4 });
+            for &vertical in &result.side_edges {
+                let at_shared = mesh
+                    .edge_vertices(vertical)
+                    .iter()
+                    .any(|&v| v == v1 || v == v2);
+                let expect = both && at_shared;
+                assert_eq!(mesh.edge_seam(vertical), expect, "seam, both = {both}");
+                assert_eq!(mesh.edge_sharp(vertical), expect, "sharp, both = {both}");
+                assert!(!mesh.is_edge_hidden(vertical));
+            }
+        }
+    }
+
+    #[test]
+    fn extrude_region_routed_wire_vertical_infers_marks() {
+        // §4.4 through the mixed routing: the centre vert of a 2x2 patch is
+        // interior, so its vertical is built by the edge-only pass for the
+        // named wire on it. That vertical still reads the patch's duplicate
+        // spokes (seam on 7-12); the wire's far end has none.
+        let mut mesh = LoopMesh::new();
+        let (verts, patch) = grid_with_centre_patch(&mut mesh);
+        let (spoke_end, centre, opposite, beside) = (verts[7], verts[12], verts[17], verts[11]);
+        let tip = mesh.create_vertex(Vec3::new(2.0, 2.0, 1.0));
+        let wire = mesh.create_edge([centre, tip], EdgeCreateFlags::NONE);
+        let spoke = mesh.query_edge_exists(spoke_end, centre).unwrap();
+        mesh.set_edge_seam(spoke, true);
+        let mut edges: Vec<EdgeKey> = Vec::new();
+        for &face in &patch {
+            for edge in mesh.face_edge_keys(face) {
+                if !edges.contains(&edge) {
+                    edges.push(edge);
+                }
+            }
+        }
+        edges.push(wire);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &patch,
+            edges: &edges,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert_eq!(result.side_edges.len(), 10);
+        let marked = |v: VertexKey| mesh.edge_seam(vertical_at(&mesh, &result.side_edges, v));
+        assert!(marked(centre), "routed vertical at the patch centre");
+        assert!(marked(spoke_end), "region vertical at the seam spoke's end");
+        assert!(!marked(tip));
+        assert!(!marked(opposite));
+        assert!(!marked(beside));
+        for &vertical in &result.side_edges {
+            assert!(!mesh.edge_sharp(vertical));
+        }
+        use super::super::join_triangles::SHARP_ATTRIBUTE;
+        assert!(mesh
+            .edge_attribs()
+            .find(&AttributeKey::custom(SHARP_ATTRIBUTE))
+            .is_none());
+    }
+
+    #[test]
+    fn extrude_region_delete_path_header_flags() {
+        // §3.4, §4.3 with the originals deleted: the shared-edge wall sources
+        // the smooth surround, the mesh-boundary walls have no source and stay
+        // flat; the re-anchored cap comes out unselected; a hidden boundary
+        // vert and edge duplicate as hidden.
+        let mut mesh = LoopMesh::new();
+        let (face0, face1, v1, v2) = two_quads_shared_edge(&mut mesh);
+        mesh.set_face_smooth(face1, true);
+        mesh.faces
+            .get_mut(face0)
+            .eflags
+            .insert(ElementFlags::SELECTED);
+        let v0 = mesh.face_vert_keys(face0)[0];
+        let e01 = mesh.query_edge_exists(v0, v1).unwrap();
+        mesh.set_vert_hidden(v0, true);
+        mesh.set_edge_hidden(e01, true);
+
+        let result = mesh.extrude_region(&[face0]);
+        mesh.validate_topology();
+        assert!(result.cap_faces.is_empty());
+        assert!(!mesh.face_flags(face0).contains(ElementFlags::SELECTED));
+        assert!(!mesh.is_face_smooth(face0));
+        let shared_wall = find_wall_on(&mesh, &result.wall_faces, v1, v2);
+        for &wall in &result.wall_faces {
+            assert_eq!(mesh.is_face_smooth(wall), wall == shared_wall);
+            assert!(!mesh.is_face_hidden(wall));
+        }
+        let dup_v0 = result.vert_map.iter().find(|p| p.0 == v0).unwrap().1;
+        let dup_e01 = result.edge_map.iter().find(|p| p.0 == e01).unwrap().1;
+        assert!(mesh.is_vert_hidden(dup_v0));
+        assert!(mesh.is_edge_hidden(dup_e01));
+        for &(original, duplicate) in &result.vert_map {
+            assert_eq!(mesh.is_vert_hidden(duplicate), original == v0);
+        }
+        for &vertical in &result.side_edges {
+            assert!(!mesh.is_edge_hidden(vertical));
+        }
+    }
+
+    #[test]
+    fn extrude_region_keep_orig_header_flags() {
+        // §3.4, §4.3 with the originals kept: the cap copies the smooth, hidden,
+        // selected input's smooth and hidden but not its selection; every wall
+        // sources the kept face (the shared edge's entry is face 1, built last)
+        // so it is smooth but visible.
+        let mut mesh = LoopMesh::new();
+        let (face0, _face1, _, _) = two_quads_shared_edge(&mut mesh);
+        mesh.set_face_smooth(face0, true);
+        mesh.set_face_hidden(face0, true);
+        mesh.faces
+            .get_mut(face0)
+            .eflags
+            .insert(ElementFlags::SELECTED);
+        let edges = mesh.face_edge_keys(face0);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &[face0],
+            edges: &edges,
+            use_keep_orig: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert_eq!(result.cap_faces.len(), 1);
+        let cap = result.cap_faces[0];
+        assert!(mesh.is_face_smooth(cap));
+        assert!(mesh.is_face_hidden(cap));
+        assert!(!mesh.face_flags(cap).contains(ElementFlags::SELECTED));
+        assert_eq!(result.wall_faces.len(), 4);
+        for &wall in &result.wall_faces {
+            assert!(mesh.is_face_smooth(wall));
+            assert!(!mesh.is_face_hidden(wall));
+            assert!(!mesh.face_flags(wall).contains(ElementFlags::SELECTED));
+        }
     }
 }

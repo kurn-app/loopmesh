@@ -1,3 +1,4 @@
+use super::extrude_region::DUPLICATE_COPIED_FLAGS;
 use crate::loopmesh::*;
 
 /// Output of [`LoopMesh::extrude_vert_indiv`]. Per-vertex extrude is purely
@@ -18,8 +19,8 @@ impl LoopMesh {
     /// (per-vertex / individual-vertex extrude).
     ///
     /// For each input vertex the operator creates a coincident duplicate (vertex
-    /// attribs copied) and joins the original to its duplicate with a fresh wire
-    /// edge. The operation is **purely additive**: no original geometry is
+    /// attribs and hidden flag copied, unselected) and joins the original to
+    /// its duplicate with a fresh wire edge. The operation is **purely additive**: no original geometry is
     /// deleted, no faces are split, and a vertex incident to a face is duplicated
     /// without disturbing that face. The result is a set of "antennae" growing
     /// from the input verts that the caller typically translates outward to grow
@@ -53,6 +54,8 @@ impl LoopMesh {
             let duplicate = self.create_vertex(self.vertex_position(source));
             self.vertex_attribs
                 .copy_into(duplicate.as_usize(), source.as_usize());
+            self.vertices.get_mut(duplicate).eflags =
+                self.vertices.get(source).eflags & DUPLICATE_COPIED_FLAGS;
 
             let endpoints = if wind_swapped {
                 [duplicate, source]
@@ -246,5 +249,23 @@ mod tests {
         );
 
         mesh.validate_topology();
+    }
+
+    #[test]
+    fn vert_indiv_duplicate_carries_hidden_not_selection() {
+        // §11.1: the duplicate takes the hidden flag but not the selection;
+        // the wire edge keeps a new edge's flags.
+        let mut mesh = LoopMesh::new();
+        let source = mesh.create_vertex(Vec3::new(0.5, 0.5, 0.0));
+        mesh.set_vert_hidden(source, true);
+        mesh.vertices
+            .get_mut(source)
+            .eflags
+            .insert(ElementFlags::SELECTED);
+        let result = mesh.extrude_vert_indiv(&[source]);
+        mesh.validate_topology();
+        let duplicate = result.vert_map[0].1;
+        assert_eq!(mesh.vert_flags(duplicate), ElementFlags::HIDDEN);
+        assert!(!mesh.is_edge_hidden(result.wire_edges[0]));
     }
 }
