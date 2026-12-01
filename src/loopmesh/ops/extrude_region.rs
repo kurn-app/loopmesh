@@ -32,9 +32,9 @@ impl LoopMesh {
     /// Extrude a region of selected faces.
     ///
     /// Every vertex and edge referenced by any face in `faces` is duplicated.
-    /// For each *boundary* edge (one with at least one selected and one
-    /// unselected face on its radial cycle, or a single selected face), a
-    /// "wall" quad is created spanning the original edge to its duplicate.
+    /// For each *boundary* edge (one with exactly one selected face on its
+    /// radial cycle), a "wall" quad is created spanning the original edge to
+    /// its duplicate.
     ///
     /// When some selected edge has an unselected face, each selected face's
     /// perimeter is re-anchored to the duplicate vertices/edges, leaving the
@@ -45,8 +45,10 @@ impl LoopMesh {
     /// flipped beside a fresh duplicate cap, as with `use_keep_orig`
     /// (EXTRUDE.md §3.2.1).
     ///
-    /// Non-manifold edges are handled: a boundary edge with radial count > 2
-    /// receives one wall face per selected loop on its original radial.
+    /// Non-manifold edges are handled by their selected-face count alone
+    /// (EXTRUDE.md §3.3): one selected face gives one wall whatever else is
+    /// on the radial; two or more give no wall, so with an unselected face
+    /// also present the original and duplicate are left as an unwalled seam.
     ///
     /// This is a pure-topology op; the caller is responsible for displacing the
     /// new vertices after it returns.
@@ -333,9 +335,11 @@ impl LoopMesh {
         // subset by the wall/surround radial test below. This is equivalent: an
         // edge interior to the selection has every radial face selected, so no
         // wall face is built on it and it can never present a (wall, surround)
-        // pair — it is filtered out by the `match` that demands both. Only true
-        // boundary edges carry both a wall and a non-wall (surround) face on
-        // `e_old`, so iterating the full map visits exactly the boundary-map.
+        // pair — it is filtered out by the `match` that demands both. So is an
+        // edge with two or more input faces plus a surround (§3.3): neither
+        // interior nor walled, it has no wall on `e_old`. Only true boundary
+        // edges carry both a wall and a non-wall (surround) face on `e_old`, so
+        // iterating the full map visits exactly the boundary-map.
         for &(e_old, e_dup) in &result.edge_map {
             // §7.2: the gate applies only when `e_old` carried exactly one face
             // before its wall arrived. With the originals deleted that face is
@@ -553,13 +557,15 @@ impl LoopMesh {
                     has_unselected = true;
                 }
             }
-            // Interior: every radial face selected and at least two of them.
-            let is_boundary = has_unselected || selected_loop_verts.len() < 2;
+            // §3.3/§3.4: the wall depends on the input-face count alone, so
+            // two input faces plus a surround leave an unwalled seam. Deletion
+            // also needs every radial face to be input.
+            let is_boundary = selected_loop_verts.len() < 2;
             let tested = is_tested(slot);
             any_external |= tested && has_unselected;
             edge_info[slot] = Some(EdgeInfo {
                 is_boundary,
-                deletable: tested && !is_boundary,
+                deletable: tested && !has_unselected && !is_boundary,
                 selected_loop_verts,
             });
         }
@@ -1246,6 +1252,78 @@ mod tests {
             mesh.edge_radial_iter(e02).count(),
             2,
             "surround-free input keeps its originals on the interior edge"
+        );
+    }
+
+    #[test]
+    fn extrude_region_two_input_pages_and_surround_leave_unwalled_seam() {
+        // §3.3: a radial-3 spine with two input triangles and one surround is
+        // neither deleted (it sees the surround) nor walled (two input faces).
+        fn build_book(mesh: &mut LoopMesh) -> (EdgeKey, [FaceKey; 2]) {
+            let spine_a = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
+            let spine_b = mesh.create_vertex(Vec3::new(0.0, 0.0, 1.0));
+            let spine = mesh.create_edge([spine_a, spine_b], EdgeCreateFlags::NONE);
+            let mut pages = Vec::new();
+            for apex_pos in [
+                Vec3::new(1.0, 0.0, 0.5),
+                Vec3::new(-1.0, 0.0, 0.5),
+                Vec3::new(0.0, 1.0, 0.5),
+            ] {
+                let apex = mesh.create_vertex(apex_pos);
+                let to_apex = mesh.create_edge([spine_b, apex], EdgeCreateFlags::NONE);
+                let from_apex = mesh.create_edge([apex, spine_a], EdgeCreateFlags::NONE);
+                pages.push(mesh.face_create(
+                    &[spine_a, spine_b, apex],
+                    &[spine, to_apex, from_apex],
+                    FaceCreateFlags::NONE,
+                ));
+            }
+            (spine, [pages[0], pages[1]])
+        }
+
+        let mut mesh = LoopMesh::new();
+        let (spine, input) = build_book(&mut mesh);
+        let result = mesh.extrude_region(&input);
+        mesh.validate_topology();
+        assert_eq!(
+            result.wall_faces.len(),
+            4,
+            "only the four apex edges get walls"
+        );
+        assert!(
+            result.cap_faces.is_empty(),
+            "the surround sets any_external"
+        );
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (9, 16, 7)
+        );
+        assert_eq!(
+            mesh.edge_radial_iter(spine).count(),
+            1,
+            "the original spine keeps only the surround"
+        );
+        let spine_dup = result
+            .edge_map
+            .iter()
+            .find(|&&(old, _)| old == spine)
+            .map(|&(_, dup)| dup)
+            .expect("the spine survives and is mapped");
+        assert_eq!(mesh.edge_radial_iter(spine_dup).count(), 2);
+
+        let mut mesh = LoopMesh::new();
+        let (spine, input) = build_book(&mut mesh);
+        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &input,
+            use_keep_orig: true,
+            ..Default::default()
+        });
+        mesh.validate_topology();
+        assert_eq!(result.wall_faces.len(), 4);
+        assert_eq!(
+            mesh.edge_radial_iter(spine).count(),
+            3,
+            "kept originals stay on the spine with no wall added"
         );
     }
 

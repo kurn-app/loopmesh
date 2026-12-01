@@ -528,10 +528,10 @@ pub struct ExtrudeResult {
     /// walls at that vertex). These take default attribute values, bar the
     /// seam / sharp marks region extrude infers onto them (EXTRUDE.md §4.4).
     pub side_edges: Vec<EdgeKey>,
-    /// Newly-created wall quad faces, one per selected loop on the
-    /// pre-mutation radial of each boundary edge. On a manifold mesh this
-    /// is one wall per boundary edge; on a non-manifold mesh it can be
-    /// more.
+    /// Newly-created wall quad faces, at most one per boundary edge (an edge
+    /// with exactly one input face, whatever else is on its radial). An
+    /// excluded edge gets none, and so does an edge with two or more input
+    /// faces, surround or not (EXTRUDE.md §3.3, §4.6).
     pub wall_faces: Vec<FaceKey>,
     /// Freshly-built duplicate cap faces, one per input face. Populated
     /// whenever the originals are kept: under `use_keep_orig` (EXTRUDE.md
