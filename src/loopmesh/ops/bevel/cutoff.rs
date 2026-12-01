@@ -57,8 +57,10 @@ impl LoopMesh {
         // §7.9.1: each beveled edge's dihedral offset, measured once off the pristine mesh.
         let edge_offsets =
             self.dihedral_edge_offsets(&beveled_manifold, options.offset_type, options.offset);
+        let edge_weights = edge_weight_index(options);
         let measure =
-            EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets);
+            EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets)
+                .with_edge_weights(edge_weights.as_ref());
         // A set, not a scan: §6.6.1.4's candidate gate asks this once per leg of every
         // beveled corner, so a linear membership test multiplies the whole edge set into
         // the per-corner path.

@@ -173,11 +173,15 @@ pub(super) fn inward_axis_angle(vertex: Vec3, far: Vec3, corner_axis: Vec3) -> f
 /// `edge_offsets` is the per-call table of each beveled edge's one `WIDTH` / `DEPTH` offset
 /// ([`LoopMesh::dihedral_edge_offsets`]), so a dihedral is measured once per edge rather than at
 /// every placement that reads it. Empty under the other modes, which never measure one.
+///
+/// `edge_weights` is the per-call index of the caller's per-edge bevel weights
+/// ([`edge_weight_index`]), present only while the weight gate is on (BEVEL.md §8.7.2).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct EdgeMeasure<'t> {
     pub(super) offset_type: BevelOffsetType,
     pub(super) offset: f32,
     pub(super) edge_offsets: Option<&'t HashMap<EdgeKey, f32>>,
+    pub(super) edge_weights: Option<&'t HashMap<EdgeKey, f32>>,
 }
 
 impl<'t> EdgeMeasure<'t> {
@@ -188,6 +192,7 @@ impl<'t> EdgeMeasure<'t> {
             offset_type,
             offset,
             edge_offsets: None,
+            edge_weights: None,
         }
     }
 
@@ -201,7 +206,40 @@ impl<'t> EdgeMeasure<'t> {
             offset_type,
             offset,
             edge_offsets: Some(edge_offsets),
+            edge_weights: None,
         }
+    }
+
+    /// This measure with the weight gate set by `edge_weights` (BEVEL.md §8.7.2): `None` is
+    /// the gate off, `Some` the gate on with that index.
+    pub(super) fn with_edge_weights(self, edge_weights: Option<&'t HashMap<EdgeKey, f32>>) -> Self {
+        EdgeMeasure {
+            edge_weights,
+            ..self
+        }
+    }
+
+    /// `edge`'s gated bevel weight (BEVEL.md §8.7.2): `1.0` with the gate off; with it on, the
+    /// stored weight, or `0.0` for an edge the caller gave none.
+    pub(super) fn weight(self, edge: EdgeKey) -> f32 {
+        match self.edge_weights {
+            None => 1.0,
+            Some(weights) => weights.get(&edge).copied().unwrap_or(0.0),
+        }
+    }
+
+    /// The fraction of its leg a firing `loop_slide` sector's boundvert slides under
+    /// `PERCENT` (BEVEL.md §8.8.3 / §8.7.7.4): `w̄ · offset / 100`, where `w̄` is the mean of
+    /// the sector's two flanking weights.
+    pub(super) fn percent_slide_fraction(self, sector: &Sector) -> f32 {
+        let mean_weight =
+            (self.weight(sector.bounding_edges[0]) + self.weight(sector.bounding_edges[1])) / 2.0;
+        mean_weight * self.offset / 100.0
+    }
+
+    /// Whether the weight gate is on (BEVEL.md §8.7.2).
+    pub(super) fn reads_weights(self) -> bool {
+        self.edge_weights.is_some()
     }
 
     /// `offset` measured as [`BevelOffsetType::Offset`].
@@ -219,14 +257,29 @@ impl<'t> EdgeMeasure<'t> {
         )
     }
 
-    /// How far a junction chord slides along `edge_length` (BEVEL.md §7.9.3's `reach`): each
-    /// edge's own length under `PERCENT`, the raw offset otherwise.
-    pub(super) fn reach(self, edge_length: f32) -> f32 {
+    /// How far a junction chord slides along `edge_length` (BEVEL.md §7.9.3's `reach`), for a
+    /// chord belonging to a beveled edge of weight `weight` (§8.7.7.3): `w · len · offset / 100`
+    /// under `PERCENT`, `offset · w` otherwise.
+    pub(super) fn reach(self, edge_length: f32, weight: f32) -> f32 {
         match self.offset_type {
-            BevelOffsetType::Percent => percent_of_length(edge_length, self.offset),
-            _ => self.offset,
+            BevelOffsetType::Percent => weight * edge_length * self.offset / 100.0,
+            _ => self.offset * weight,
         }
     }
+}
+
+/// The per-call index of `options.edge_weights` (BEVEL.md §8.7.2), built once so no placement
+/// scans the caller's slice. `None` while the gate is off, so an unweighted bevel builds
+/// nothing. An edge listed twice keeps its first weight.
+pub(super) fn edge_weight_index(options: &BevelOptions) -> Option<HashMap<EdgeKey, f32>> {
+    if !options.use_weights {
+        return None;
+    }
+    let mut index = HashMap::with_capacity(options.edge_weights.len());
+    for &(edge, weight) in options.edge_weights {
+        index.entry(edge).or_insert(weight);
+    }
+    Some(index)
 }
 
 /// One beveled edge's two offsets at one endpoint (BEVEL.md §7.9.1): `left` on the side of the
@@ -242,6 +295,14 @@ impl SideOffsets {
         SideOffsets {
             left: offset,
             right: offset,
+        }
+    }
+
+    /// Both sides scaled by an edge's bevel weight (BEVEL.md §8.7.3).
+    pub(super) fn scaled(self, weight: f32) -> Self {
+        SideOffsets {
+            left: self.left * weight,
+            right: self.right * weight,
         }
     }
 
@@ -350,7 +411,8 @@ impl LoopMesh {
     }
 
     /// `edge`'s per-side offsets at `vertex` (BEVEL.md §7.9.1), where `before` and `after` are
-    /// the face-bearing spokes just before and just after `edge` in `vertex`'s disk walk.
+    /// the face-bearing spokes just before and just after `edge` in `vertex`'s disk walk, each
+    /// scaled by `edge`'s bevel weight (§8.7.3).
     pub(super) fn edge_end_offsets(
         &self,
         edge: EdgeKey,
@@ -359,8 +421,9 @@ impl LoopMesh {
         after: EdgeKey,
         measure: EdgeMeasure,
     ) -> SideOffsets {
+        let weight = measure.weight(edge);
         if let Some(&edge_offset) = measure.edge_offsets.and_then(|table| table.get(&edge)) {
-            return SideOffsets::both(edge_offset);
+            return SideOffsets::both(edge_offset).scaled(weight);
         }
         let spoke_length = |spoke: EdgeKey| {
             (self.edge_far_position(spoke, vertex) - self.vertex_position(vertex)).length()
@@ -371,6 +434,7 @@ impl LoopMesh {
             || spoke_length(before),
             || spoke_length(after),
         )
+        .scaled(weight)
     }
 
     /// `face`'s other edge at `vertex`, besides `edge` — the spoke a face corner pairs with
@@ -400,7 +464,9 @@ impl LoopMesh {
     /// §8.5.1's equal-offset clause (BEVEL.md §8.5.1, §7.9.4): every beveled spoke's left
     /// offset at `vertex` is within [`TRI_CORNER_OFFSET_TOLERANCE`] of the left offset of the
     /// spoke in slot 0 of `corners`, the §7.6.1.2 array. Right offsets are never compared. Each
-    /// beveled spoke closes exactly one sector, which is where its left offset is read.
+    /// beveled spoke closes exactly one sector, which is where its left offset is read. The
+    /// offsets compared are the weighted ones (§8.7.7.6), so distinct edge weights fail the
+    /// clause even under `OFFSET` / `ABSOLUTE`.
     ///
     /// When slot 0 holds an unbeveled spoke §8.5.1 takes `0` as the reference and refuses the
     /// corner; that refusal is not implemented in any mode, so the beveled spokes are then
@@ -412,10 +478,12 @@ impl LoopMesh {
         sectors: &[Sector],
         measure: EdgeMeasure,
     ) -> bool {
-        if matches!(
-            measure.offset_type,
-            BevelOffsetType::Offset | BevelOffsetType::Absolute
-        ) {
+        if !measure.reads_weights()
+            && matches!(
+                measure.offset_type,
+                BevelOffsetType::Offset | BevelOffsetType::Absolute
+            )
+        {
             return true;
         }
         let left_offsets: Vec<(EdgeKey, f32)> = sectors

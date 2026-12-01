@@ -357,10 +357,14 @@ pub struct BevelOptions<'a> {
     pub profile_type: BevelProfileType<'a>,
     /// Gate for the per-element bevel-weight prescale (BEVEL.md §8.7.2). When
     /// `false` (the default), weights are ignored entirely and every beveled
-    /// element slides the full `offset` — byte-identical to the unweighted path.
-    /// When `true`, each beveled vertex's resolved offset is prescaled by its
-    /// weight (BEVEL.md §8.7.3); a beveled vertex *absent* from `vert_weights`
-    /// defaults to weight `0.0` — no slide, no-op for that corner (§8.7.2 case 3).
+    /// element takes the full `offset` — byte-identical to the unweighted path.
+    /// When `true`, each beveled element's resolved offset is prescaled by its
+    /// weight (BEVEL.md §8.7.3), read from `vert_weights` for `affect = Vertices`
+    /// and from `edge_weights` for `affect = Edges`; the other slice is inert. A
+    /// beveled element *absent* from its slice defaults to weight `0.0` (§8.7.2
+    /// case 3): it is still beveled, with a zero offset, never dropped from the
+    /// set. Where its new vertices land, and the placements a zero weight does not
+    /// collapse, are §8.7.4's scope and exceptions.
     pub use_weights: bool,
     /// Per-vertex bevel weights consulted when `use_weights` is `true`, for
     /// `affect = Vertices` (BEVEL.md §8.7.1 / §8.7.3). A slice of
@@ -369,6 +373,15 @@ pub struct BevelOptions<'a> {
     /// corner's offset uniformly across all its incident edges before the §4
     /// slide. Defaults to an empty slice.
     pub vert_weights: &'a [(VertexKey, f32)],
+    /// Per-edge bevel weights consulted when `use_weights` is `true`, for
+    /// `affect = Edges` (BEVEL.md §8.7.1 / §8.7.7). A slice of `(EdgeKey, weight)`;
+    /// an absent beveled edge resolves to `0.0` (§8.7.2), and an edge listed twice
+    /// keeps its first weight. The weight scales both of the edge's per-side offsets
+    /// at both ends (§8.7.3), so every placement reading them follows it; §8.7.7
+    /// lists the few that read the weight directly (the `Percent` / `Absolute`
+    /// junction chords, a `Percent` `loop_slide` slide) or ignore it. The value is
+    /// not clamped. Defaults to an empty slice.
+    pub edge_weights: &'a [(EdgeKey, f32)],
     /// Slide a junction boundvert **onto a single unbeveled edge** rather than
     /// leaving it at the two-strip meet-point (BEVEL.md §8.8). A pure placement
     /// perturbation: it changes no topology and no surgery, only where one
@@ -441,6 +454,7 @@ impl Default for BevelOptions<'_> {
             profile_type: BevelProfileType::Superellipse,
             use_weights: false,
             vert_weights: &[],
+            edge_weights: &[],
             loop_slide: false,
             miter_inner: BevelMiter::Sharp,
             miter_outer: BevelMiter::Sharp,
@@ -479,8 +493,10 @@ impl LoopMesh {
     /// `affect = Edges` replaces each beveled manifold edge with a strip instead (BEVEL.md
     /// §7), closing each endpoint as a terminal (§7.5) or a multi-edge junction (§7.6), at
     /// any `segments` (§8). Both modes measure `offset` per `offset_type`: vertex mode as
-    /// §4.3 states, edge mode per beveled edge and side as §7.9 states. In edge mode
-    /// `clamp_overlap` and bevel weights are not yet read.
+    /// §4.3 states, edge mode per beveled edge and side as §7.9 states. Under
+    /// `use_weights` each beveled element's offset is scaled by its bevel weight
+    /// (§8.7): `vert_weights` in vertex mode, `edge_weights` in edge mode. In edge mode
+    /// `clamp_overlap` is not yet read.
     ///
     /// A non-positive `offset`, or a beveled vertex with fewer than two incident
     /// edges, is a no-op for that vertex (BEVEL.md §2.1).

@@ -32,8 +32,10 @@ impl LoopMesh {
         // §7.9.1: each beveled edge's dihedral offset, measured once off the pristine mesh.
         let edge_offsets =
             self.dihedral_edge_offsets(&beveled_manifold, options.offset_type, options.offset);
+        let edge_weights = edge_weight_index(options);
         let measure =
-            EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets);
+            EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets)
+                .with_edge_weights(edge_weights.as_ref());
 
         // §6.6.1: register the stage-1 inherit source of each new face against the pristine
         // mesh. A strip's donor is one of its beveled edge's two flanking faces; a
@@ -451,10 +453,12 @@ impl LoopMesh {
                     // §8.8.3 / §7.9.3: the length modes slide the fixed distance along the leg
                     // directly — interpolated under `PERCENT`, stepped under `ABSOLUTE` — outside
                     // §4.1's guard, and record nothing: the width reconciliation does not run.
+                    // §8.7.7.4: `ABSOLUTE` steps the raw offset whatever the weights.
                     let leg_far = self.edge_far_position(record.leg, vertex);
                     match measure.offset_type {
                         BevelOffsetType::Percent => {
-                            vertex_position + (leg_far - vertex_position) * (measure.offset / 100.0)
+                            let fraction = measure.percent_slide_fraction(sector);
+                            vertex_position + (leg_far - vertex_position) * fraction
                         }
                         _ => vertex_position + record.leg_direction * measure.offset,
                     }

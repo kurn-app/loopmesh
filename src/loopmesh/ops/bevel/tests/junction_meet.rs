@@ -7,7 +7,7 @@ use super::*;
 /// rim vert. Beveling spokes {0,1} and {0,3} leaves spoke {0,2} as the lone
 /// silhouette leg in the sector between them — the §8.8.2 firing sector.
 /// Returns (mesh, apex, [v1,v2,v3,v4], beveled edges {0,1} and {0,3}).
-fn irregular_apex_junction() -> (LoopMesh, VertexKey, [VertexKey; 4], [EdgeKey; 2]) {
+pub(super) fn irregular_apex_junction() -> (LoopMesh, VertexKey, [VertexKey; 4], [EdgeKey; 2]) {
     let mut mesh = LoopMesh::new();
     let apex = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
     // Spokes at unequal xy-directions and z-heights so the surface bends

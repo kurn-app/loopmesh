@@ -59,8 +59,10 @@ impl LoopMesh {
             // the first edge's surgery rebuilds the faces it is measured from.
             let edge_offsets =
                 self.dihedral_edge_offsets(&beveled, options.offset_type, options.offset);
+            let edge_weights = edge_weight_index(options);
             let measure =
-                EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets);
+                EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets)
+                    .with_edge_weights(edge_weights.as_ref());
             // No shared endpoint: every edge is isolated, every endpoint terminal
             // — the foundational §7 path, unchanged.
             //

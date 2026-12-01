@@ -23,8 +23,10 @@ impl LoopMesh {
     /// parallel / anti-parallel ladder handles the near-degenerate edge angles.
     ///
     /// `g_k`'s line carries its right offset and `g_(k+1)`'s its left one, as `measure` sets
-    /// them (§7.9.1). Under `PERCENT` / `ABSOLUTE` the general branch meets two chords slid
-    /// along the sector's face edges instead of two offset lines (§7.9.3).
+    /// them (§7.9.1), each scaled by its own edge's bevel weight (§8.7.7.2). Under `PERCENT` /
+    /// `ABSOLUTE` the general branch meets two chords slid along the sector's face edges
+    /// instead of two offset lines (§7.9.3). A zero-weight side runs §7.6.2's zero-offset
+    /// overshoot guard on the meet.
     pub(super) fn solve_meet_point(
         &self,
         vertex: VertexKey,
@@ -72,6 +74,33 @@ impl LoopMesh {
             );
         }
 
+        // §7.6.2's face-drop gate, stated on the **sector** and not on the solve's
+        // outcome: out-of-plane in-between edges *and* both flanking offsets `> 0` — the
+        // weighted offsets, so a zero-weight side skips it (§8.7.7.2).
+        //
+        // Whether the two case-3 offset lines happen to come out skew or exactly
+        // crossing is a floating-point knife-edge — either way the provisional meet
+        // floats above the surface and must be projected onto the first in-wedge sector
+        // face. Reading the gate off the classification instead leaves a clean crossing
+        // lifted above an in-wedge face: correct where no face is in-wedge (the crossing
+        // stands, e.g. a reflex meet whose bisector lands on a rim vertex), wrong where
+        // one is (e.g. an even-absorbed-leg reflex sector whose bisector falls inside a
+        // straddle face — the crossing must drop onto it, §8.9.2 / §8.9.2.2).
+        //
+        // The other half of the same statement is what a **planar** sector does with a
+        // skew pair: §7.6.2's "face-drop does not run" reading, which is the
+        // closest-approach point on the *first* line — no midpoint, no projection. A
+        // planar case-1/2 sector reaching `Skew` at all is `LINE_COPLANARITY_TOLERANCE`
+        // being an absolute bound on a triple product that grows with the flanking
+        // lengths, so it is reachable on a large mesh even where the sector's own
+        // geometry is exactly coplanar.
+        let face_drop_runs = layout.non_planar && offset_first > 0.0 && offset_second > 0.0;
+        let zero_sides = ZeroOffsetSides {
+            vertex,
+            first: (offset_first == 0.0).then_some(sector.bounding_edges[0]),
+            second: (offset_second == 0.0).then_some(sector.bounding_edges[1]),
+        };
+
         if measure.slides_along_edges() {
             let Some((line_first, line_second)) =
                 self.sliding_sector_lines(vertex, vertex_position, sector, measure)
@@ -83,7 +112,8 @@ impl LoopMesh {
                 &layout,
                 &line_first,
                 &line_second,
-                layout.non_planar,
+                face_drop_runs,
+                zero_sides,
             );
         }
 
@@ -108,38 +138,21 @@ impl LoopMesh {
             direction: layout.far_second - vertex_position,
         };
 
-        // §7.6.2's face-drop gate, stated on the **sector** and not on the solve's
-        // outcome: out-of-plane in-between edges *and* both flanking offsets `> 0`.
-        // Whether the two case-3 offset lines happen to come out skew or exactly
-        // crossing is a floating-point knife-edge — either way the provisional meet
-        // floats above the surface and must be projected onto the first in-wedge sector
-        // face. Reading the gate off the classification instead leaves a clean crossing
-        // lifted above an in-wedge face: correct where no face is in-wedge (the crossing
-        // stands, e.g. a reflex meet whose bisector lands on a rim vertex), wrong where
-        // one is (e.g. an even-absorbed-leg reflex sector whose bisector falls inside a
-        // straddle face — the crossing must drop onto it, §8.9.2 / §8.9.2.2).
-        //
-        // The other half of the same statement is what a **planar** sector does with a
-        // skew pair: §7.6.2's "face-drop does not run" reading, which is the
-        // closest-approach point on the *first* line — no midpoint, no projection. A
-        // planar case-1/2 sector reaching `Skew` at all is `LINE_COPLANARITY_TOLERANCE`
-        // being an absolute bound on a triple product that grows with the flanking
-        // lengths, so it is reachable on a large mesh even where the sector's own
-        // geometry is exactly coplanar.
-        let face_drop_runs = layout.non_planar && offset_first > 0.0 && offset_second > 0.0;
         self.meet_sector_lines(
             vertex_position,
             &layout,
             &line_first,
             &line_second,
             face_drop_runs,
+            zero_sides,
         )
     }
 
     /// §7.6.2's intersection step, shared by the offset lines and §7.9.3's sliding chords: the
     /// point on the first line closest to the second, the first line's base when the two are
     /// exactly parallel, and — where `face_drop_runs` — the closest pair's midpoint dropped
-    /// onto the first in-wedge sector face.
+    /// onto the first in-wedge sector face. A meet the solve produced without the face drop
+    /// then passes §7.6.2's zero-offset overshoot guard; the parallel recovery bypasses it.
     fn meet_sector_lines(
         &self,
         vertex_position: Vec3,
@@ -147,22 +160,44 @@ impl LoopMesh {
         line_first: &impl TwoPointLine,
         line_second: &impl TwoPointLine,
         face_drop_runs: bool,
+        zero_sides: ZeroOffsetSides,
     ) -> Vec3 {
-        match intersect_lines(line_first, line_second) {
+        let meet = match intersect_lines(line_first, line_second) {
             LineMeet::Crossing(point) if face_drop_runs => {
-                self.drop_onto_sector_face(vertex_position, layout, point)
+                return self.drop_onto_sector_face(vertex_position, layout, point);
             }
             LineMeet::Crossing(point) => point,
-            LineMeet::Collinear => line_first.base(),
+            LineMeet::Collinear => return line_first.base(),
             LineMeet::Skew { midpoint, .. } if face_drop_runs => {
-                self.drop_onto_sector_face(vertex_position, layout, midpoint)
+                return self.drop_onto_sector_face(vertex_position, layout, midpoint);
             }
             LineMeet::Skew { on_first, .. } => on_first,
-        }
+        };
+        self.snap_zero_offset_sides(meet, vertex_position, zero_sides)
     }
 
-    /// The offsets a sector's two flanking edges carry into it (BEVEL.md §7.9.1 / §7.6.2):
-    /// `g_k`'s right offset and `g_(k+1)`'s left one. The spoke beside each flank inside the
+    /// §7.6.2's zero-offset overshoot guard at a junction: a flank whose offset is `0` (a
+    /// zero-weight edge, §8.7.7.5) is its own offset line, so the meet can run off the end of
+    /// it. Each zero side snaps an out-of-span meet bodily onto that flank's nearer
+    /// endpoint, the first side then the second, the second testing what the first left.
+    fn snap_zero_offset_sides(
+        &self,
+        meet: Vec3,
+        vertex_position: Vec3,
+        zero_sides: ZeroOffsetSides,
+    ) -> Vec3 {
+        [zero_sides.first, zero_sides.second]
+            .into_iter()
+            .flatten()
+            .fold(meet, |meet, flank| {
+                let far = self.edge_far_position(flank, zero_sides.vertex);
+                snap_onto_span(meet, vertex_position, far)
+            })
+    }
+
+    /// The offsets a sector's two flanking edges carry into it (BEVEL.md §7.9.1 / §7.6.2),
+    /// each scaled by its own edge's bevel weight (§8.7.7.2): `g_k`'s right offset and
+    /// `g_(k+1)`'s left one. The spoke beside each flank inside the
     /// sector is that flank's face's other edge at `vertex`, which is the leg when one lies
     /// between them and the other flank when none does.
     pub(super) fn sector_flank_offsets(
@@ -171,16 +206,19 @@ impl LoopMesh {
         sector: &Sector,
         measure: EdgeMeasure,
     ) -> (f32, f32) {
-        if measure.offset_type == BevelOffsetType::Offset
-            || measure.offset_type == BevelOffsetType::Absolute
-        {
-            return (measure.offset, measure.offset);
-        }
         let (Some(&edge_first), Some(&edge_second)) =
             (sector.bounding_edges.first(), sector.bounding_edges.last())
         else {
             return (measure.offset, measure.offset);
         };
+        if measure.offset_type == BevelOffsetType::Offset
+            || measure.offset_type == BevelOffsetType::Absolute
+        {
+            return (
+                measure.offset * measure.weight(edge_first),
+                measure.offset * measure.weight(edge_second),
+            );
+        }
         let beside = |face: Option<FaceKey>, flank: EdgeKey, other_flank: EdgeKey| {
             face.and_then(|face| self.face_other_edge_at(face, vertex, flank))
                 .unwrap_or(other_flank)
@@ -198,7 +236,8 @@ impl LoopMesh {
     /// §7.9.3's `sliding_sector_lines`: under `PERCENT` / `ABSOLUTE`, the two lines whose meet
     /// is the sector's boundvert. Each is a chord across one of the sector's end faces, joining
     /// the points slid along that face's two edges flanking its beveled edge — one at
-    /// `vertex`, one at the beveled edge's far end — each by its own edge's reach. `None`
+    /// `vertex`, one at the beveled edge's far end — each by its own edge's reach, scaled by
+    /// the weight of the beveled edge the chord belongs to (§8.7.7.3). `None`
     /// (the boundvert then lands on `vertex`) when a face is missing or any of the four face
     /// corners a chord starts from is not strictly convex.
     pub(super) fn sliding_sector_lines(
@@ -243,7 +282,7 @@ impl LoopMesh {
             return None;
         }
 
-        let slide = |from: VertexKey, along: EdgeKey| {
+        let slide = |from: VertexKey, along: EdgeKey, weight: f32| {
             let from_position = if from == vertex {
                 vertex_position
             } else {
@@ -253,13 +292,21 @@ impl LoopMesh {
             slide_along_edge(
                 from_position,
                 far,
-                measure.reach((far - from_position).length()),
+                measure.reach((far - from_position).length(), weight),
             )
         };
         let chord = |start: Vec3, end: Vec3| Chord { start, end };
+        let (weight_first, weight_second) =
+            (measure.weight(edge_first), measure.weight(edge_second));
         Some((
-            chord(slide(vertex, near_first), slide(far_first, across_first)),
-            chord(slide(vertex, near_second), slide(far_second, across_second)),
+            chord(
+                slide(vertex, near_first, weight_first),
+                slide(far_first, across_first, weight_first),
+            ),
+            chord(
+                slide(vertex, near_second, weight_second),
+                slide(far_second, across_second, weight_second),
+            ),
         ))
     }
 
@@ -678,6 +725,39 @@ impl TwoPointLine for Chord {
 
     fn tip(&self) -> Vec3 {
         self.end
+    }
+}
+
+/// The flanks of a junction sector that carry a zero offset (BEVEL.md §7.6.2's zero-offset
+/// overshoot guard): `first` is `g_k` when its right offset is `0`, `second` is `g_(k+1)` when
+/// its left offset is `0`.
+#[derive(Clone, Copy)]
+pub(super) struct ZeroOffsetSides {
+    pub(super) vertex: VertexKey,
+    pub(super) first: Option<EdgeKey>,
+    pub(super) second: Option<EdgeKey>,
+}
+
+/// §7.5.2's slack on each end of a zero-offset span, as a fraction of the span's own length.
+pub(super) const ZERO_OFFSET_SPAN_SLACK: f32 = 1.0e-4;
+
+/// §7.5.2's banded span snap, as §7.6.2's junction guard runs it: `meet`'s projection onto
+/// the span from `near` to `far`, as a fraction of the span, snaps `meet` onto `near` at or
+/// below `−1e-4` and onto `far` at or above `1 + 1e-4`, and leaves it alone between. A
+/// zero-length span projects to `0 / 0`, which neither comparison admits, so the meet stands.
+pub(super) fn snap_onto_span(meet: Vec3, near: Vec3, far: Vec3) -> Vec3 {
+    let span = far - near;
+    let span_length_squared = span.dot(span);
+    if span_length_squared == 0.0 {
+        return meet;
+    }
+    let along = (meet - near).dot(span) / span_length_squared;
+    if along <= -ZERO_OFFSET_SPAN_SLACK {
+        near
+    } else if along >= 1.0 + ZERO_OFFSET_SPAN_SLACK {
+        far
+    } else {
+        meet
     }
 }
 
