@@ -173,17 +173,23 @@ impl LoopMesh {
         result
     }
 
-    /// §3 — flood the input edges into maximal edge loops. A vertex carrying a
-    /// single selected edge is a chain endpoint; two selected edges is an
-    /// interior vertex; three or more is a branch that breaks the flood.
+    /// §3 / §3.2 — flood the input edges into maximal edge loops. A vertex
+    /// carrying a single selected edge is a chain endpoint; two selected edges
+    /// is an interior vertex; three or more is a branch that breaks the flood.
+    ///
+    /// Seeds are taken in edge storage order, so the input order of `edges`
+    /// only selects. Each list crosses its seed edge from its second stored
+    /// endpoint to its first: an open loop is headed on the second endpoint's
+    /// side, and a ring starts at the first endpoint and runs away from the
+    /// second. On a free band of open or no-depth pairs that order alone
+    /// decides the winding; two closed rings in the general case wind the
+    /// same whatever their discovery direction (§5.7).
     fn bridge_discover_loops(&self, edges: &[EdgeKey]) -> Vec<EdgeLoop> {
         let selected: HashSet<EdgeKey> = edges.iter().copied().collect();
         if selected.is_empty() {
             return Vec::new();
         }
 
-        // Per-vertex count of incident selected edges, to classify endpoints
-        // and branch points.
         let mut selected_valence: std::collections::HashMap<VertexKey, u32> =
             std::collections::HashMap::new();
         for &edge in &selected {
@@ -192,109 +198,66 @@ impl LoopMesh {
             *selected_valence.entry(v1).or_insert(0) += 1;
         }
 
-        let next_selected_edge = |vert: VertexKey, skip: EdgeKey| -> Option<EdgeKey> {
-            let mut chosen = None;
-            for edge in self.iter_disk_edges(vert) {
-                if edge != skip && selected.contains(&edge) {
-                    chosen = Some(edge);
-                    break;
-                }
-            }
-            chosen
-        };
+        let mut seeds: Vec<EdgeKey> = selected.iter().copied().collect();
+        seeds.sort_unstable_by_key(|edge| edge.as_usize());
 
         let mut visited: HashSet<EdgeKey> = HashSet::new();
         let mut out = Vec::new();
 
-        // Iterate the input edges in their given order (deduplicated) so loop
-        // discovery is deterministic — the result must not depend on hash
-        // iteration order. The input order is part of the operator's
-        // reproducibility contract (§4's ordering then re-sorts ≥3 loops).
-        let mut seen_input: HashSet<EdgeKey> = HashSet::new();
-        let ordered_edges: Vec<EdgeKey> = edges
-            .iter()
-            .copied()
-            .filter(|e| seen_input.insert(*e))
-            .collect();
-
-        // First sweep: every chain that has at least one endpoint vertex (a
-        // vertex with exactly one selected edge). Walking from an endpoint
-        // discovers an open loop and consumes its edges.
-        for &edge in &ordered_edges {
-            if visited.contains(&edge) {
-                continue;
-            }
-            let [v0, v1] = self.edge_vertices(edge);
-            let start_vert = if selected_valence[&v0] == 1 {
-                Some(v0)
-            } else if selected_valence[&v1] == 1 {
-                Some(v1)
-            } else {
-                None
-            };
-            let Some(start_vert) = start_vert else {
-                continue;
-            };
-
-            let mut verts = vec![start_vert];
-            let mut cur_vert = start_vert;
-            let mut cur_edge = edge;
-            loop {
-                visited.insert(cur_edge);
-                let next_vert = self.edges.get(cur_edge).other_vertex(cur_vert).unwrap();
-                verts.push(next_vert);
-                // Stop at a branch or another endpoint.
-                if selected_valence[&next_vert] != 2 {
+        // Walks from `start` (entered through `entry_edge`) along unvisited
+        // selected edges, calling `visit` on each vertex reached, and stops at
+        // an endpoint, a branch, or an edge already claimed.
+        let walk = |start: VertexKey,
+                    entry_edge: EdgeKey,
+                    visited: &mut HashSet<EdgeKey>,
+                    visit: &mut dyn FnMut(VertexKey)| {
+            let mut cur_vert = start;
+            let mut cur_edge = entry_edge;
+            while selected_valence[&cur_vert] == 2 {
+                let next_edge = self
+                    .iter_disk_edges(cur_vert)
+                    .find(|&edge| edge != cur_edge && selected.contains(&edge));
+                let Some(next_edge) = next_edge else { break };
+                if !visited.insert(next_edge) {
                     break;
                 }
-                match next_selected_edge(next_vert, cur_edge) {
-                    Some(next_edge) if !visited.contains(&next_edge) => {
-                        cur_vert = next_vert;
-                        cur_edge = next_edge;
-                    }
-                    _ => break,
-                }
+                let next_vert = self.edges.get(next_edge).other_vertex(cur_vert).unwrap();
+                visit(next_vert);
+                cur_vert = next_vert;
+                cur_edge = next_edge;
             }
-            let centre = self.bridge_centre(&verts);
-            out.push(EdgeLoop {
-                verts,
-                closed: false,
-                centre,
+        };
+
+        for seed in seeds {
+            if !visited.insert(seed) {
+                continue;
+            }
+            let [seed_first, seed_second] = self.edge_vertices(seed);
+
+            let mut front: Vec<VertexKey> = vec![seed_second];
+            let mut closed = false;
+            walk(seed_second, seed, &mut visited, &mut |vert| {
+                if vert == seed_first {
+                    closed = true;
+                }
+                front.push(vert);
             });
-        }
 
-        // Second sweep: any remaining edges form closed rings (every vertex on
-        // them has valence two and none was an endpoint).
-        for &edge in &ordered_edges {
-            if visited.contains(&edge) {
-                continue;
-            }
-            let [v0, v1] = self.edge_vertices(edge);
-            let mut verts = vec![v0];
-            let mut cur_vert = v0;
-            let mut cur_edge = edge;
-            loop {
-                visited.insert(cur_edge);
-                let next_vert = self.edges.get(cur_edge).other_vertex(cur_vert).unwrap();
-                if next_vert == v0 {
-                    break;
-                }
-                if selected_valence[&next_vert] != 2 {
-                    break;
-                }
-                verts.push(next_vert);
-                match next_selected_edge(next_vert, cur_edge) {
-                    Some(next_edge) if !visited.contains(&next_edge) => {
-                        cur_vert = next_vert;
-                        cur_edge = next_edge;
-                    }
-                    _ => break,
-                }
-            }
+            let verts = if closed {
+                front.reverse();
+                front
+            } else {
+                let mut back: Vec<VertexKey> = vec![seed_first];
+                walk(seed_first, seed, &mut visited, &mut |vert| back.push(vert));
+                front.reverse();
+                front.extend(back);
+                front
+            };
+
             let centre = self.bridge_centre(&verts);
             out.push(EdgeLoop {
                 verts,
-                closed: true,
+                closed,
                 centre,
             });
         }
@@ -374,7 +337,7 @@ impl LoopMesh {
             self.bridge_reconcile_open_direction(loop_a, loop_b, between);
         }
 
-        self.bridge_reconcile_winding(loop_a, loop_b, between, build_mode);
+        self.bridge_reconcile_winding(loop_a, loop_b, between, !closed, build_mode);
 
         if closed {
             // §5.4 — rotate B to the lowest-distance offset against A.
@@ -427,89 +390,111 @@ impl LoopMesh {
     }
 
     /// §5.2 / §5.3 — reconcile the two loops' facing against the between-loops
-    /// axis, and (build mode only) vote the band's overall facing against the
-    /// faces the loops already border.
+    /// axis, then (build mode only) run the outward test and, on a mesh with
+    /// faces, the boundary-edge vote.
     fn bridge_reconcile_winding(
         &self,
         loop_a: &mut EdgeLoop,
         loop_b: &mut EdgeLoop,
         between: Vec3,
+        open_path: bool,
         build_mode: bool,
     ) {
+        const FACING_EPS: f32 = 1.0e-5;
+
         let axis = between.normalize_or_zero();
-        let normal_a = self.bridge_loop_normal(loop_a, axis);
-        let normal_b = self.bridge_loop_normal(loop_b, axis);
+        let mut normal_a = self.bridge_loop_normal(loop_a, open_path, axis);
+        let mut normal_b = self.bridge_loop_normal(loop_b, open_path, axis);
 
-        let no_depth = between.length_squared() < 1.0e-12
-            || (normal_a.dot(axis).abs() < 1.0e-4 && normal_b.dot(axis).abs() < 1.0e-4);
+        // A flip negates the stored normal rather than recomputing it: the
+        // open-path normal does not follow the walk direction.
+        let flip = |edge_loop: &mut EdgeLoop, normal: &mut Vec3| {
+            edge_loop.verts.reverse();
+            *normal = -*normal;
+        };
 
+        let dot_a = normal_a.dot(between);
+        let dot_b = normal_b.dot(between);
+
+        let no_depth = between.length_squared() < FACING_EPS
+            || (dot_a.abs() < FACING_EPS && dot_b.abs() < FACING_EPS);
         if no_depth {
-            // §5.2 no-depth case — just make the loop normals agree.
             if normal_a.dot(normal_b) < 0.0 {
-                loop_b.verts.reverse();
+                flip(loop_b, &mut normal_b);
             }
-        } else {
-            // §5.2 general case — flip B if the two normals sit on opposite
-            // sides of the between-loops axis.
-            if normal_a.dot(axis).signum() != normal_b.dot(axis).signum() {
-                loop_b.verts.reverse();
-            }
+        } else if (dot_a < 0.0) != (dot_b < 0.0) {
+            flip(loop_b, &mut normal_b);
         }
 
         if !build_mode {
             return;
         }
 
-        // §5.3 outward orientation — flip both loops if their summed normal
-        // points against the between-loops axis.
-        let normal_a = self.bridge_loop_normal(loop_a, axis);
-        let normal_b = self.bridge_loop_normal(loop_b, axis);
-        if (normal_a + normal_b).dot(axis) < 0.0 {
-            loop_a.verts.reverse();
-            loop_b.verts.reverse();
+        if (normal_a + normal_b).dot(between) < 0.0 {
+            flip(loop_a, &mut normal_a);
+            flip(loop_b, &mut normal_b);
         }
 
-        // §5.3 boundary-edge winding vote — each loop accumulates a signed
-        // tally of how the faces it already borders traverse its edges; a loop
-        // whose band contradicts the surrounding winding is flipped.
-        let vote_a = self.bridge_boundary_vote(loop_a);
-        let vote_b = self.bridge_boundary_vote(loop_b);
-        if vote_a < 0 && vote_b < 0 {
-            loop_a.verts.reverse();
-            loop_b.verts.reverse();
-        } else if vote_a < 0 && vote_b == 0 {
-            loop_a.verts.reverse();
-        } else if vote_b < 0 && vote_a == 0 {
-            loop_b.verts.reverse();
+        if self.face_count() == 0 {
+            return;
+        }
+
+        // A band face crosses A's edge against A's direction and B's edge
+        // along B's, so the two tallies count with opposite signs.
+        let mut tally_a = self.bridge_boundary_vote(loop_a);
+        let mut tally_b = -self.bridge_boundary_vote(loop_b);
+        if tally_a == 0 && tally_b == 0 {
+            return;
+        }
+
+        let mut flip_a = false;
+        let mut flip_b = false;
+        if dot_a.abs() < FACING_EPS && tally_a < 0 {
+            flip_a = true;
+            tally_a = -tally_a;
+        }
+        if dot_b.abs() < FACING_EPS && tally_b < 0 {
+            flip_b = true;
+            tally_b = -tally_b;
+        }
+        if tally_a + tally_b < 0 {
+            flip_a = !flip_a;
+            flip_b = !flip_b;
+        }
+        if flip_a {
+            flip(loop_a, &mut normal_a);
+        }
+        if flip_b {
+            flip(loop_b, &mut normal_b);
         }
     }
 
-    /// §5.2 — the loop's normal. For a closed loop it is the area-weighted
-    /// polygon normal of its vertex ring; for an open loop it is computed in
-    /// the between-loops frame, aligned to `reference`.
-    fn bridge_loop_normal(&self, edge_loop: &EdgeLoop, reference: Vec3) -> Vec3 {
+    /// §5.2 — the loop's unit normal. On the closed path it is the Newell
+    /// normal of the ring in its current order; on the open path it is built
+    /// from the between-loops axis, summing the axis with each segment's
+    /// component removed (tail-to-head segment included), so it is
+    /// independent of the walk direction.
+    fn bridge_loop_normal(&self, edge_loop: &EdgeLoop, open_path: bool, axis: Vec3) -> Vec3 {
         let positions: SmallVec<[Vec3; 16]> = edge_loop
             .verts
             .iter()
             .map(|&v| self.vertex_position(v))
             .collect();
-        let normal = bridge_newell_normal(&positions, edge_loop.closed);
-        if normal.length_squared() < 1.0e-20 {
-            // Degenerate ring — fall back to the reference axis so the winding
-            // tests stay well-defined.
-            return reference;
-        }
-        let normal = normal.normalize();
-        if !edge_loop.closed && reference.length_squared() > 1.0e-20 && normal.dot(reference) < 0.0
-        {
-            -normal
+        let sum = if open_path {
+            bridge_axis_built_normal(&positions, axis)
         } else {
-            normal
+            bridge_newell_normal(&positions)
+        };
+        if sum.length() < 1.0e-10 {
+            Vec3::Z
+        } else {
+            sum.normalize()
         }
     }
 
     /// §5.3 — signed tally of how the existing boundary faces on a loop's edges
-    /// traverse those edges relative to the loop's own walk direction.
+    /// traverse those edges: `+1` where the face runs along the loop's list
+    /// direction, `-1` where it runs against it.
     fn bridge_boundary_vote(&self, edge_loop: &EdgeLoop) -> i32 {
         let mut tally = 0_i32;
         let span = if edge_loop.closed {
@@ -886,21 +871,30 @@ fn has_duplicate_vert(verts: &[VertexKey]) -> bool {
     false
 }
 
-/// Newell's method polygon normal (un-normalised). For an open loop the ring is
-/// closed implicitly head-to-tail, which gives the open-loop normal the guide
-/// computes in the between-loops frame (§5.2).
-fn bridge_newell_normal(positions: &[Vec3], _closed: bool) -> Vec3 {
-    let n = positions.len();
-    if n < 3 {
-        return Vec3::ZERO;
-    }
+/// Newell's method polygon normal (un-normalised) of a closed ring.
+fn bridge_newell_normal(positions: &[Vec3]) -> Vec3 {
+    let count = positions.len();
     let mut normal = Vec3::ZERO;
-    for i in 0..n {
+    for i in 0..count {
         let cur = positions[i];
-        let next = positions[(i + 1) % n];
+        let next = positions[(i + 1) % count];
         normal.x += (cur.y - next.y) * (cur.z + next.z);
         normal.y += (cur.z - next.z) * (cur.x + next.x);
         normal.z += (cur.x - next.x) * (cur.y + next.y);
+    }
+    normal
+}
+
+/// §5.2 open path — un-normalised sum, over every segment of the list taken
+/// cyclically, of `d × (axis × d)`: the axis with the segment's component
+/// removed, scaled by `|d|²`.
+fn bridge_axis_built_normal(positions: &[Vec3], axis: Vec3) -> Vec3 {
+    let count = positions.len();
+    let mut normal = Vec3::ZERO;
+    for i in 0..count {
+        let prev = positions[(i + count - 1) % count];
+        let segment = positions[i] - prev;
+        normal += segment.cross(axis.cross(segment));
     }
     normal
 }
@@ -967,6 +961,135 @@ mod tests {
         assert_eq!(result.faces_out.len(), 3);
         // §6.3 — only the four rung edges, not the loop edges.
         assert_eq!(result.edges_out.len(), 4);
+    }
+
+    /// The face's corner verts in face order, rotated to start at `first` so
+    /// two windings compare directly.
+    fn face_cycle_from(mesh: &LoopMesh, face: FaceKey, first: VertexKey) -> Vec<VertexKey> {
+        let mut cycle: Vec<VertexKey> = mesh
+            .iter_face_loops(face)
+            .map(|corner| mesh.loop_vertex(corner))
+            .collect();
+        if let Some(start) = cycle.iter().position(|&v| v == first) {
+            cycle.rotate_left(start);
+        }
+        cycle
+    }
+
+    /// Two open four-vertex chains, `y = 0` and `y = 1`, with each chain's edges
+    /// created in the given direction. Returns the verts (`y = 0` chain first)
+    /// and every chain edge, `y = 1` chain's edges listed first.
+    fn free_open_pair(
+        mesh: &mut LoopMesh,
+        edges_ascending: bool,
+    ) -> (Vec<VertexKey>, Vec<EdgeKey>) {
+        let verts: Vec<VertexKey> = (0..8)
+            .map(|i| mesh.create_vertex(Vec3::new((i % 4) as f32, (i / 4) as f32, 0.0)))
+            .collect();
+        let mut edges = Vec::new();
+        for chain in [0, 4] {
+            for step in 0..3 {
+                let (from, to) = (verts[chain + step], verts[chain + step + 1]);
+                let pair = if edges_ascending {
+                    [from, to]
+                } else {
+                    [to, from]
+                };
+                edges.push(mesh.create_edge(pair, EdgeCreateFlags::NONE));
+            }
+        }
+        edges.rotate_left(3);
+        (verts, edges)
+    }
+
+    /// §3.2 / §5.7 — on a mesh with no faces the band takes loop A's discovery
+    /// direction. Edges created `(0,1), (1,2), (2,3)` discover the list
+    /// `[3, 2, 1, 0]`, so the band faces `+z` with first quad `(7, 6, 2, 3)`.
+    /// The selection lists the `y = 1` chain first: the slot order plays no part.
+    #[test]
+    fn free_open_band_winds_from_seed_order() {
+        let mut mesh = LoopMesh::new();
+        let (verts, edges) = free_open_pair(&mut mesh, true);
+
+        let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(result.faces_out.len(), 3);
+        for &face in &result.faces_out {
+            assert!(mesh.face_normal(face).dot(Vec3::Z) > 0.99);
+        }
+        let first_quad = mesh
+            .face_exists(&[verts[7], verts[6], verts[2], verts[3]])
+            .expect("first band quad");
+        assert_eq!(
+            face_cycle_from(&mesh, first_quad, verts[7]),
+            vec![verts[7], verts[6], verts[2], verts[3]]
+        );
+    }
+
+    /// §3.2 / §5.7 contrast — the same chains with every edge created the other
+    /// way round discover `[0, 1, 2, 3]` and `[4, 5, 6, 7]`, and the band flips
+    /// to face `-z`, first quad `(4, 5, 1, 0)`.
+    #[test]
+    fn free_open_band_reverses_with_seed_direction() {
+        let mut mesh = LoopMesh::new();
+        let (verts, edges) = free_open_pair(&mut mesh, false);
+
+        let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(result.faces_out.len(), 3);
+        for &face in &result.faces_out {
+            assert!(mesh.face_normal(face).dot(Vec3::Z) < -0.99);
+        }
+        let first_quad = mesh
+            .face_exists(&[verts[4], verts[5], verts[1], verts[0]])
+            .expect("first band quad");
+        assert_eq!(
+            face_cycle_from(&mesh, first_quad, verts[4]),
+            vec![verts[4], verts[5], verts[1], verts[0]]
+        );
+    }
+
+    /// §5.2 no-depth / §5.7 — concentric coplanar squares with exactly equal
+    /// centres: B flips to agree with A's clockwise discovery order, the outward
+    /// test sees a zero axis, and every band face faces `+z`, first quad
+    /// `(4, 5, 3, 0)`.
+    #[test]
+    fn free_concentric_rings_wind_from_seed_order() {
+        let mut mesh = LoopMesh::new();
+        let (outer, outer_edges) = closed_ring(
+            &mut mesh,
+            &[
+                Vec3::new(-2.0, -2.0, 0.0),
+                Vec3::new(2.0, -2.0, 0.0),
+                Vec3::new(2.0, 2.0, 0.0),
+                Vec3::new(-2.0, 2.0, 0.0),
+            ],
+        );
+        let (inner, inner_edges) = closed_ring(
+            &mut mesh,
+            &[
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+            ],
+        );
+        let mut selected = outer_edges;
+        selected.extend(inner_edges);
+
+        let result = mesh.bridge_loops(&selected, BridgeLoopsParams::default());
+
+        assert_eq!(result.faces_out.len(), 4);
+        for &face in &result.faces_out {
+            assert!(mesh.face_normal(face).dot(Vec3::Z) > 0.99);
+        }
+        let first_quad = mesh
+            .face_exists(&[inner[0], inner[1], outer[3], outer[0]])
+            .expect("first band quad");
+        assert_eq!(
+            face_cycle_from(&mesh, first_quad, inner[0]),
+            vec![inner[0], inner[1], outer[3], outer[0]]
+        );
     }
 
     /// §5.4 + §6 wrap — two closed equal-length rings (k = 4) bridge to a tube:
