@@ -1237,6 +1237,7 @@ fn square_ring_centreline_seed_lands_on_the_beveled_edge_line() {
         sector_representatives: Vec::new(),
         centre_column_representatives: Vec::new(),
         dihedral_band: DihedralBand::Unmeasurable,
+        beveled_offsets_equal: true,
         pipe_override: false,
         square_in_weld: false,
         opening_edge_directions: directions.clone(),

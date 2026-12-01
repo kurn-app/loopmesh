@@ -13,7 +13,7 @@ impl LoopMesh {
         vertex: VertexKey,
         is_beveled: &dyn Fn(EdgeKey) -> bool,
         affect: BevelAffect,
-        offset: f32,
+        measure: EdgeMeasure,
         segments: u32,
         profile: f32,
         custom: Option<&CustomChains>,
@@ -35,7 +35,7 @@ impl LoopMesh {
         let mut opening_edges: Vec<EdgeKey> = Vec::with_capacity(sectors.len());
 
         for sector in &sectors {
-            let position = self.solve_meet_point(vertex, vertex_position, sector, offset);
+            let position = self.solve_meet_point(vertex, vertex_position, sector, measure);
             // §5.2.4: not yet minted from the corner.
             let boundvert = self.create_vertex(position);
             result.verts.push(boundvert);
@@ -102,6 +102,8 @@ impl LoopMesh {
         // corner — its edges and faces are about to be consumed by the re-stitch — so it is
         // captured now and carried on the cut for the fill-time routing decision.
         let dihedral_band = self.junction_dihedral_band(vertex, &corners);
+        let beveled_offsets_equal =
+            self.junction_left_offsets_agree(vertex, &corners, &sectors, measure);
 
         // §8.5.5.5(f.4a): the **edge-mode square-in weld**. At a tri-corner-eligible ring the
         // concave profile's two straight legs make consecutive sectors' chains coincide, and
@@ -156,6 +158,7 @@ impl LoopMesh {
                     && !pipe_override
                     && profile_to_exponent(profile) == 0.0
                     && junction_incident_edges(&corners).len() == 3
+                    && beveled_offsets_equal
                     && tri_corner_shape_admits(
                         vertex_position,
                         ring,
@@ -305,6 +308,7 @@ impl LoopMesh {
             sector_representatives,
             centre_column_representatives,
             dihedral_band,
+            beveled_offsets_equal,
             pipe_override,
             square_in_weld: square_in_weld.is_some(),
             opening_edge_directions,

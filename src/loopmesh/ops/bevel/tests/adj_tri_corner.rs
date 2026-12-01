@@ -19,6 +19,7 @@ fn adj_tri_corner_trigger_predicate() {
         // The synthetic cuts carry no real corner, so the band verdict is inert here;
         // the geometry test alone decides these assertions.
         dihedral_band: DihedralBand::Unmeasurable,
+        beveled_offsets_equal: true,
         pipe_override: false,
         square_in_weld: false,
         opening_edge_directions: Vec::new(),

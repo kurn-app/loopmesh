@@ -15,6 +15,7 @@ mod donors;
 mod edge_basic;
 mod edge_customdata;
 mod edge_decline;
+mod edge_offset_type;
 mod edge_weld;
 mod face_customdata;
 mod folded_tee;

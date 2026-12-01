@@ -20,10 +20,10 @@ impl LoopMesh {
     ///   `s ≥ 3` junction caps the ring with one flat **patch face** (§7.6.3); a
     ///   `s == 2` "through" junction adds no patch face.
     ///
-    /// Single segment / symmetric `offset` only. A non-manifold edge, or one whose
-    /// endpoint has no terminal close at all (valence < 3, §7.5), is skipped.
+    /// Every placement reads `offset` as `offset_type` measures it (§7.9). A non-manifold
+    /// edge, or one whose endpoint has no terminal close at all (valence < 3, §7.5), is
+    /// skipped.
     pub(super) fn bevel_edges(&mut self, geom: &[GeomKey], options: &BevelOptions) -> BevelResult {
-        let offset = options.offset;
         let material = options.material;
         let mut result = BevelResult::default();
 
@@ -55,6 +55,12 @@ impl LoopMesh {
         }
 
         if junctions.is_empty() {
+            // §7.9.1: each edge's dihedral offset is read off the pristine mesh, once, before
+            // the first edge's surgery rebuilds the faces it is measured from.
+            let edge_offsets =
+                self.dihedral_edge_offsets(&beveled, options.offset_type, options.offset);
+            let measure =
+                EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets);
             // No shared endpoint: every edge is isolated, every endpoint terminal
             // — the foundational §7 path, unchanged.
             //
@@ -128,7 +134,7 @@ impl LoopMesh {
             {
                 self.bevel_single_edge(
                     edge,
-                    offset,
+                    measure,
                     options.profile,
                     options.profile_type.custom().is_some(),
                     material,
@@ -263,7 +269,7 @@ impl LoopMesh {
     pub(super) fn bevel_single_edge(
         &mut self,
         edge: EdgeKey,
-        offset: f32,
+        measure: EdgeMeasure,
         profile: f32,
         custom: bool,
         material: i32,
@@ -318,7 +324,7 @@ impl LoopMesh {
             edge,
             face_left,
             face_right,
-            offset,
+            measure,
             profile,
             custom,
             &[],
@@ -335,7 +341,7 @@ impl LoopMesh {
             edge,
             face_left,
             face_right,
-            offset,
+            measure,
             profile,
             custom,
             &[],

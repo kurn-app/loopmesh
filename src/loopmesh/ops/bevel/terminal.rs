@@ -24,7 +24,7 @@ impl LoopMesh {
         vertex: VertexKey,
         beveled: &HashSet<EdgeKey>,
         affect: BevelAffect,
-        offset: f32,
+        measure: EdgeMeasure,
         segments: u32,
         profile: f32,
         custom: Option<&CustomChains>,
@@ -78,17 +78,27 @@ impl LoopMesh {
             (legs.end_leg, legs.start_leg)
         };
 
-        let strip_for_leg = |this: &mut Self,
-                             leg: EdgeKey,
-                             face: FaceKey,
-                             result: &mut BevelResult| {
-            let position =
-                this.terminal_strip_vert(vertex, edge, leg, face, leg == legs.start_leg, offset);
-            // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
-            let strip_vert = this.mint_bevel_vertex(position, vertex);
-            result.verts.push(strip_vert);
-            strip_vert
-        };
+        // §7.9.1: the strip vert on `start_leg`'s side reads `E`'s left offset, the one on
+        // `end_leg`'s side its right one.
+        let sides = self.terminal_side_offsets(vertex, edge, &legs, measure);
+        let strip_for_leg =
+            |this: &mut Self, leg: EdgeKey, face: FaceKey, result: &mut BevelResult| {
+                let leg_precedes_edge = leg == legs.start_leg;
+                let side_offset = sides.beside(leg_precedes_edge);
+                let position = this.terminal_flank_position(
+                    vertex,
+                    edge,
+                    leg,
+                    face,
+                    leg_precedes_edge,
+                    side_offset,
+                    measure,
+                );
+                // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
+                let strip_vert = this.mint_bevel_vertex(position, vertex);
+                result.verts.push(strip_vert);
+                strip_vert
+            };
 
         let strip_left = strip_for_leg(self, left_leg, face_left, result);
         let strip_right = strip_for_leg(self, right_leg, face_right, result);
@@ -167,8 +177,9 @@ impl LoopMesh {
                 // concave-notch superellipse (`profile < 0.25`) or **any** custom profile so
                 // the fill never cuts into the swept cross-section; every `profile ≥ 0.25`
                 // superellipse shape takes the plain offset. The rule is not
-                // `segments`-gated, and neither is §4.1's guard on the resulting slide.
-                let slide = terminal_leg_slide_distance(offset, profile, custom.is_some());
+                // `segments`-gated, and neither is §4.1's guard on the resulting slide. The
+                // spec it lengthens is `E`'s left offset (§7.9.3 / §7.9.4).
+                let slide = terminal_leg_slide_distance(sides.left, profile, custom.is_some());
                 let leg_position = self.slide_along_incident_edge(vertex, leg, slide);
                 // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
                 let leg_vert = self.mint_bevel_vertex(leg_position, vertex);
@@ -422,7 +433,7 @@ impl LoopMesh {
         beveled: &HashSet<EdgeKey>,
         affect: BevelAffect,
         segments: u32,
-        offset: f32,
+        measure: EdgeMeasure,
         profile: f32,
         custom: bool,
         reconciled: &[ReconciledOffset],
@@ -477,7 +488,7 @@ impl LoopMesh {
                 edge,
                 face_left,
                 face_right,
-                offset,
+                measure,
                 profile,
                 custom,
                 reconciled,
@@ -539,7 +550,7 @@ impl LoopMesh {
         edge: EdgeKey,
         face_left: FaceKey,
         face_right: FaceKey,
-        offset: f32,
+        measure: EdgeMeasure,
         profile: f32,
         custom: bool,
         reconciled: &[ReconciledOffset],
@@ -565,11 +576,24 @@ impl LoopMesh {
         // (§8.8.4). The recipe is the §7.5.1 leg meet either way; only the offset it
         // is fed ripples, so the terminal moves at an irregular firing junction and
         // stays put at a symmetric one (where the reconciled offset equals the spec).
+        //
+        // §7.9.1: the spec each side reconciles from is `E`'s left offset on `start_leg`'s
+        // side and its right offset on `end_leg`'s.
         let start_leg = legs.start_leg;
+        let sides = self.terminal_side_offsets(vertex, edge, &legs, measure);
         let mut strip_for_leg = |this: &mut Self, leg: EdgeKey, face: FaceKey| {
-            let face_offset = reconciled_offset(reconciled, edge, face, offset);
-            let position =
-                this.terminal_strip_vert(vertex, edge, leg, face, leg == start_leg, face_offset);
+            let leg_precedes_edge = leg == start_leg;
+            let spec = sides.beside(leg_precedes_edge);
+            let face_offset = reconciled_offset(reconciled, edge, face, spec);
+            let position = this.terminal_flank_position(
+                vertex,
+                edge,
+                leg,
+                face,
+                leg_precedes_edge,
+                face_offset,
+                measure,
+            );
             // §5.2.1 step 1: minted from the terminal endpoint it belongs to.
             let strip_vert = this.mint_bevel_vertex(position, vertex);
             result.verts.push(strip_vert);
@@ -591,8 +615,8 @@ impl LoopMesh {
         // superellipse (`profile < 0.25`, strict) and the plain offset for every
         // `profile ≥ 0.25` shape. `legs.middle` already runs them in the disk order that
         // continues past `end`, which is the order the fill's boundary walks them in after
-        // the `end` rung.
-        let leg_slide = terminal_leg_slide_distance(offset, profile, custom);
+        // the `end` rung. The spec is `E`'s left offset (§7.9.3).
+        let leg_slide = terminal_leg_slide_distance(sides.left, profile, custom);
         let mut leg_near: Vec<(EdgeKey, VertexKey)> =
             vec![(legs.start_leg, strip_start), (legs.end_leg, strip_end)];
         let mut leg_verts: Vec<VertexKey> = Vec::with_capacity(legs.middle.len());
@@ -842,6 +866,40 @@ impl LoopMesh {
             [legs.start_face, legs.end_face] == [radial[0], radial[1]]
                 || [legs.start_face, legs.end_face] == [radial[1], radial[0]]
         })
+    }
+
+    /// `E`'s per-side offsets at a terminal (BEVEL.md §7.9.1): `p` is the layout's
+    /// `start_leg`, `q` its `end_leg`.
+    pub(super) fn terminal_side_offsets(
+        &self,
+        vertex: VertexKey,
+        edge: EdgeKey,
+        legs: &TerminalLegs,
+        measure: EdgeMeasure,
+    ) -> SideOffsets {
+        self.edge_end_offsets(edge, vertex, legs.start_leg, legs.end_leg, measure)
+    }
+
+    /// Place one of a terminal's two `E`-flanking boundverts `side_offset` from `E` against
+    /// `leg` (BEVEL.md §7.5.1 / §7.5.3). The angle modes take the leg meet; `PERCENT` and
+    /// `ABSOLUTE` define the offset as a length along the leg and slide it there instead,
+    /// through §4.1's primitive, so §7.5.2's span clamp is never armed for them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn terminal_flank_position(
+        &self,
+        vertex: VertexKey,
+        edge: EdgeKey,
+        leg: EdgeKey,
+        face: FaceKey,
+        leg_precedes_edge: bool,
+        side_offset: f32,
+        measure: EdgeMeasure,
+    ) -> Vec3 {
+        if measure.slides_along_edges() {
+            self.slide_along_incident_edge(vertex, leg, side_offset)
+        } else {
+            self.terminal_strip_vert(vertex, edge, leg, face, leg_precedes_edge, side_offset)
+        }
     }
 
     /// Place one terminal strip vert as the §7.5.1 **leg meet**: the pairwise

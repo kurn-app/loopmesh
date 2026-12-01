@@ -17,7 +17,6 @@ impl LoopMesh {
         options: &BevelOptions,
         result: &mut BevelResult,
     ) {
-        let offset = options.offset;
         let material = options.material;
         // Drop any non-manifold beveled edge (§2.1): a junction strip needs each
         // arriving edge to carry exactly two faces.
@@ -30,6 +29,11 @@ impl LoopMesh {
         if beveled_manifold.is_empty() {
             return;
         }
+        // §7.9.1: each beveled edge's dihedral offset, measured once off the pristine mesh.
+        let edge_offsets =
+            self.dihedral_edge_offsets(&beveled_manifold, options.offset_type, options.offset);
+        let measure =
+            EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets);
 
         // §6.6.1: register the stage-1 inherit source of each new face against the pristine
         // mesh. A strip's donor is one of its beveled edge's two flanking faces; a
@@ -131,7 +135,7 @@ impl LoopMesh {
                     &is_beveled,
                     options.affect,
                     options.segments,
-                    offset,
+                    measure,
                     options.loop_slide,
                     inner_miter,
                     &mut templates,
@@ -177,7 +181,7 @@ impl LoopMesh {
                     &beveled_set,
                     options.affect,
                     options.segments,
-                    offset,
+                    measure,
                     options.profile,
                     options.profile_type.custom().is_some(),
                     &reconciled,
@@ -395,7 +399,7 @@ impl LoopMesh {
         is_beveled: &dyn Fn(EdgeKey) -> bool,
         affect: BevelAffect,
         segments: u32,
-        offset: f32,
+        measure: EdgeMeasure,
         loop_slide: bool,
         inner_miter: Option<Seg1InnerMiter>,
         templates: &mut TemplateBank,
@@ -442,61 +446,76 @@ impl LoopMesh {
             } else {
                 None
             };
-            let boundvert_position = if let Some(record) = slid {
-                // §7.6.4.5 construct→reconcile→rebuild, in closed form for the single
-                // firing junction (§7.6.4.3). The slid boundvert constrains its two
-                // flanking edges' *apex-end* offsets to the flank-sine ratio
-                // `o_k : o_(k+1) = sin α₁ : sin α₂` (width family, weight `1.0`) while a
-                // spec-pull (weight `w = 0.2`) anchors the absolute scale to the user
-                // offset. With `r = sin(α₂)/sin(α₁)` the apex offsets solve to
-                // `o₁ = offset·(1+r)/(1+r²)` (g_k side) and `o₂ = r·o₁` (g_(k+1) side),
-                // independent of `w` (§7.6.4.3). At a symmetric junction `r = 1` so both
-                // collapse to the spec offset and the whole pass is a bit-exact no-op.
-                let g_k = sector.bounding_edges[0];
-                let g_k1 = sector.bounding_edges[1];
-                let r = record.flank_sine_ratio;
-                let apex_scale = (1.0 + r) / (1.0 + r * r);
-                let o1 = offset * apex_scale;
-                let o2 = offset * r * apex_scale;
+            let boundvert_position =
+                if let Some(record) = slid.as_ref().filter(|_| measure.slides_along_edges()) {
+                    // §8.8.3 / §7.9.3: the length modes slide the fixed distance along the leg
+                    // directly — interpolated under `PERCENT`, stepped under `ABSOLUTE` — outside
+                    // §4.1's guard, and record nothing: the width reconciliation does not run.
+                    let leg_far = self.edge_far_position(record.leg, vertex);
+                    match measure.offset_type {
+                        BevelOffsetType::Percent => {
+                            vertex_position + (leg_far - vertex_position) * (measure.offset / 100.0)
+                        }
+                        _ => vertex_position + record.leg_direction * measure.offset,
+                    }
+                } else if let Some(record) = slid {
+                    // §7.6.4.5 construct→reconcile→rebuild, in closed form for the single
+                    // firing junction (§7.6.4.3). The slid boundvert constrains its two
+                    // flanking edges' *apex-end* offsets to the flank-sine ratio
+                    // `o_k : o_(k+1) = sin α₁ : sin α₂` (width family, weight `1.0`) while a
+                    // spec-pull (weight `w = 0.2`) anchors the absolute scale to the user
+                    // offset. With `r = sin(α₂)/sin(α₁)` the apex offsets solve to
+                    // `o₁ = offset·(1+r)/(1+r²)` (g_k side) and `o₂ = r·o₁` (g_(k+1) side),
+                    // independent of `w` (§7.6.4.3). At a symmetric junction `r = 1` so both
+                    // collapse to the spec offset and the whole pass is a bit-exact no-op.
+                    //
+                    // §7.9.2: each edge-end's spec target is its own edge's offset. Two flanks with
+                    // different specs `O_g`, `O_h` solve the same least squares to
+                    // `o₁ = (O_g + r·O_h)/(1+r²)`, which is the expression above when they agree.
+                    let g_k = sector.bounding_edges[0];
+                    let g_k1 = sector.bounding_edges[1];
+                    let (spec_g, spec_h) = self.sector_flank_offsets(vertex, sector, measure);
+                    let r = record.flank_sine_ratio;
+                    let (o1, o2) = reconciled_apex_offsets(spec_g, spec_h, r);
 
-                // §7.6.4.1 / §7.6.4.3: the *far end* of each flanking edge is its own
-                // variable — the damped blend `(apex_offset + w²·O) / (1 + w²)`, not the
-                // apex offset carried unchanged (which overshoots the terminal by the
-                // fixed `1 + w² = 1.04`, §7.6.4.4). Keyed by `(edge, face)` — the edge's
-                // radial face bordering this sector — so it ripples down that edge to its
-                // far end, where a terminal close (§7.5.1) reads it (§8.8.5). At `r = 1`
-                // the damped blend is exactly the spec offset, so a symmetric firing
-                // junction leaves the termini static.
-                let damp = |apex_offset: f32| {
-                    (apex_offset + WIDTH_SPEC_WEIGHT_SQ * offset) / (1.0 + WIDTH_SPEC_WEIGHT_SQ)
+                    // §7.6.4.1 / §7.6.4.3: the *far end* of each flanking edge is its own
+                    // variable — the damped blend `(apex_offset + w²·O) / (1 + w²)`, not the
+                    // apex offset carried unchanged (which overshoots the terminal by the
+                    // fixed `1 + w² = 1.04`, §7.6.4.4). Keyed by `(edge, face)` — the edge's
+                    // radial face bordering this sector — so it ripples down that edge to its
+                    // far end, where a terminal close (§7.5.1) reads it (§8.8.5). At `r = 1`
+                    // the damped blend is exactly the spec offset, so a symmetric firing
+                    // junction leaves the termini static.
+                    let damp = |apex_offset: f32, spec: f32| {
+                        (apex_offset + WIDTH_SPEC_WEIGHT_SQ * spec) / (1.0 + WIDTH_SPEC_WEIGHT_SQ)
+                    };
+                    if let Some(&(_, face)) = sector.corners.first() {
+                        reconciled.push(ReconciledOffset {
+                            edge: g_k,
+                            face,
+                            offset: damp(o1, spec_g),
+                        });
+                    }
+                    if let Some(&(_, face)) = sector.corners.last() {
+                        reconciled.push(ReconciledOffset {
+                            edge: g_k1,
+                            face,
+                            offset: damp(o2, spec_h),
+                        });
+                    }
+
+                    // §8.8.3.1 rebuild: re-place the apex off the *reconciled* offsets. The
+                    // reconciled pair makes the two sub-meets coincide —
+                    // `m₁ = v + (o₁/sin α₁)·d_leg` and
+                    // `m₂ = v + (o₂/sin α₂)·d_leg = v + (r·o₁/sin α₂)·d_leg = m₁`
+                    // (since `r = sin α₂/sin α₁`) — so the apex lands exactly at the single
+                    // reconciled point, not at the construct pass's average of two *unequal*
+                    // spec sub-meets `(O/sin α₁ + O/sin α₂)/2`. Both terms run along the
+                    // un-projected `d_leg`, so the apex stays on the leg's line (§8.8.3).
+                    vertex_position + record.leg_direction * (o1 / record.sin_alpha_before)
+                } else {
+                    self.solve_meet_point(vertex, vertex_position, sector, measure)
                 };
-                if let Some(&(_, face)) = sector.corners.first() {
-                    reconciled.push(ReconciledOffset {
-                        edge: g_k,
-                        face,
-                        offset: damp(o1),
-                    });
-                }
-                if let Some(&(_, face)) = sector.corners.last() {
-                    reconciled.push(ReconciledOffset {
-                        edge: g_k1,
-                        face,
-                        offset: damp(o2),
-                    });
-                }
-
-                // §8.8.3.1 rebuild: re-place the apex off the *reconciled* offsets. The
-                // reconciled pair makes the two sub-meets coincide —
-                // `m₁ = v + (o₁/sin α₁)·d_leg` and
-                // `m₂ = v + (o₂/sin α₂)·d_leg = v + (r·o₁/sin α₂)·d_leg = m₁`
-                // (since `r = sin α₂/sin α₁`) — so the apex lands exactly at the single
-                // reconciled point, not at the construct pass's average of two *unequal*
-                // spec sub-meets `(O/sin α₁ + O/sin α₂)/2`. Both terms run along the
-                // un-projected `d_leg`, so the apex stays on the leg's line (§8.8.3).
-                vertex_position + record.leg_direction * (o1 / record.sin_alpha_before)
-            } else {
-                self.solve_meet_point(vertex, vertex_position, sector, offset)
-            };
             // `bounding_edges[0]` is the beveled edge that opens this sector
             // (sector_split records the opening edge first) — `g_k` for `B_k`.
             sector_opening_edges.push(sector.bounding_edges[0]);
@@ -1013,6 +1032,21 @@ pub(super) struct CornerVert {
     /// the side by flank face instead, it is on §7.8.3's explicitly wrong route; see
     /// [`labelled_strip_rails`].
     pub(super) side_label: SideLabel,
+}
+
+/// The two apex-end offsets of a single firing `loop_slide` junction (BEVEL.md §7.6.4.3):
+/// `g_k`'s `o₁` and `g_(k+1)`'s `o₂ = r·o₁`, where `r` is the flank-sine ratio and `spec_g`,
+/// `spec_h` the two edges' spec offsets. The least squares of §7.6.4.2 solves to
+/// `o₁ = (spec_g + r·spec_h) / (1 + r²)`; with one shared spec that is §7.6.4.3's
+/// `O·(1 + r)/(1 + r²)`, which is kept in that spelling so a uniform bevel rounds as before.
+pub(super) fn reconciled_apex_offsets(spec_g: f32, spec_h: f32, r: f32) -> (f32, f32) {
+    if spec_g == spec_h {
+        let apex_scale = (1.0 + r) / (1.0 + r * r);
+        (spec_g * apex_scale, spec_g * r * apex_scale)
+    } else {
+        let o1 = (spec_g + r * spec_h) / (1.0 + r * r);
+        (o1, r * o1)
+    }
 }
 
 /// One beveled-edge side's **terminal-end** width-reconciled offset

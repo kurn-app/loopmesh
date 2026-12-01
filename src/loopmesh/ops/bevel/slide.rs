@@ -119,6 +119,7 @@ impl LoopMesh {
             };
 
         Some(SlideRecord {
+            leg: slide_leg,
             flank_sine_ratio,
             leg_direction,
             sin_alpha_before,
@@ -188,6 +189,8 @@ impl LoopMesh {
 /// `v + (o₁ / sin α₁) · d_leg`, where the reconciled pair makes the two sub-meets
 /// coincide.
 pub(super) struct SlideRecord {
+    /// The leg the boundvert slides onto, `e_mid` (§8.8.3).
+    pub(super) leg: EdgeKey,
     pub(super) flank_sine_ratio: f32,
     pub(super) leg_direction: Vec3,
     pub(super) sin_alpha_before: f32,

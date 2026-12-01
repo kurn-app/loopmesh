@@ -163,3 +163,282 @@ pub(super) fn inward_axis_angle(vertex: Vec3, far: Vec3, corner_axis: Vec3) -> f
     let cosine = (inward / inward_length).dot(corner_axis / axis_length);
     cosine.clamp(-1.0, 1.0).acos()
 }
+
+/// The user's `offset` together with the mode it is measured in (BEVEL.md §7.9): what every
+/// edge-bevel placement reads instead of the raw offset. Each beveled edge turns it into a pair
+/// of per-side offsets at each of its endpoints ([`LoopMesh::edge_end_offsets`]), and the two
+/// length modes also change *how* the flanking boundverts are placed
+/// ([`slides_along_edges`](Self::slides_along_edges)).
+///
+/// `edge_offsets` is the per-call table of each beveled edge's one `WIDTH` / `DEPTH` offset
+/// ([`LoopMesh::dihedral_edge_offsets`]), so a dihedral is measured once per edge rather than at
+/// every placement that reads it. Empty under the other modes, which never measure one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EdgeMeasure<'t> {
+    pub(super) offset_type: BevelOffsetType,
+    pub(super) offset: f32,
+    pub(super) edge_offsets: Option<&'t HashMap<EdgeKey, f32>>,
+}
+
+impl<'t> EdgeMeasure<'t> {
+    /// A measure with no per-edge table: a `WIDTH` / `DEPTH` placement then measures the
+    /// dihedral where it reads it.
+    pub(super) fn new(offset_type: BevelOffsetType, offset: f32) -> Self {
+        EdgeMeasure {
+            offset_type,
+            offset,
+            edge_offsets: None,
+        }
+    }
+
+    /// A measure reading each beveled edge's `WIDTH` / `DEPTH` offset off `edge_offsets`.
+    pub(super) fn with_edge_offsets(
+        offset_type: BevelOffsetType,
+        offset: f32,
+        edge_offsets: &'t HashMap<EdgeKey, f32>,
+    ) -> Self {
+        EdgeMeasure {
+            offset_type,
+            offset,
+            edge_offsets: Some(edge_offsets),
+        }
+    }
+
+    /// `offset` measured as [`BevelOffsetType::Offset`].
+    pub(super) fn plain(offset: f32) -> Self {
+        EdgeMeasure::new(BevelOffsetType::Offset, offset)
+    }
+
+    /// Whether the mode defines the offset as a distance *along* an edge (BEVEL.md §7.9.3):
+    /// terminal strip verts slide along their legs, junction boundverts meet on chords slid
+    /// along the sector's face edges, and the width reconciliation does not run.
+    pub(super) fn slides_along_edges(self) -> bool {
+        matches!(
+            self.offset_type,
+            BevelOffsetType::Percent | BevelOffsetType::Absolute
+        )
+    }
+
+    /// How far a junction chord slides along `edge_length` (BEVEL.md §7.9.3's `reach`): each
+    /// edge's own length under `PERCENT`, the raw offset otherwise.
+    pub(super) fn reach(self, edge_length: f32) -> f32 {
+        match self.offset_type {
+            BevelOffsetType::Percent => percent_of_length(edge_length, self.offset),
+            _ => self.offset,
+        }
+    }
+}
+
+/// One beveled edge's two offsets at one endpoint (BEVEL.md §7.9.1): `left` on the side of the
+/// spoke before the edge in the disk walk, `right` on the side of the spoke after it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SideOffsets {
+    pub(super) left: f32,
+    pub(super) right: f32,
+}
+
+impl SideOffsets {
+    pub(super) fn both(offset: f32) -> Self {
+        SideOffsets {
+            left: offset,
+            right: offset,
+        }
+    }
+
+    /// The offset on the side of a flanking spoke: `left` for the spoke before the edge,
+    /// `right` for the one after it.
+    pub(super) fn beside(self, spoke_precedes_edge: bool) -> f32 {
+        if spoke_precedes_edge {
+            self.left
+        } else {
+            self.right
+        }
+    }
+}
+
+/// Below this the `WIDTH` / `DEPTH` divisor of an edge's dihedral is treated as zero and the
+/// edge takes [`DEGENERATE_SLIDE_FRACTION`] of the offset (BEVEL.md §7.9.1). A strict `<` on
+/// the divisor's magnitude.
+pub(super) const EDGE_DIHEDRAL_DIVISOR_FLOOR: f32 = 1.0e-6;
+
+/// `length · offset / 100`, in that order (BEVEL.md §7.9.1).
+pub(super) fn percent_of_length(length: f32, offset: f32) -> f32 {
+    length * offset / 100.0
+}
+
+/// The one per-edge offset `WIDTH` and `DEPTH` give an edge whose dihedral is `dihedral`
+/// radians (BEVEL.md §7.9.1); any other mode hands `offset` back unchanged.
+pub(super) fn dihedral_edge_offset(
+    offset_type: BevelOffsetType,
+    offset: f32,
+    dihedral: f32,
+) -> f32 {
+    let divisor = match offset_type {
+        BevelOffsetType::Width => 2.0 * (dihedral / 2.0).sin(),
+        BevelOffsetType::Depth => (dihedral / 2.0).cos(),
+        _ => return offset,
+    };
+    let divisor = divisor.abs();
+    if divisor < EDGE_DIHEDRAL_DIVISOR_FLOOR {
+        DEGENERATE_SLIDE_FRACTION * offset
+    } else {
+        offset / divisor
+    }
+}
+
+/// The per-side offsets one beveled edge carries at one endpoint (BEVEL.md §7.9.1), from the
+/// quantities each mode reads: the edge's dihedral for `WIDTH` / `DEPTH`, and the lengths of
+/// the spokes just before and after it for `PERCENT`. Each is asked for only by the mode that
+/// reads it.
+pub(super) fn edge_end_side_offsets(
+    measure: EdgeMeasure,
+    dihedral: impl FnOnce() -> f32,
+    before_length: impl FnOnce() -> f32,
+    after_length: impl FnOnce() -> f32,
+) -> SideOffsets {
+    let offset = measure.offset;
+    match measure.offset_type {
+        BevelOffsetType::Offset | BevelOffsetType::Absolute => SideOffsets::both(offset),
+        BevelOffsetType::Width | BevelOffsetType::Depth => SideOffsets::both(dihedral_edge_offset(
+            measure.offset_type,
+            offset,
+            dihedral(),
+        )),
+        BevelOffsetType::Percent => SideOffsets {
+            left: percent_of_length(before_length(), offset),
+            right: percent_of_length(after_length(), offset),
+        },
+    }
+}
+
+impl LoopMesh {
+    /// The interior angle between a manifold edge's two faces (BEVEL.md §7.9.1): `π` for a
+    /// flat edge, `π/2` for a cube edge, `0` when the two normals are antiparallel. Unsigned,
+    /// so a convex and a concave fold at the same angle read the same. Measured with the
+    /// operator's one `angle_between`; an edge without exactly two faces reads as flat.
+    pub(super) fn edge_dihedral(&self, edge: EdgeKey) -> f32 {
+        let mut radial = self.edge_radial_iter(edge);
+        let (Some(first), Some(second), None) = (radial.next(), radial.next(), radial.next())
+        else {
+            return std::f32::consts::PI;
+        };
+        let normal = |loop_key: LoopKey| {
+            self.face_newell_normal(self.loop_face(loop_key))
+                .unwrap_or(Vec3::ZERO)
+        };
+        std::f32::consts::PI - unit_chord_angle_between(normal(first), normal(second))
+    }
+
+    /// Each of `edges`' one `WIDTH` / `DEPTH` offset (BEVEL.md §7.9.1), measured once for the
+    /// whole call. Empty, and measuring nothing, under every other mode.
+    pub(super) fn dihedral_edge_offsets(
+        &self,
+        edges: &[EdgeKey],
+        offset_type: BevelOffsetType,
+        offset: f32,
+    ) -> HashMap<EdgeKey, f32> {
+        if !matches!(offset_type, BevelOffsetType::Width | BevelOffsetType::Depth) {
+            return HashMap::new();
+        }
+        edges
+            .iter()
+            .map(|&edge| {
+                let dihedral = self.edge_dihedral(edge);
+                (edge, dihedral_edge_offset(offset_type, offset, dihedral))
+            })
+            .collect()
+    }
+
+    /// `edge`'s per-side offsets at `vertex` (BEVEL.md §7.9.1), where `before` and `after` are
+    /// the face-bearing spokes just before and just after `edge` in `vertex`'s disk walk.
+    pub(super) fn edge_end_offsets(
+        &self,
+        edge: EdgeKey,
+        vertex: VertexKey,
+        before: EdgeKey,
+        after: EdgeKey,
+        measure: EdgeMeasure,
+    ) -> SideOffsets {
+        if let Some(&edge_offset) = measure.edge_offsets.and_then(|table| table.get(&edge)) {
+            return SideOffsets::both(edge_offset);
+        }
+        let spoke_length = |spoke: EdgeKey| {
+            (self.edge_far_position(spoke, vertex) - self.vertex_position(vertex)).length()
+        };
+        edge_end_side_offsets(
+            measure,
+            || self.edge_dihedral(edge),
+            || spoke_length(before),
+            || spoke_length(after),
+        )
+    }
+
+    /// `face`'s other edge at `vertex`, besides `edge` — the spoke a face corner pairs with
+    /// `edge` there. `None` when `face` has no corner at `vertex` through `edge`.
+    pub(super) fn face_other_edge_at(
+        &self,
+        face: FaceKey,
+        vertex: VertexKey,
+        edge: EdgeKey,
+    ) -> Option<EdgeKey> {
+        let (incoming, outgoing) = self.face_corner_edges(face, vertex)?;
+        if incoming == edge {
+            Some(outgoing)
+        } else if outgoing == edge {
+            Some(incoming)
+        } else {
+            None
+        }
+    }
+}
+
+/// §8.5.1's equal-offset tolerance: a beveled spoke's left offset passes when it sits within
+/// this of the reference, absolute and inclusive, in single precision.
+pub(super) const TRI_CORNER_OFFSET_TOLERANCE: f32 = 1.0e-6;
+
+impl LoopMesh {
+    /// §8.5.1's equal-offset clause (BEVEL.md §8.5.1, §7.9.4): every beveled spoke's left
+    /// offset at `vertex` is within [`TRI_CORNER_OFFSET_TOLERANCE`] of the left offset of the
+    /// spoke in slot 0 of `corners`, the §7.6.1.2 array. Right offsets are never compared. Each
+    /// beveled spoke closes exactly one sector, which is where its left offset is read.
+    ///
+    /// When slot 0 holds an unbeveled spoke §8.5.1 takes `0` as the reference and refuses the
+    /// corner; that refusal is not implemented in any mode, so the beveled spokes are then
+    /// compared against the first of their own number instead.
+    pub(super) fn junction_left_offsets_agree(
+        &self,
+        vertex: VertexKey,
+        corners: &[VertexCorner],
+        sectors: &[Sector],
+        measure: EdgeMeasure,
+    ) -> bool {
+        if matches!(
+            measure.offset_type,
+            BevelOffsetType::Offset | BevelOffsetType::Absolute
+        ) {
+            return true;
+        }
+        let left_offsets: Vec<(EdgeKey, f32)> = sectors
+            .iter()
+            .filter_map(|sector| {
+                let closing = *sector.bounding_edges.last()?;
+                Some((
+                    closing,
+                    self.sector_flank_offsets(vertex, sector, measure).1,
+                ))
+            })
+            .collect();
+        let slot_zero = corners.first().map(|corner| corner.incoming_edge);
+        let reference = left_offsets
+            .iter()
+            .find(|&&(spoke, _)| Some(spoke) == slot_zero)
+            .or(left_offsets.first())
+            .map(|&(_, left)| left);
+        let Some(reference) = reference else {
+            return true;
+        };
+        left_offsets
+            .iter()
+            .all(|&(_, left)| (left - reference).abs() <= TRI_CORNER_OFFSET_TOLERANCE)
+    }
+}

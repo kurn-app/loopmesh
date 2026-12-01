@@ -1351,7 +1351,7 @@ fn junction_doubled_back_meet_slides_along_the_second_flanking_edge() {
     let first = sector.bounding_edges[0];
     let second = sector.bounding_edges[1];
     for offset in [0.5_f32, 2.5] {
-        let meet = mesh.solve_meet_point(v, v_pos, &sector, offset);
+        let meet = mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(offset));
         let along_second = mesh.slide_along_incident_edge(v, second, offset);
         let along_first = mesh.slide_along_incident_edge(v, first, offset);
         assert!(
@@ -1370,7 +1370,8 @@ fn junction_doubled_back_meet_slides_along_the_second_flanking_edge() {
     // length, so a slide clamped against the first would miss by ~1.
     let second_length = (mesh.edge_far_position(second, v) - v_pos).length();
     let first_length = (mesh.edge_far_position(first, v) - v_pos).length();
-    let travelled = (mesh.solve_meet_point(v, v_pos, &sector, 5.0) - v_pos).length();
+    let travelled =
+        (mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(5.0)) - v_pos).length();
     assert!(
         (travelled - (second_length - SLIDE_CLAMP_GAP)).abs() < 1.0e-5,
         "the doubled-back slide is clamped against the *second* edge's length \
@@ -1432,7 +1433,7 @@ fn junction_ladder_fires_across_the_whole_two_degree_band() {
     );
 
     let offset = 0.5_f32;
-    let meet = mesh.solve_meet_point(v, v_pos, &sector, offset);
+    let meet = mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(offset));
     let along_second = mesh.slide_along_incident_edge(v, sector.bounding_edges[1], offset);
     assert!(
         (meet - along_second).length() < 1.0e-6,
@@ -1562,7 +1563,8 @@ fn junction_planar_case1_meet_mirrors_the_guides_worked_stations() {
             "fixture sanity: the sector plane is `+z`",
         );
 
-        let meet = mesh.solve_meet_point(vertex, vertex_position, &sector, offset);
+        let meet =
+            mesh.solve_meet_point(vertex, vertex_position, &sector, EdgeMeasure::plain(offset));
         assert_eq!(meet.y, offset, "the second offset line is `y = offset`");
         assert_eq!(
             meet.z, 0.0,
@@ -1630,7 +1632,7 @@ fn junction_planar_case1_meet_discriminates_both_gram_spellings() {
     let gram_on_first = base_first + dir_first * first_parameter;
     let gram_midpoint = (gram_on_first + (base_second + dir_second * second_parameter)) * 0.5;
 
-    let meet = mesh.solve_meet_point(vertex, vertex_position, &sector, offset);
+    let meet = mesh.solve_meet_point(vertex, vertex_position, &sector, EdgeMeasure::plain(offset));
     assert_eq!(
         canonical_quanta(meet.x),
         1849,
@@ -1673,7 +1675,7 @@ fn junction_planar_case1_meet_discriminates_the_carriage_and_the_solve() {
         let first_base = vertex_position + layout.perp_first * offset;
         let second_base = vertex_position + layout.perp_second * offset;
         (
-            mesh.solve_meet_point(vertex, vertex_position, &sector, offset),
+            mesh.solve_meet_point(vertex, vertex_position, &sector, EdgeMeasure::plain(offset)),
             layout.sector_normal,
             raw_first,
             raw_second,
@@ -1815,7 +1817,7 @@ fn junction_planar_case1_sector_normal_is_the_edge_span_not_the_face_normal() {
             direction_angle.to_degrees(),
         );
 
-        let meet = mesh.solve_meet_point(apex, apex_position, sector, offset);
+        let meet = mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset));
         assert_eq!(
             meet[component].to_bits(),
             stated,
@@ -1845,7 +1847,12 @@ fn junction_planar_case1_sector_normal_is_the_edge_span_not_the_face_normal() {
         .find(|candidate| candidate.bounding_edges == vec![plus_x.0, plus_x.1])
         .expect("the +x apex sector");
     assert_eq!(
-        mesh.solve_meet_point(apex, apex_position, plus_x_sector, offset),
+        mesh.solve_meet_point(
+            apex,
+            apex_position,
+            plus_x_sector,
+            EdgeMeasure::plain(offset)
+        ),
         Vec3::new(0.194_804_3, 0.469_366_94, 0.609_079_54),
     );
 }
@@ -1900,7 +1907,7 @@ fn junction_planar_case1_edge_span_is_normalised_before_it_becomes_the_sector_no
     );
     assert_eq!(
         meet_with_sector_normal(&mesh, apex, sector, offset, unit_flank_span),
-        mesh.solve_meet_point(apex, apex_position, sector, offset),
+        mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset)),
         "the unit-flank span agrees bit for bit at this station",
     );
 }
@@ -2163,7 +2170,7 @@ fn junction_planar_sector_skew_reading_is_the_point_on_the_first_line() {
     };
 
     assert_eq!(
-        mesh.solve_meet_point(vertex, vertex_position, &sector, offset),
+        mesh.solve_meet_point(vertex, vertex_position, &sector, EdgeMeasure::plain(offset)),
         on_first,
         "a planar sector's skew pair takes the point on the first line, untouched by \
          the face-drop",
@@ -2403,7 +2410,7 @@ fn junction_straight_through_push_sums_raw_directions_not_unit_ones() {
     );
 
     let offset = 0.25_f32;
-    let meet = mesh.solve_meet_point(v, v_pos, &sector, offset);
+    let meet = mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(offset));
     let by_raw_sum = Vec3::new(0.0043330, 0.2499835, 0.0);
     let by_unit_sum = Vec3::new(0.0032494, 0.25, 0.0);
     assert!(
@@ -2498,7 +2505,7 @@ fn junction_straight_through_push_takes_the_cross_order_not_the_face_centroid() 
     );
 
     let offset = 0.25_f32;
-    let meet = mesh.solve_meet_point(v, v_pos, &sector, offset);
+    let meet = mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(offset));
     assert!(
         (meet - Vec3::new(0.0, offset, 0.0)).length() < 1.0e-6,
         "the push follows `common × sector_normal` into the sector, got {meet:?}",
@@ -2608,7 +2615,7 @@ fn junction_planar_sector_perpendicular_takes_the_cross_order_not_the_centroid()
     let reflex_bisector = -(layout.dir_first + layout.dir_second).normalize();
     let expected = v_pos + reflex_bisector * (offset / (wedge * 0.5).sin());
 
-    let meet = mesh.solve_meet_point(v, v_pos, &sector, offset);
+    let meet = mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(offset));
     assert!(
         (meet - expected).length() < 1.0e-5,
         "the meet is the two offset lines' crossing at {expected:?}, got {meet:?}",
@@ -2690,7 +2697,7 @@ fn junction_zero_area_sector_push_collapses_onto_the_vertex() {
     );
 
     let offset = 0.1;
-    let meet = mesh.solve_meet_point(v, v_pos, &sector, offset);
+    let meet = mesh.solve_meet_point(v, v_pos, &sector, EdgeMeasure::plain(offset));
     assert!(
         meet.is_finite(),
         "a zero normal must not produce a non-finite coordinate, got {meet:?}",

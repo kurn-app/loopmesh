@@ -2094,7 +2094,7 @@ fn custom_profile_edge_junction_takes_three_independent_seeds_at_an_orthogonal_c
         ),
     ] {
         let ends = mesh
-            .sector_ends(edge, corner, &is_beveled, 0.25)
+            .sector_ends(edge, corner, &is_beveled, EdgeMeasure::plain(0.25))
             .expect("every beveled spoke of the corner spans a sector there");
         assert!(
             (ends.start - start).length() < 1.0e-6 && (ends.end - end).length() < 1.0e-6,

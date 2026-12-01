@@ -21,17 +21,22 @@ impl LoopMesh {
     /// intersect them. Three sector cases (no in-between edge / all-in-plane /
     /// non-planar) choose which plane each offset line is built in; the
     /// parallel / anti-parallel ladder handles the near-degenerate edge angles.
+    ///
+    /// `g_k`'s line carries its right offset and `g_(k+1)`'s its left one, as `measure` sets
+    /// them (§7.9.1). Under `PERCENT` / `ABSOLUTE` the general branch meets two chords slid
+    /// along the sector's face edges instead of two offset lines (§7.9.3).
     pub(super) fn solve_meet_point(
         &self,
         vertex: VertexKey,
         vertex_position: Vec3,
         sector: &Sector,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> Vec3 {
         let layout = match self.sector_layout(vertex, vertex_position, sector) {
             Some(layout) => layout,
             None => return vertex_position,
         };
+        let (offset_first, offset_second) = self.sector_flank_offsets(vertex, sector, measure);
 
         let dir_first = layout.dir_first;
         let dir_second = layout.dir_second;
@@ -63,7 +68,22 @@ impl LoopMesh {
                 layout.far_second,
                 direction_angle,
                 layout.sector_normal,
-                offset,
+                offset_first.max(offset_second),
+            );
+        }
+
+        if measure.slides_along_edges() {
+            let Some((line_first, line_second)) =
+                self.sliding_sector_lines(vertex, vertex_position, sector, measure)
+            else {
+                return vertex_position;
+            };
+            return self.meet_sector_lines(
+                vertex_position,
+                &layout,
+                &line_first,
+                &line_second,
+                layout.non_planar,
             );
         }
 
@@ -80,11 +100,11 @@ impl LoopMesh {
         // the perpendiculars were built on the *outward* rays with the cross order flipped
         // per role, which is the same computation bit for bit.
         let line_first = Line {
-            point: vertex_position + layout.perp_first * offset,
+            point: vertex_position + layout.perp_first * offset_first,
             direction: vertex_position - layout.far_first,
         };
         let line_second = Line {
-            point: vertex_position + layout.perp_second * offset,
+            point: vertex_position + layout.perp_second * offset_second,
             direction: layout.far_second - vertex_position,
         };
 
@@ -106,18 +126,141 @@ impl LoopMesh {
         // being an absolute bound on a triple product that grows with the flanking
         // lengths, so it is reachable on a large mesh even where the sector's own
         // geometry is exactly coplanar.
-        let face_drop_runs = layout.non_planar && offset > 0.0;
-        match intersect_lines(&line_first, &line_second) {
+        let face_drop_runs = layout.non_planar && offset_first > 0.0 && offset_second > 0.0;
+        self.meet_sector_lines(
+            vertex_position,
+            &layout,
+            &line_first,
+            &line_second,
+            face_drop_runs,
+        )
+    }
+
+    /// §7.6.2's intersection step, shared by the offset lines and §7.9.3's sliding chords: the
+    /// point on the first line closest to the second, the first line's base when the two are
+    /// exactly parallel, and — where `face_drop_runs` — the closest pair's midpoint dropped
+    /// onto the first in-wedge sector face.
+    fn meet_sector_lines(
+        &self,
+        vertex_position: Vec3,
+        layout: &SectorLayout,
+        line_first: &impl TwoPointLine,
+        line_second: &impl TwoPointLine,
+        face_drop_runs: bool,
+    ) -> Vec3 {
+        match intersect_lines(line_first, line_second) {
             LineMeet::Crossing(point) if face_drop_runs => {
-                self.drop_onto_sector_face(vertex_position, &layout, point)
+                self.drop_onto_sector_face(vertex_position, layout, point)
             }
             LineMeet::Crossing(point) => point,
-            LineMeet::Collinear => line_first.point,
+            LineMeet::Collinear => line_first.base(),
             LineMeet::Skew { midpoint, .. } if face_drop_runs => {
-                self.drop_onto_sector_face(vertex_position, &layout, midpoint)
+                self.drop_onto_sector_face(vertex_position, layout, midpoint)
             }
             LineMeet::Skew { on_first, .. } => on_first,
         }
+    }
+
+    /// The offsets a sector's two flanking edges carry into it (BEVEL.md §7.9.1 / §7.6.2):
+    /// `g_k`'s right offset and `g_(k+1)`'s left one. The spoke beside each flank inside the
+    /// sector is that flank's face's other edge at `vertex`, which is the leg when one lies
+    /// between them and the other flank when none does.
+    pub(super) fn sector_flank_offsets(
+        &self,
+        vertex: VertexKey,
+        sector: &Sector,
+        measure: EdgeMeasure,
+    ) -> (f32, f32) {
+        if measure.offset_type == BevelOffsetType::Offset
+            || measure.offset_type == BevelOffsetType::Absolute
+        {
+            return (measure.offset, measure.offset);
+        }
+        let (Some(&edge_first), Some(&edge_second)) =
+            (sector.bounding_edges.first(), sector.bounding_edges.last())
+        else {
+            return (measure.offset, measure.offset);
+        };
+        let beside = |face: Option<FaceKey>, flank: EdgeKey, other_flank: EdgeKey| {
+            face.and_then(|face| self.face_other_edge_at(face, vertex, flank))
+                .unwrap_or(other_flank)
+        };
+        let after_first = beside(sector.corners.first().map(|c| c.1), edge_first, edge_second);
+        let before_second = beside(sector.corners.last().map(|c| c.1), edge_second, edge_first);
+        // Only the side facing into this sector is read, so its spoke stands in for the
+        // other side's too; that other side's value is discarded unread.
+        let first = self.edge_end_offsets(edge_first, vertex, after_first, after_first, measure);
+        let second =
+            self.edge_end_offsets(edge_second, vertex, before_second, before_second, measure);
+        (first.right, second.left)
+    }
+
+    /// §7.9.3's `sliding_sector_lines`: under `PERCENT` / `ABSOLUTE`, the two lines whose meet
+    /// is the sector's boundvert. Each is a chord across one of the sector's end faces, joining
+    /// the points slid along that face's two edges flanking its beveled edge — one at
+    /// `vertex`, one at the beveled edge's far end — each by its own edge's reach. `None`
+    /// (the boundvert then lands on `vertex`) when a face is missing or any of the four face
+    /// corners a chord starts from is not strictly convex.
+    pub(super) fn sliding_sector_lines(
+        &self,
+        vertex: VertexKey,
+        vertex_position: Vec3,
+        sector: &Sector,
+        measure: EdgeMeasure,
+    ) -> Option<(Chord, Chord)> {
+        let (&edge_first, &edge_second) = (
+            sector.bounding_edges.first()?,
+            sector.bounding_edges.last()?,
+        );
+        let face_first = sector.corners.first()?.1;
+        let face_last = sector.corners.last()?.1;
+        let [a, b] = self.edge_vert_keys(edge_first);
+        let far_first = if a == vertex { b } else { a };
+        let [a, b] = self.edge_vert_keys(edge_second);
+        let far_second = if a == vertex { b } else { a };
+
+        let near_first = self.face_other_edge_at(face_first, vertex, edge_first)?;
+        let across_first = self.face_other_edge_at(face_first, far_first, edge_first)?;
+        let near_second = self.face_other_edge_at(face_last, vertex, edge_second)?;
+        let across_second = self.face_other_edge_at(face_last, far_second, edge_second)?;
+
+        let normal_first = self.face_newell_normal(face_first).unwrap_or(Vec3::ZERO);
+        let normal_last = self.face_newell_normal(face_last).unwrap_or(Vec3::ZERO);
+        // The turn from `from` to `to`, both read out of the corner vertex they share.
+        let convex = |corner: VertexKey, from: EdgeKey, to: EdgeKey, normal: Vec3| {
+            let corner_position = self.vertex_position(corner);
+            let turn = (self.edge_far_position(from, corner) - corner_position)
+                .cross(self.edge_far_position(to, corner) - corner_position);
+            turn.dot(normal) > 0.0
+        };
+        // The last face's corner at `vertex` is tested against the first face's normal; the
+        // two agree when one face fills the sector.
+        let corners_convex = convex(vertex, edge_first, near_first, normal_first)
+            && convex(vertex, near_second, edge_second, normal_first)
+            && convex(far_first, across_first, edge_first, normal_first)
+            && convex(far_second, edge_second, across_second, normal_last);
+        if !corners_convex {
+            return None;
+        }
+
+        let slide = |from: VertexKey, along: EdgeKey| {
+            let from_position = if from == vertex {
+                vertex_position
+            } else {
+                self.vertex_position(from)
+            };
+            let far = self.edge_far_position(along, from);
+            slide_along_edge(
+                from_position,
+                far,
+                measure.reach((far - from_position).length()),
+            )
+        };
+        let chord = |start: Vec3, end: Vec3| Chord { start, end };
+        Some((
+            chord(slide(vertex, near_first), slide(far_first, across_first)),
+            chord(slide(vertex, near_second), slide(far_second, across_second)),
+        ))
     }
 
     /// The geometric layout a §7.6.2 meet needs from a sector: the two flanking
@@ -502,6 +645,42 @@ pub(super) struct Line {
     pub(super) direction: Vec3,
 }
 
+/// A line as the two points §7.6.2's solve consumes: its base, and a second point the solve
+/// re-derives the direction from.
+pub(super) trait TwoPointLine {
+    fn base(&self) -> Vec3;
+    fn tip(&self) -> Vec3;
+}
+
+impl TwoPointLine for Line {
+    fn base(&self) -> Vec3 {
+        self.point
+    }
+
+    /// The tip is a rounded sum, formed here exactly as §7.6.2's carriage forms it.
+    fn tip(&self) -> Vec3 {
+        self.point + self.direction
+    }
+}
+
+/// One of §7.9.3's sliding chords: a line through two points that were themselves placed, so
+/// both are carried exactly. Spelling it as a base and a step would hand the solve
+/// `start + (end − start)` for the second point, which is not `end` in `f32`.
+pub(super) struct Chord {
+    pub(super) start: Vec3,
+    pub(super) end: Vec3,
+}
+
+impl TwoPointLine for Chord {
+    fn base(&self) -> Vec3 {
+        self.start
+    }
+
+    fn tip(&self) -> Vec3 {
+        self.end
+    }
+}
+
 /// The outcome of intersecting two offset lines (BEVEL.md §7.6.2 "Intersecting
 /// the two offset lines").
 pub(super) enum LineMeet {
@@ -678,11 +857,11 @@ pub(super) fn crossing_along_first(
 /// on the **un-normalised** `coplanarity` triple product for crossing-versus-skew. The
 /// latter is deliberately not a distance or an angle: it scales with both directions'
 /// lengths.
-pub(super) fn solve_two_lines(first: &Line, second: &Line) -> LineSolve {
-    let base_first = first.point;
-    let tip_first = base_first + first.direction;
-    let base_second = second.point;
-    let tip_second = base_second + second.direction;
+pub(super) fn solve_two_lines(first: &impl TwoPointLine, second: &impl TwoPointLine) -> LineSolve {
+    let base_first = first.base();
+    let tip_first = first.tip();
+    let base_second = second.base();
+    let tip_second = second.tip();
 
     let dir_first = tip_first - base_first;
     let dir_second = tip_second - base_second;
@@ -733,7 +912,10 @@ pub(super) fn solve_two_lines(first: &Line, second: &Line) -> LineSolve {
 /// path takes the midpoint (see `intersect_lines`). A crossing pair meets, so the two
 /// points are the one meet — which is the same slot the skew outcome fills with its
 /// point on the first line, not a different answer.
-pub(super) fn closest_approach(first: &Line, second: &Line) -> Option<(Vec3, Vec3)> {
+pub(super) fn closest_approach(
+    first: &impl TwoPointLine,
+    second: &impl TwoPointLine,
+) -> Option<(Vec3, Vec3)> {
     match solve_two_lines(first, second) {
         LineSolve::Parallel => None,
         LineSolve::Crossing(meet) => Some((meet, meet)),
@@ -746,7 +928,7 @@ pub(super) fn closest_approach(first: &Line, second: &Line) -> Option<(Vec3, Vec
 /// readings when they pass without meeting — the point on the first line and the
 /// closest-points midpoint — because which one is the answer is the *caller's* gate
 /// (whether the face-drop runs), not a property of the solve.
-pub(super) fn intersect_lines(first: &Line, second: &Line) -> LineMeet {
+pub(super) fn intersect_lines(first: &impl TwoPointLine, second: &impl TwoPointLine) -> LineMeet {
     match solve_two_lines(first, second) {
         LineSolve::Parallel => LineMeet::Collinear,
         LineSolve::Crossing(meet) => LineMeet::Crossing(meet),

@@ -48,7 +48,7 @@ impl LoopMesh {
         profile: f32,
         custom: bool,
     ) -> bool {
-        if custom {
+        if custom || !cut.beveled_offsets_equal {
             return false;
         }
         let exponent = profile_to_exponent(profile);
@@ -335,8 +335,9 @@ impl LoopMesh {
     ///   [`Self::junction_dihedral_band`] for why the sum's own overall sign is not part
     ///   of the corner.
     ///
-    /// Equal beveled offsets — the gate's other clause — hold structurally here: a junction
-    /// bevels all its edges at the one op-wide `offset`.
+    /// Equal beveled offsets — the gate's other clause — are not read here: they are captured
+    /// per junction as [`JunctionCut::beveled_offsets_equal`] and checked by
+    /// [`Self::adj_tri_corner_trigger`] and the square-in weld's gate.
     pub(super) fn junction_dihedral_band_admits(
         &self,
         vertex: VertexKey,

@@ -47,7 +47,7 @@ fn edge_bevel_terminal_decline_mints_nothing_at_the_other_endpoint() {
     let mut rings = BevelRings::default();
     mesh.bevel_single_edge(
         edge,
-        0.25,
+        EdgeMeasure::plain(0.25),
         0.5,
         false,
         -1,

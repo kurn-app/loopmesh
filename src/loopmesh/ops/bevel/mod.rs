@@ -73,11 +73,9 @@ use wire::*;
 
 /// Which elements the bevel replaces (BEVEL.md §1.2 / §2.2).
 ///
-/// [`BevelAffect::Vertices`] is the foundational single-segment vertex bevel of
-/// BEVEL.md §3–§6. [`BevelAffect::Edges`] is the foundational single-segment edge
-/// bevel of BEVEL.md §7 — implemented for the **isolated** single manifold edge
-/// (no two beveled edges share a vertex); the multi-edge junction is a
-/// documented-as-future stub (BEVEL.md §7.6).
+/// [`BevelAffect::Vertices`] replaces each beveled vertex with a ring and a cap (BEVEL.md
+/// §3–§6, §8.11). [`BevelAffect::Edges`] replaces each beveled manifold edge with a strip,
+/// closing its endpoints as terminals or multi-edge junctions (BEVEL.md §7, §8).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BevelAffect {
     Vertices,
@@ -90,15 +88,16 @@ impl Default for BevelAffect {
     }
 }
 
-/// How `offset` is interpreted (BEVEL.md §1.2 / §4 / §4.3). Each mode changes
-/// only how the per-edge ring-vert slide distance `d_i` is derived from `offset`
-/// and the local corner geometry; the ring / cap / re-stitch surgery downstream
-/// is mode-agnostic (BEVEL.md §4.3).
+/// How `offset` is interpreted (BEVEL.md §1.2 / §4.3 / §7.9). No mode changes the
+/// topology.
 ///
-/// All five are implemented for the foundational single-segment vertex bevel:
-/// [`BevelOffsetType::Offset`] is the plain slide-along-the-edge distance
-/// (`d_i = offset`, BEVEL.md §4); the other four re-measure that slide from a
-/// different target quantity (BEVEL.md §4.3).
+/// In vertex mode each mode changes only how the per-edge ring-vert slide distance
+/// `d_i` is derived from `offset` and the corner axis (BEVEL.md §4.3); the variant
+/// docs below give those formulas. In edge mode each beveled edge instead carries a
+/// left and a right offset at each endpoint, read from its dihedral (`Width`,
+/// `Depth`) or from the spokes beside it (`Percent`), and the two length modes
+/// (`Percent`, `Absolute`) slide the flanking boundverts along existing edges in
+/// place of the offset-line meets (BEVEL.md §7.9).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BevelOffsetType {
     /// `d_i = offset` — distance slid along each incident edge (BEVEL.md §4).
@@ -463,9 +462,9 @@ pub struct BevelResult {
 }
 
 impl LoopMesh {
-    /// Foundational single-segment vertex bevel (BEVEL.md §3–§6).
+    /// Bevel the vertices or edges of `geom`, per `options.affect` (BEVEL.md).
     ///
-    /// For each beveled vertex `v` of valence `n` — the **full** incident-edge count, wire
+    /// At `segments = 1`, for each beveled vertex `v` of valence `n` — the **full** incident-edge count, wire
     /// spokes included (§7.2.1's vertex-mode box) — this replaces `v` with a ring of `n` new
     /// verts, one per incident edge, slid `offset` toward the far endpoint (§4); re-stitches
     /// each incident face's `v` corner onto the ring verts of the disk steps it spans (§6.1);
@@ -474,15 +473,14 @@ impl LoopMesh {
     /// face-less wire star alike (§6.2, §6.2.1) — and the count delta is a function of `n`
     /// alone: `+(n−1)` V / `+n` E / `+1` F. Valence 2 is the one special case (§2.3): a
     /// two-corner n-gon is not a face, so the corner takes its single ring edge and no cap. The
-    /// original vertex is then removed as a now-loose vertex (§5.1.1).
+    /// original vertex is then removed as a now-loose vertex (§5.1.1). At `segments ≥ 2` the
+    /// cap is the multi-segment vertex mesh of §8.11.
     ///
-    /// Implemented for the foundational case: `affect = Vertices`,
-    /// `segments = 1`, any `offset_type` (all five modes re-measure the per-edge
-    /// slide per BEVEL.md §4 / §4.3). Single-segment `affect = Edges` is supported
-    /// for the foundational **isolated** manifold edge (BEVEL.md §7), measured with
-    /// `offset_type = Offset`. Multiple segments, profiles, miters, overlap
-    /// clamping, flag propagation, and the multi-edge junction are
-    /// documented-as-future stubs (BEVEL.md §7.6 / §8) and are ignored here.
+    /// `affect = Edges` replaces each beveled manifold edge with a strip instead (BEVEL.md
+    /// §7), closing each endpoint as a terminal (§7.5) or a multi-edge junction (§7.6), at
+    /// any `segments` (§8). Both modes measure `offset` per `offset_type`: vertex mode as
+    /// §4.3 states, edge mode per beveled edge and side as §7.9 states. In edge mode
+    /// `clamp_overlap` and bevel weights are not yet read.
     ///
     /// A non-positive `offset`, or a beveled vertex with fewer than two incident
     /// edges, is a no-op for that vertex (BEVEL.md §2.1).

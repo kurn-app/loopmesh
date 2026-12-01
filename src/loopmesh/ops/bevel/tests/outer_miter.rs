@@ -231,7 +231,7 @@ fn single_face_reflex_patch_boundverts() -> (Vec3, Vec3, Vec3) {
             .unwrap();
         let cross = (-d_open).cross(-d_close);
         reflex.push(cross.dot(mesh.face_plane_normal(face)) < 0.0);
-        meets.push(mesh.solve_meet_point(apex, apex_position, sector, offset));
+        meets.push(mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset)));
         dir_open.push(d_open);
         dir_close.push(d_close);
     }
@@ -500,7 +500,7 @@ fn octagonal_patch_boundvert_positions() -> (Vec3, Vec3, Vec3) {
             .unwrap();
         let cross = (-d_open).cross(-d_close);
         reflex.push(cross.dot(mesh.face_plane_normal(face)) < 0.0);
-        meets.push(mesh.solve_meet_point(apex, apex_position, sector, offset));
+        meets.push(mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset)));
         dir_open.push(d_open);
         dir_close.push(d_close);
     }
@@ -1506,7 +1506,7 @@ fn octagonal_arc_chain(beveled: &[usize], segments: u32) -> Vec<Vec3> {
             .unwrap();
         let cross = (-d_open).cross(-d_close);
         reflex.push(cross.dot(mesh.face_plane_normal(face)) < 0.0);
-        meets.push(mesh.solve_meet_point(apex, apex_position, sector, offset));
+        meets.push(mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset)));
         dir_open.push(d_open);
         dir_close.push(d_close);
     }
@@ -1857,7 +1857,7 @@ fn outer_miter_arc_boundvert_and_bulge_placement() {
             .unwrap();
         let cross = (-d_open).cross(-d_close);
         reflex.push(cross.dot(mesh.face_plane_normal(face)) < 0.0);
-        meets.push(mesh.solve_meet_point(apex, apex_position, sector, offset));
+        meets.push(mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset)));
         dir_open.push(d_open);
         dir_close.push(d_close);
     }
@@ -2311,7 +2311,7 @@ fn reflex_sector_meet_uses_edge_span_normal() {
     let mut reflex_meet: Option<Vec3> = None;
     let mut narrow_meets: Vec<Vec3> = Vec::new();
     for sector in &sectors {
-        let meet = mesh.solve_meet_point(apex, apex_position, sector, offset);
+        let meet = mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset));
         let opening = sector.bounding_edges[0];
         let closing = sector.bounding_edges[1];
         let face = sector.corners[0].1;

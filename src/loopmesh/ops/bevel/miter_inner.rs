@@ -50,7 +50,7 @@ impl LoopMesh {
         vertex: VertexKey,
         is_beveled: &dyn Fn(EdgeKey) -> bool,
         affect: BevelAffect,
-        offset: f32,
+        measure: EdgeMeasure,
         segments: u32,
         profile: f32,
         custom: Option<&'c CustomChains<'c>>,
@@ -121,7 +121,7 @@ impl LoopMesh {
             let Some(verdict) = self.classify_miter_sector(vertex, vertex_position, sector) else {
                 return false;
             };
-            let meet = self.solve_meet_point(vertex, vertex_position, sector, offset);
+            let meet = self.solve_meet_point(vertex, vertex_position, sector, measure);
             plans.push(SectorPlan {
                 opening,
                 closing,

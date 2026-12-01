@@ -34,7 +34,7 @@ impl LoopMesh {
         &self,
         beveled: &[EdgeKey],
         is_beveled: &dyn Fn(EdgeKey) -> bool,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> CustomOrientation {
         // Mesh order, so a run whose continuation relation is one-way is decomposed the same
         // way on every run of the operator regardless of the caller's selection order.
@@ -53,7 +53,7 @@ impl LoopMesh {
             {
                 continue;
             }
-            let seed_bit = self.seed_handedness_bit(edge, seed_endpoint, is_beveled, offset);
+            let seed_bit = self.seed_handedness_bit(edge, seed_endpoint, is_beveled, measure);
             orientation
                 .is_start_side
                 .insert((edge, seed_endpoint), seed_bit);
@@ -66,7 +66,8 @@ impl LoopMesh {
                     if orientation.is_start_side.contains_key(&next) {
                         break;
                     }
-                    bit = self.propagated_handedness_bit(node, next, kind, bit, is_beveled, offset);
+                    bit =
+                        self.propagated_handedness_bit(node, next, kind, bit, is_beveled, measure);
                     orientation.is_start_side.insert(next, bit);
                     node = next;
                     kind = kind.other();
@@ -185,9 +186,9 @@ impl LoopMesh {
         edge: EdgeKey,
         endpoint: VertexKey,
         is_beveled: &dyn Fn(EdgeKey) -> bool,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> bool {
-        match self.sector_ends(edge, endpoint, is_beveled, offset) {
+        match self.sector_ends(edge, endpoint, is_beveled, measure) {
             Some(ends) => ends.start.z < ends.end.z,
             None => false,
         }
@@ -218,13 +219,13 @@ impl LoopMesh {
         kind: OrientationStep,
         bit: bool,
         is_beveled: &dyn Fn(EdgeKey) -> bool,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> bool {
         if kind == OrientationStep::CrossVertex {
             return !bit;
         }
-        let here = self.sector_ends(from.0, from.1, is_beveled, offset);
-        let there = self.sector_ends(to.0, to.1, is_beveled, offset);
+        let here = self.sector_ends(from.0, from.1, is_beveled, measure);
+        let there = self.sector_ends(to.0, to.1, is_beveled, measure);
         // Both ends of a *buildable* beveled edge always name their flanks, so the fallback
         // below is dead. It has to be spelled out because the value it would take — the plain
         // alternation — is exactly the blind parity this function exists to reject, and reading
@@ -260,16 +261,16 @@ impl LoopMesh {
         edge: EdgeKey,
         endpoint: VertexKey,
         is_beveled: &dyn Fn(EdgeKey) -> bool,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> Option<SectorEnds> {
         let beveled_valence = self
             .iter_disk_edges(endpoint)
             .filter(|&e| is_beveled(e))
             .count();
         if beveled_valence >= 2 {
-            self.junction_sector_ends(edge, endpoint, is_beveled, offset)
+            self.junction_sector_ends(edge, endpoint, is_beveled, measure)
         } else {
-            self.terminal_sector_ends(edge, endpoint, offset)
+            self.terminal_sector_ends(edge, endpoint, measure)
         }
     }
 
@@ -284,7 +285,7 @@ impl LoopMesh {
         edge: EdgeKey,
         endpoint: VertexKey,
         is_beveled: &dyn Fn(EdgeKey) -> bool,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> Option<SectorEnds> {
         let corners = self.vertex_bevel_corner_ring(endpoint, is_beveled);
         let sectors = sector_split(&corners, is_beveled);
@@ -298,8 +299,8 @@ impl LoopMesh {
         let owner = (opened + count - 1) % count;
         let endpoint_position = self.vertex_position(endpoint);
         Some(SectorEnds {
-            start: self.solve_meet_point(endpoint, endpoint_position, &sectors[owner], offset),
-            end: self.solve_meet_point(endpoint, endpoint_position, &sectors[opened], offset),
+            start: self.solve_meet_point(endpoint, endpoint_position, &sectors[owner], measure),
+            end: self.solve_meet_point(endpoint, endpoint_position, &sectors[opened], measure),
             start_face: sectors[owner].corners.last()?.1,
             end_face: sectors[opened].corners.first()?.1,
         })
@@ -312,7 +313,7 @@ impl LoopMesh {
         &self,
         edge: EdgeKey,
         endpoint: VertexKey,
-        offset: f32,
+        measure: EdgeMeasure,
     ) -> Option<SectorEnds> {
         let radial_faces: Vec<FaceKey> = self
             .edge_loop_keys(edge)
@@ -329,23 +330,23 @@ impl LoopMesh {
         } else {
             (legs.end_leg, legs.start_leg)
         };
+        let sides = self.terminal_side_offsets(endpoint, edge, &legs, measure);
+        let flank = |leg: EdgeKey, face: FaceKey| {
+            let leg_precedes_edge = leg == legs.start_leg;
+            let side_offset = sides.beside(leg_precedes_edge);
+            self.terminal_flank_position(
+                endpoint,
+                edge,
+                leg,
+                face,
+                leg_precedes_edge,
+                side_offset,
+                measure,
+            )
+        };
         Some(SectorEnds {
-            start: self.terminal_strip_vert(
-                endpoint,
-                edge,
-                left_leg,
-                face_left,
-                left_leg == legs.start_leg,
-                offset,
-            ),
-            end: self.terminal_strip_vert(
-                endpoint,
-                edge,
-                right_leg,
-                face_right,
-                right_leg == legs.start_leg,
-                offset,
-            ),
+            start: flank(left_leg, face_left),
+            end: flank(right_leg, face_right),
             start_face: face_left,
             end_face: face_right,
         })

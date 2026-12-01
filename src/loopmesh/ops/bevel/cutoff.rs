@@ -22,7 +22,6 @@ impl LoopMesh {
         options: &BevelOptions,
         result: &mut BevelResult,
     ) {
-        let offset = options.offset;
         let material = options.material;
         let segments = options.segments;
         let profile = options.profile;
@@ -55,6 +54,11 @@ impl LoopMesh {
         if beveled_manifold.is_empty() {
             return;
         }
+        // §7.9.1: each beveled edge's dihedral offset, measured once off the pristine mesh.
+        let edge_offsets =
+            self.dihedral_edge_offsets(&beveled_manifold, options.offset_type, options.offset);
+        let measure =
+            EdgeMeasure::with_edge_offsets(options.offset_type, options.offset, &edge_offsets);
         // A set, not a scan: §6.6.1.4's candidate gate asks this once per leg of every
         // beveled corner, so a linear membership test multiplies the whole edge set into
         // the per-corner path.
@@ -143,7 +147,7 @@ impl LoopMesh {
         // outright without a curve: every analytic cross-section is diagonal-symmetric, so the
         // bit is unobservable and the walk would be pure cost.
         let orientation = match custom {
-            Some(_) => self.plan_custom_orientation(&beveled_manifold, &is_beveled, offset),
+            Some(_) => self.plan_custom_orientation(&beveled_manifold, &is_beveled, measure),
             None => CustomOrientation::default(),
         };
 
@@ -160,7 +164,7 @@ impl LoopMesh {
                         endpoint,
                         &is_beveled,
                         options.affect,
-                        offset,
+                        measure,
                         segments,
                         profile,
                         custom,
@@ -188,7 +192,7 @@ impl LoopMesh {
                         endpoint,
                         &is_beveled,
                         options.affect,
-                        offset,
+                        measure,
                         segments,
                         profile,
                         custom,
@@ -205,7 +209,7 @@ impl LoopMesh {
                         endpoint,
                         &is_beveled,
                         options.affect,
-                        offset,
+                        measure,
                         segments,
                         profile,
                         custom,
@@ -224,7 +228,7 @@ impl LoopMesh {
                     endpoint,
                     &beveled_set,
                     options.affect,
-                    offset,
+                    measure,
                     segments,
                     profile,
                     custom,
@@ -690,6 +694,11 @@ pub(super) struct JunctionCut {
     /// it against the tighter [`TRI_CORNER_BAND_SQUARE`] window the three-flat-squares grid
     /// demands (§8.5.5.5(f.1)).
     pub(super) dihedral_band: DihedralBand,
+    /// §8.5.1's equal-offset clause: whether every beveled edge at the corner carries the same
+    /// left offset (BEVEL.md §7.9.4). Always true under `OFFSET` / `ABSOLUTE`; under the other
+    /// modes two dihedrals or two predecessor spokes can part them, and the corner then takes
+    /// the general grid. Captured with the band, off the pristine corner.
+    pub(super) beveled_offsets_equal: bool,
     /// Whether this junction takes the §8.3.4.1 **pipe override**: a `CUTOFF` ring of 3 or 4
     /// boundverts carrying an exactly anti-parallel opposite pair of beveled spokes (two
     /// spokes collinear *through* `v`) in a neighbourhood whose incident faces are all

@@ -763,7 +763,7 @@ pub(super) fn octagonal_arc_samples(beveled: &[usize]) -> (Vec3, Vec3, Vec3) {
             .unwrap();
         let cross = (-d_open).cross(-d_close);
         reflex.push(cross.dot(mesh.face_plane_normal(face)) < 0.0);
-        meets.push(mesh.solve_meet_point(apex, apex_position, sector, offset));
+        meets.push(mesh.solve_meet_point(apex, apex_position, sector, EdgeMeasure::plain(offset)));
         dir_open.push(d_open);
         dir_close.push(d_close);
     }
@@ -1735,7 +1735,7 @@ pub(super) fn orientation_marks(
     let set: HashSet<EdgeKey> = beveled.iter().copied().collect();
     let orientation = {
         let is_beveled = |edge: EdgeKey| set.contains(&edge);
-        mesh.plan_custom_orientation(beveled, &is_beveled, offset)
+        mesh.plan_custom_orientation(beveled, &is_beveled, EdgeMeasure::plain(offset))
     };
     (orientation, set)
 }

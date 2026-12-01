@@ -244,7 +244,8 @@ fn junction_case3_directionless_leg_zeroes_both_local_normals() {
         );
 
         let offset = 0.25_f32;
-        let meet = mesh.solve_meet_point(junction_vert, junction, &sector, offset);
+        let meet =
+            mesh.solve_meet_point(junction_vert, junction, &sector, EdgeMeasure::plain(offset));
         assert!(
             (meet - junction).length() < 1.0e-5,
             "{label}: both offset lines run through `O` un-offset, so they cross there; \
@@ -335,7 +336,7 @@ fn custom_profile_edge_run_holds_one_flank_through_a_folded_tee() {
 
     for (edge, endpoint) in [(left, a), (left, o), (right, o), (right, b)] {
         let ends = mesh
-            .sector_ends(edge, endpoint, &is_beveled, 0.25)
+            .sector_ends(edge, endpoint, &is_beveled, EdgeMeasure::plain(0.25))
             .expect("every edge-end of the run spans a sector");
         assert_eq!(
             !orientation.reverse(edge, endpoint),
@@ -754,7 +755,7 @@ fn custom_profile_edge_run_closes_a_cycle_on_the_flank_it_started() {
                         kind,
                         bit,
                         &is_beveled,
-                        0.25,
+                        EdgeMeasure::plain(0.25),
                     ),
                     "the mark recorded at {next:?} must be the one this link derives",
                 );

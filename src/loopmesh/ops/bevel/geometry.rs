@@ -72,12 +72,14 @@ impl LoopMesh {
     /// normalisation axis is measured on exactly that spelling. The **floor** stays this
     /// function's own — it reports `None` where the shared helper would report the zero
     /// vector, and callers key on that distinction.
+    ///
+    /// Walks the loop cycle in place rather than collecting it: each corner pairs a loop's
+    /// vertex with its successor's, in the same order a collected vertex list would.
     pub(super) fn face_newell_normal(&self, face: FaceKey) -> Option<Vec3> {
-        let verts = self.face_vert_keys(face);
         let mut normal = Vec3::ZERO;
-        for i in 0..verts.len() {
-            let current = self.vertex_position(verts[i]);
-            let next = self.vertex_position(verts[(i + 1) % verts.len()]);
+        for loop_key in self.face_loop_iter(self.face_first_loop(face)) {
+            let current = self.vertex_position(self.loop_vertex(loop_key));
+            let next = self.vertex_position(self.loop_vertex(self.loop_next(loop_key)));
             normal.x += (current.y - next.y) * (current.z + next.z);
             normal.y += (current.z - next.z) * (current.x + next.x);
             normal.z += (current.x - next.x) * (current.y + next.y);
