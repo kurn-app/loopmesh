@@ -19,10 +19,10 @@ struct LeadingRing {
 /// sweep begins and held constant across every step. The per-step extrude must
 /// dispatch on this rather than on the *running* leading ring: a vert profile's
 /// first step emits a wire edge into the running ring, and inspecting that ring
-/// on later steps would mis-route the bare-vert polyline path into the
-/// edge-extrude branch (turning the intended polyline into a ribbon). §6 fixes
-/// the path by the profile's `B` boundary: faces → region, edges → edge-only,
-/// verts (`B = 0`) → per-vertex-extrude on *every* step.
+/// on later steps would mis-route the bare-vert polyline path into the region
+/// extrude (turning the intended polyline into a ribbon). §6 fixes the path by
+/// the profile's `B` boundary: faces and edges → region extrude, verts
+/// (`B = 0`) → per-vertex extrude on *every* step.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProfileArity {
     Face,
@@ -42,6 +42,15 @@ impl ProfileArity {
             ProfileArity::Vert
         }
     }
+}
+
+/// The per-step region-extrude flags spin threads through the sweep
+/// (SPIN.md §4.2). `skip_input_flip` is always set and so not carried.
+#[derive(Clone, Copy)]
+struct ExtrudeStepFlags {
+    use_keep_orig: bool,
+    use_normal_flip: bool,
+    use_normal_from_adjacent: bool,
 }
 
 impl LeadingRing {
@@ -64,14 +73,17 @@ impl LoopMesh {
     ///
     /// Spin is a **composite** operator (SPIN.md §1–§2): it owns no Euler surgery
     /// of its own. Each step is built from operators already in the crate —
-    /// region / edge-only extrude, duplicate, rotate, translate — and spin's
+    /// region or per-vertex extrude, duplicate, rotate, translate — and spin's
     /// contribution is the iterated per-step loop plus the optional 360°
     /// identity-merge.
     ///
-    /// - `use_duplicate = false` (default): each step region/edge-extrudes the
-    ///   **running** ring and rotates the new ring by the per-step **delta**
+    /// - `use_duplicate = false` (default): each step region-extrudes the
+    ///   **running** ring — the profile as given at step 1, the previous step's
+    ///   `geom.out` after — and rotates the new ring by the per-step **delta**
     ///   angle, stitching consecutive rings with wall bands into one connected
-    ///   surface (SPIN.md §3.1 / §4.1).
+    ///   surface (SPIN.md §3.1 / §4.1). The originals are kept at every step
+    ///   when merging; otherwise extrude's own delete rule applies, and kept
+    ///   faces are never flipped (§4.2).
     /// - `use_duplicate = true`: each step duplicates the **original** profile and
     ///   rotates the fresh clone by its **total** cumulative angle, giving `steps`
     ///   disjoint copies fanned around the axis with no walls (SPIN.md §3.2).
@@ -100,8 +112,8 @@ impl LoopMesh {
     /// merge identity-carry, or the arity routing.
     ///
     /// The returned buffer is `geom_last.out` (SPIN.md §1): the leading edge of
-    /// the sweep — the final extruded/duplicated ring, or the merge-survivor set
-    /// after a 360° weld. It is *not* the whole swept surface.
+    /// the sweep — the final extruded/duplicated ring, or the penultimate ring
+    /// after a 360° weld (§5.5). It is *not* the whole swept surface.
     ///
     /// See `bmesh-guides/operators/SPIN.md` for the full algorithm and
     /// parity contract.
@@ -209,24 +221,30 @@ impl LoopMesh {
                 );
                 ring
             } else {
-                // §3.1 — extrude the *running* ring. The first step takes the
-                // user's flip; later steps inherit winding from the adjacent
-                // (previous-step) wall (SPIN.md §4.2). The edge-only path reads
-                // that adjacent cue automatically from the edge's surround wall,
-                // so the region path is the only one that needs the explicit
-                // after-first `use_normal_from_adjacent`.
-                let step_flip = use_normal_flip && k == 1;
-                let (extruded, ring) =
-                    self.extrude_leading_ring(arity, &leading, step_flip, k != 1);
+                // §3.1 / §4.2 — extrude the *running* ring. The first step takes
+                // the user's flip and winds off its own input (no prior wall);
+                // later steps take the cue from the previous step's wall.
+                let (vert_map, ring) = self.extrude_leading_ring(
+                    arity,
+                    &leading,
+                    ExtrudeStepFlags {
+                        use_keep_orig: do_merge,
+                        use_normal_flip: use_normal_flip && k == 1,
+                        use_normal_from_adjacent: k != 1,
+                    },
+                );
 
                 // §5.3 — propagate the original-vert identity onto this step's
                 // duplicates so the final ring can name its source.
                 if do_merge {
-                    for &(old_v, dup_v) in &extruded.vert_map {
+                    for &(old_v, dup_v) in &vert_map {
                         if let Some(&origin) = origin_of.get(&old_v) {
                             origin_of.insert(dup_v, origin);
                         }
                     }
+                    // The map pairs only surviving originals; with the originals
+                    // kept nothing is deleted, so every ring vert has its origin.
+                    debug_assert!(ring.verts.iter().all(|v| origin_of.contains_key(v)));
                 }
 
                 let is_last_merge_step = do_merge && k == steps;
@@ -366,76 +384,56 @@ impl LoopMesh {
     }
 
     /// Extrude the running leading ring one step (SPIN.md §3.1), routing by the
-    /// *original profile arity* (not the running ring's kinds) and return both
-    /// the extrude result (for the §5.3 identity propagation) and the new leading
-    /// ring (the duplicates).
+    /// *original profile arity* (not the running ring's kinds). Returns the
+    /// step's old→new vert map (for the §5.3 identity carry) and the new leading
+    /// ring.
     ///
-    /// A face profile routes through the region extrude with the after-first
-    /// adjacent winding cue; an edge profile through edge-only extrude, which
-    /// reads its adjacent cue from the previous wall automatically; a bare-vert
-    /// profile through the per-vertex extrude on *every* step (§6). Dispatching on
-    /// the captured arity rather than the running ring keeps the vert profile on
-    /// the polyline path after its first step seeds a wire edge into that ring.
+    /// Face and edge profiles both run a region extrude on the leading ring as
+    /// given (§4.2, EXTRUDE.md §3.1): the user's profile at step 1, the previous
+    /// step's whole `geom.out` after. The new ring is this step's `geom.out`, so
+    /// every duplicate — interior ones of a multi-face profile included — moves
+    /// with it. A bare-vert profile takes the per-vertex extrude on *every* step
+    /// (§6); dispatching on the captured arity keeps it there after its first
+    /// step seeds a wire edge.
     fn extrude_leading_ring(
         &mut self,
         arity: ProfileArity,
         leading: &LeadingRing,
-        use_normal_flip: bool,
-        use_normal_from_adjacent: bool,
-    ) -> (ExtrudeResult, LeadingRing) {
-        if arity == ProfileArity::Face {
-            let result = self.extrude_region_ex_normal_from_adjacent(
-                &leading.faces,
-                use_normal_flip,
-                use_normal_from_adjacent,
-            );
-            let mut ring = LeadingRing::default();
-            ring.verts = result.vert_map.iter().map(|&(_, dup)| dup).collect();
-            ring.edges = result.edge_map.iter().map(|&(_, dup)| dup).collect();
-            // The new leading face is the lifted cap. A surround-free first step
-            // keeps+flips the original and builds a fresh duplicate cap
-            // (`cap_faces`); a later step's running ring already carries the
-            // previous wall as surround, so the delete path re-anchors the input
-            // face *onto* the duplicates — it *becomes* the cap, and `cap_faces`
-            // is empty. In that case the input faces themselves are the new
-            // leading ring.
-            ring.faces = if result.cap_faces.is_empty() {
-                leading.faces.clone()
-            } else {
-                result.cap_faces.clone()
-            };
-            (result, ring)
-        } else if arity == ProfileArity::Edge {
-            let result = self.extrude_edge_only_ex(&leading.edges, use_normal_flip);
-            let mut ring = LeadingRing::default();
-            ring.verts = result.vert_map.iter().map(|&(_, dup)| dup).collect();
-            ring.edges = result.edge_map.iter().map(|&(_, dup)| dup).collect();
-            (result, ring)
-        } else {
+        flags: ExtrudeStepFlags,
+    ) -> (Vec<(VertexKey, VertexKey)>, LeadingRing) {
+        if arity == ProfileArity::Vert {
             // Vert-only profile (§6, `B = 0`): per-vertex extrude grows a wire
             // polyline — one duplicate vert per step joined to the running vert
             // by a fresh wire edge, no walls, no faces.
             let vresult = self.extrude_vert_indiv(&leading.verts);
-            let result = ExtrudeResult {
-                vert_map: vresult.vert_map.clone(),
-                edge_map: Vec::new(),
-                side_edges: vresult.wire_edges.clone(),
-                wall_faces: Vec::new(),
-                cap_faces: Vec::new(),
-                geom_out: ExtrudeGeomOut {
-                    verts: vresult.vert_map.iter().map(|&(_, dup)| dup).collect(),
-                    ..Default::default()
-                },
-            };
             // §6.4 — the new leading ring is the duplicate verts ONLY. The wire
             // edge is part of the polyline, not the leading edge: a vert
             // profile's `geom_last.out` is one profile-shaped ring (1 vert, 0
-            // edges, 0 faces). Carrying the wire here would both overcount the
-            // returned slot and, before the arity dispatch, mis-route later steps.
-            let mut ring = LeadingRing::default();
-            ring.verts = vresult.vert_map.iter().map(|&(_, dup)| dup).collect();
-            (result, ring)
+            // edges, 0 faces).
+            let ring = LeadingRing {
+                verts: vresult.vert_map.iter().map(|&(_, dup)| dup).collect(),
+                ..Default::default()
+            };
+            return (vresult.vert_map, ring);
         }
+
+        // Spin orients the chain itself, so kept originals are never flipped.
+        let result = self.extrude_region_geom(&ExtrudeRegionParams {
+            faces: &leading.faces,
+            edges: &leading.edges,
+            verts: &leading.verts,
+            use_keep_orig: flags.use_keep_orig,
+            use_normal_flip: flags.use_normal_flip,
+            use_normal_from_adjacent: flags.use_normal_from_adjacent,
+            skip_input_flip: true,
+            ..Default::default()
+        });
+        let ring = LeadingRing {
+            verts: result.geom_out.verts,
+            edges: result.geom_out.edges,
+            faces: result.geom_out.faces,
+        };
+        (result.vert_map, ring)
     }
 
     /// §5.3–§5.4 — weld the final extruded ring back onto the original profile.
@@ -1768,5 +1766,178 @@ mod tests {
         // Confirm this is the genuine world quarter-pipe (matches the headline
         // counts), so "reproduces world sweep" is anchored, not vacuous.
         assert_eq!(none_counts, (10, 13, 4), "world quarter-pipe counts");
+    }
+
+    /// A 2×2 grid of quads in the x–z plane, offset `radius` along +X: 9 verts
+    /// (one interior), 12 edges (four interior), 4 faces. Returns the faces.
+    fn grid_2x2_profile(mesh: &mut LoopMesh, radius: f32) -> Vec<FaceKey> {
+        let grid: Vec<Vec<VertexKey>> = (0..3)
+            .map(|column| {
+                (0..3)
+                    .map(|row| {
+                        mesh.create_vertex(Vec3::new(radius + column as f32, 0.0, row as f32))
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut faces = Vec::new();
+        for column in 0..2 {
+            for row in 0..2 {
+                let vs = [
+                    grid[column][row],
+                    grid[column + 1][row],
+                    grid[column + 1][row + 1],
+                    grid[column][row + 1],
+                ];
+                let es: Vec<EdgeKey> = (0..4)
+                    .map(|i| {
+                        mesh.create_edge([vs[i], vs[(i + 1) % 4]], EdgeCreateFlags::NO_DUPLICATE)
+                    })
+                    .collect();
+                faces.push(mesh.face_create(&vs, &es, FaceCreateFlags::NONE));
+            }
+        }
+        faces
+    }
+
+    /// §3.1 / §4.4 / §6.1: a multi-face profile's leading ring is each step's
+    /// whole `geom.out`, so its interior duplicates rotate with the ring. Swept
+    /// a quarter turn in 3 steps, the returned ring is one profile's worth (9 V
+    /// + 12 E + 4 F) with every face corner at π/2, and the mesh grows by
+    /// `steps·V − (steps−1)·V_int` verts, `steps·(E+Bv) − (steps−1)·E_int`
+    /// edges and `F + steps·B` faces.
+    #[test]
+    fn face_grid_2x2_ring_rotates_interior() {
+        let mut mesh = LoopMesh::new();
+        let faces = grid_2x2_profile(&mut mesh, 1.0);
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (9, 12, 4)
+        );
+        let geom: Vec<GeomKey> = faces.iter().map(|&f| f.into()).collect();
+
+        let out = mesh.spin(
+            &geom,
+            CENT,
+            AXIS,
+            None,
+            std::f32::consts::FRAC_PI_2,
+            3,
+            false,
+            false,
+            false,
+            None,
+        );
+
+        let count = |pred: fn(&GeomKey) -> bool| out.iter().filter(|g| pred(g)).count();
+        assert_eq!(out.len(), 25, "one 2×2 ring: 9 V + 12 E + 4 F");
+        assert_eq!(count(|g| matches!(g, GeomKey::Vert(_))), 9);
+        assert_eq!(count(|g| matches!(g, GeomKey::Edge(_))), 12);
+        assert_eq!(count(|g| matches!(g, GeomKey::Face(_))), 4);
+        for g in &out {
+            let corners = match *g {
+                GeomKey::Face(f) => mesh.face_vert_keys(f),
+                GeomKey::Edge(e) => mesh.edge_vertices(e).to_vec(),
+                GeomKey::Vert(v) => vec![v],
+            };
+            for v in corners {
+                let a = angle_of(&mesh, v);
+                assert!(
+                    (a - std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+                    "returned ring corner at π/2, got {a}"
+                );
+            }
+        }
+        // V = 9, E = 12, F = 4, B = Bv = 8, V_int = 1, E_int = 4.
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (9 + 3 * 9 - 2, 12 + 3 * (12 + 8) - 2 * 4, 4 + 4 + 3 * 8)
+        );
+        mesh.validate_topology();
+    }
+
+    /// §4.2 `skip_input_flip`: a surround-free face profile is kept at step 1
+    /// and left as it was, not reversed. Its corner order and normal survive the
+    /// sweep unchanged.
+    #[test]
+    fn face_profile_original_kept_unflipped() {
+        let mut mesh = LoopMesh::new();
+        let face = quad_profile(&mut mesh, 1.0);
+        mesh.face_normal_update(face);
+        let corners_before = mesh.face_vert_keys(face);
+        let normal_before = mesh.face_normal(face);
+        assert!(normal_before.length() > 0.99);
+
+        mesh.spin(
+            &[face.into()],
+            CENT,
+            AXIS,
+            None,
+            std::f32::consts::FRAC_PI_2,
+            4,
+            false,
+            false,
+            false,
+            None,
+        );
+
+        assert_eq!(mesh.face_vert_keys(face), corners_before);
+        assert_eq!(
+            mesh.face_normal(face),
+            normal_before,
+            "stored normal not negated"
+        );
+        assert!(mesh.face_compute_normal(face).dot(normal_before) > 0.99);
+        // The original, 4 bands of 4 walls, and the final cap.
+        assert_eq!(mesh.face_count(), 1 + 4 * 4 + 1);
+        mesh.validate_topology();
+    }
+
+    /// §5 / §6.2 face-profile merge: `use_keep_orig` keeps every step's input
+    /// cap, so the closed tube holds the original and the `steps − 1`
+    /// intermediate caps; the weld removes the final cap, which duplicates the
+    /// original. `geom_last.out` is the penultimate ring (§5.5).
+    #[test]
+    fn face_full_rev_merge_keeps_intermediate_caps() {
+        let mut mesh = LoopMesh::new();
+        let face = quad_profile(&mut mesh, 1.0);
+
+        let out = mesh.spin(
+            &[face.into()],
+            CENT,
+            AXIS,
+            None,
+            std::f32::consts::TAU,
+            4,
+            true,
+            false,
+            false,
+            None,
+        );
+
+        assert!(mesh.faces.try_get(face).is_some(), "the original survives");
+        // 4 profile verts / edges per ring, original + 3 intermediate rings; 4
+        // verticals per band, 4 bands; the original + 3 caps + 16 walls.
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (16, 4 * 4 + 4 * 4, 1 + 3 + 16)
+        );
+        assert_eq!(out.len(), 4 + 4 + 1, "penultimate ring: 4 V + 4 E + 1 F");
+        for g in &out {
+            let live = match *g {
+                GeomKey::Vert(v) => mesh.vertices.try_get(v).is_some(),
+                GeomKey::Edge(e) => mesh.edges.try_get(e).is_some(),
+                GeomKey::Face(f) => mesh.faces.try_get(f).is_some(),
+            };
+            assert!(live, "returned key {g:?} is live");
+            if let GeomKey::Vert(v) = *g {
+                let a = angle_of(&mesh, v).rem_euclid(std::f32::consts::TAU);
+                assert!(
+                    (a - 3.0 * std::f32::consts::FRAC_PI_2).abs() < 1e-3,
+                    "penultimate ring vert at 3π/2, got {a}"
+                );
+            }
+        }
+        mesh.validate_topology();
     }
 }
