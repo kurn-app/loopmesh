@@ -42,6 +42,10 @@ impl LoopMesh {
     /// `cuts = 0` is a no-op that leaves the mesh unchanged (§5). Returns the
     /// midpoint verts created (`geom_split.out`, §1); the face set is invariant.
     pub fn bisect_edges(&mut self, edges: &[EdgeKey], cuts: u32) -> BisectGeom {
+        self.run_operator_refreshing_normals(|mesh| mesh.bisect_edges_body(edges, cuts))
+    }
+
+    fn bisect_edges_body(&mut self, edges: &[EdgeKey], cuts: u32) -> BisectGeom {
         let mut geom = BisectGeom::default();
         if cuts == 0 {
             return geom;

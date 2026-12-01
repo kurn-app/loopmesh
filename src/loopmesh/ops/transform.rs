@@ -75,6 +75,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/TRANSFORM.md` for the full algorithm and
     /// parity contract.
     pub fn transform(&mut self, verts: &[VertexKey], params: TransformParams) {
+        self.run_operator_refreshing_normals(|mesh| mesh.transform_body(verts, params))
+    }
+
+    fn transform_body(&mut self, verts: &[VertexKey], params: TransformParams) {
         if verts.is_empty() {
             return;
         }

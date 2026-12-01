@@ -32,6 +32,10 @@ impl LoopMesh {
     /// an observable mesh change. An input with no quads is a whole-operator
     /// no-op and leaves the table valid.
     pub fn flip_quad_tessellation(&mut self, faces: &[FaceKey]) {
+        self.run_operator_refreshing_normals(|mesh| mesh.flip_quad_tessellation_body(faces))
+    }
+
+    fn flip_quad_tessellation_body(&mut self, faces: &[FaceKey]) {
         let mut advanced_any = false;
 
         for &face in faces {

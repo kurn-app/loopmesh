@@ -648,6 +648,14 @@ impl LoopMesh {
         rungs: &[EdgeKey],
         params: SubdivideEdgeRingParams,
     ) -> SubdivideEdgeRingResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.subdivide_edgering_body(rungs, params))
+    }
+
+    fn subdivide_edgering_body(
+        &mut self,
+        rungs: &[EdgeKey],
+        params: SubdivideEdgeRingParams,
+    ) -> SubdivideEdgeRingResult {
         let mut result = SubdivideEdgeRingResult::default();
         let cuts = params.cuts;
         if rungs.is_empty() || cuts == 0 {

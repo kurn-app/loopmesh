@@ -739,6 +739,14 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: SubdivideParams,
     ) -> SubdivideResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.subdivide_edges_body(edges, params))
+    }
+
+    fn subdivide_edges_body(
+        &mut self,
+        edges: &[EdgeKey],
+        params: SubdivideParams,
+    ) -> SubdivideResult {
         if params.cuts == 0 {
             return SubdivideResult::Ran(SubdivideGeom::default());
         }

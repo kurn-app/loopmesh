@@ -87,6 +87,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/EXTRUDE.md` for the full algorithm
     /// description and parity contract.
     pub fn extrude_region(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.extrude_region_body(faces))
+    }
+
+    fn extrude_region_body(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
         self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             ..Default::default()
@@ -105,6 +109,16 @@ impl LoopMesh {
     /// count as named in the delete decision (EXTRUDE.md §3.1); for a
     /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_ex(&mut self, faces: &[FaceKey], use_normal_flip: bool) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_ex_body(faces, use_normal_flip)
+        })
+    }
+
+    fn extrude_region_ex_body(
+        &mut self,
+        faces: &[FaceKey],
+        use_normal_flip: bool,
+    ) -> ExtrudeResult {
         self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_normal_flip,
@@ -147,6 +161,18 @@ impl LoopMesh {
         use_keep_orig: bool,
         use_normal_flip: bool,
     ) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_exclude_body(faces, edges_exclude, use_keep_orig, use_normal_flip)
+        })
+    }
+
+    fn extrude_region_exclude_body(
+        &mut self,
+        faces: &[FaceKey],
+        edges_exclude: &[EdgeKey],
+        use_keep_orig: bool,
+        use_normal_flip: bool,
+    ) -> ExtrudeResult {
         self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             edges_exclude,
@@ -176,6 +202,15 @@ impl LoopMesh {
     /// count as named in the delete decision (EXTRUDE.md §3.1); for a
     /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_keep_orig_skip_input_flip(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_keep_orig_skip_input_flip_body(faces)
+        })
+    }
+
+    fn extrude_region_keep_orig_skip_input_flip_body(
+        &mut self,
+        faces: &[FaceKey],
+    ) -> ExtrudeResult {
         self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_keep_orig: true,
@@ -218,6 +253,21 @@ impl LoopMesh {
         use_normal_flip: bool,
         use_normal_from_adjacent: bool,
     ) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_ex_normal_from_adjacent_body(
+                faces,
+                use_normal_flip,
+                use_normal_from_adjacent,
+            )
+        })
+    }
+
+    fn extrude_region_ex_normal_from_adjacent_body(
+        &mut self,
+        faces: &[FaceKey],
+        use_normal_flip: bool,
+        use_normal_from_adjacent: bool,
+    ) -> ExtrudeResult {
         self.extrude_region_faces_closure(&ExtrudeRegionParams {
             faces,
             use_normal_flip,
@@ -252,6 +302,21 @@ impl LoopMesh {
     /// count as named in the delete decision (EXTRUDE.md §3.1); for a
     /// faces-only `geom`, use [`extrude_region_geom`](Self::extrude_region_geom).
     pub fn extrude_region_ex_dissolve_ortho(
+        &mut self,
+        faces: &[FaceKey],
+        use_normal_flip: bool,
+        use_dissolve_ortho_edges: bool,
+    ) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_ex_dissolve_ortho_body(
+                faces,
+                use_normal_flip,
+                use_dissolve_ortho_edges,
+            )
+        })
+    }
+
+    fn extrude_region_ex_dissolve_ortho_body(
         &mut self,
         faces: &[FaceKey],
         use_normal_flip: bool,
@@ -4215,30 +4280,35 @@ mod tests {
         assert!(normal1.z > 0.9);
 
         let edges = mesh.face_edge_keys(face0);
-        let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
-            faces: &[face0],
-            edges: &edges,
-            ..Default::default()
-        });
-        mesh.validate_topology();
-        assert!(result.cap_faces.is_empty(), "face 0 is deleted");
-        assert_eq!(result.wall_faces.len(), 4);
+        // The copied normal is a body-level value (`BMESH.md` §11.3): read it
+        // from inside an outer operator, then check the refresh on return.
+        mesh.run_operator_refreshing_normals(|mesh| {
+            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                faces: &[face0],
+                edges: &edges,
+                ..Default::default()
+            });
+            mesh.validate_topology();
+            assert!(result.cap_faces.is_empty(), "face 0 is deleted");
+            assert_eq!(result.wall_faces.len(), 4);
 
-        let shared_wall = find_wall_on(&mesh, &result.wall_faces, v1, v2);
-        for &wall in &result.wall_faces {
-            let got_colour = mesh
-                .face_attribs()
-                .get_vec3(colour, wall.as_usize())
-                .unwrap();
-            let got_normal = mesh.face_normal(wall);
-            if wall == shared_wall {
-                assert_eq!(got_colour, colour1, "shared wall takes face 1's colour");
-                assert_eq!(got_normal, normal1, "shared wall takes face 1's normal");
-            } else {
-                assert_eq!(got_colour, [0.0; 3], "boundary wall {wall:?} keeps default");
-                assert_eq!(got_normal, Vec3::ZERO, "boundary wall {wall:?} normal");
+            let shared_wall = find_wall_on(&mesh, &result.wall_faces, v1, v2);
+            for &wall in &result.wall_faces {
+                let got_colour = mesh
+                    .face_attribs()
+                    .get_vec3(colour, wall.as_usize())
+                    .unwrap();
+                let got_normal = mesh.face_normal(wall);
+                if wall == shared_wall {
+                    assert_eq!(got_colour, colour1, "shared wall takes face 1's colour");
+                    assert_eq!(got_normal, normal1, "shared wall takes face 1's normal");
+                } else {
+                    assert_eq!(got_colour, [0.0; 3], "boundary wall {wall:?} keeps default");
+                    assert_eq!(got_normal, Vec3::ZERO, "boundary wall {wall:?} normal");
+                }
             }
-        }
+        });
+        crate::loopmesh::test_support::assert_face_normals_refreshed(&mesh);
     }
 
     #[test]
@@ -4254,21 +4324,27 @@ mod tests {
             let normal = mesh.face_normal(top);
             assert!(normal.z > 0.9);
             let edges = mesh.face_edge_keys(top);
-            let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
-                faces: &[top],
-                edges: &edges,
-                use_keep_orig: true,
-                skip_input_flip,
-                ..Default::default()
+            // The copied normals are body-level values (`BMESH.md` §11.3): read
+            // them from inside an outer operator, then check the refresh.
+            let kept = mesh.run_operator_refreshing_normals(|mesh| {
+                let result = mesh.extrude_region_geom(&ExtrudeRegionParams {
+                    faces: &[top],
+                    edges: &edges,
+                    use_keep_orig: true,
+                    skip_input_flip,
+                    ..Default::default()
+                });
+                mesh.validate_topology();
+                assert_eq!(result.cap_faces.len(), 1);
+                assert_eq!(mesh.face_normal(result.cap_faces[0]), normal);
+                assert_eq!(result.wall_faces.len(), 4);
+                let kept = mesh.face_normal(top);
+                for &wall in &result.wall_faces {
+                    assert_eq!(mesh.face_normal(wall), kept, "wall copies the kept quad");
+                }
+                kept
             });
-            mesh.validate_topology();
-            assert_eq!(result.cap_faces.len(), 1);
-            assert_eq!(mesh.face_normal(result.cap_faces[0]), normal);
-            assert_eq!(result.wall_faces.len(), 4);
-            let kept = mesh.face_normal(top);
-            for &wall in &result.wall_faces {
-                assert_eq!(mesh.face_normal(wall), kept, "wall copies the kept quad");
-            }
+            crate::loopmesh::test_support::assert_face_normals_refreshed(&mesh);
             (normal, kept)
         };
 

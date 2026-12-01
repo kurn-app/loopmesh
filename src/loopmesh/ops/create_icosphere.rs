@@ -54,6 +54,18 @@ impl LoopMesh {
         matrix: Mat4,
         _calc_uvs: bool,
     ) -> Vec<VertexKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.create_icosphere_body(subdivisions, radius, matrix, _calc_uvs)
+        })
+    }
+
+    fn create_icosphere_body(
+        &mut self,
+        subdivisions: i32,
+        radius: f32,
+        matrix: Mat4,
+        _calc_uvs: bool,
+    ) -> Vec<VertexKey> {
         // §2.1 — the base icosahedron at its canonical (pre-`matrix`) positions.
         // Build the trig in f64 and cast only on the final write, the same
         // tie-stable one-time constructor cost create-uvsphere pays.

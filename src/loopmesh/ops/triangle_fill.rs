@@ -261,6 +261,14 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: &TriangleFillParams,
     ) -> TriangleFillResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.triangle_fill_body(edges, params))
+    }
+
+    fn triangle_fill_body(
+        &mut self,
+        edges: &[EdgeKey],
+        params: &TriangleFillParams,
+    ) -> TriangleFillResult {
         let mut result = TriangleFillResult::default();
 
         // §8: fewer than three edges can bound no region.

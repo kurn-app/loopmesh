@@ -71,11 +71,14 @@ impl LoopMesh {
         let (new_face, new_edge, l_f2) =
             self.euler_split_face_make_edge_reusing(face, l_v1, l_v2, reuse_existing_edge);
 
-        // Customdata interp: new_face copies the source face's CD. new_edge is
-        // a fresh interior diagonal — no source edge to inherit from, so it
+        // Customdata interp: new_face copies the source face's CD and its
+        // stored normal, unrecomputed (`RADIAL_EDGE_STRUCTURE.md` §8.3). new_edge
+        // is a fresh interior diagonal — no source edge to inherit from, so it
         // stays at default values.
         self.face_attribs
             .copy_into(new_face.as_usize(), face.as_usize());
+        let source_normal = self.faces.get(face).normal;
+        self.faces.get_mut(new_face).normal = source_normal;
 
         // Loop interp. SFME creates two new loops sitting on the
         // diagonal: l_f1 at v2 in the surviving half of `face`, l_f2 at v1
@@ -132,6 +135,27 @@ mod tests {
     use crate::loopmesh::*;
 
     /// face_split wrapper produces the same result as SFME but accepts vertex keys.
+    #[test]
+    fn test_face_split_new_face_copies_stored_normal() {
+        // §8.3: the new half copies the source face's stored normal and neither
+        // half is recomputed, so on a non-flat quad both keep the pre-split one.
+        let mut mesh = LoopMesh::new();
+        let verts = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.6),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let face = create_face_from_verts(&mut mesh, &verts);
+        mesh.calc_face_normals();
+        let stored = mesh.face_normal(face);
+        let fv = mesh.face_vert_keys(face);
+        let (new_face, _) = mesh.face_split(face, fv[0], fv[2]).unwrap();
+        assert_eq!(mesh.face_normal(face), stored);
+        assert_eq!(mesh.face_normal(new_face), stored);
+        assert_ne!(mesh.face_compute_normal(new_face), stored);
+    }
+
     #[test]
     fn test_face_split_quad_diagonal() {
         let mut mesh = LoopMesh::new();

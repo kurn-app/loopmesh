@@ -28,6 +28,10 @@ impl LoopMesh {
     /// corners are refreshed so the averaged vertex normals agree with the
     /// freshly-flipped face normals.
     pub fn reverse_faces(&mut self, faces: &[FaceKey], flip_multires: bool) {
+        self.run_operator_refreshing_normals(|mesh| mesh.reverse_faces_body(faces, flip_multires))
+    }
+
+    fn reverse_faces_body(&mut self, faces: &[FaceKey], flip_multires: bool) {
         let _ = flip_multires;
 
         if faces.is_empty() {

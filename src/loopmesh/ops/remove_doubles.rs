@@ -35,6 +35,12 @@ impl LoopMesh {
     /// find-doubles survivor tie-break and which cluster claims a vert reachable
     /// from two, and therefore the merged mesh.
     pub fn remove_doubles(&mut self, verts: &[VertexKey], dist: f32, use_connected: bool) {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.remove_doubles_body(verts, dist, use_connected)
+        })
+    }
+
+    fn remove_doubles_body(&mut self, verts: &[VertexKey], dist: f32, use_connected: bool) {
         // §1.1 — no keep_verts input: the protected set is always empty.
         let pairs = self.find_doubles(verts, &[], dist, use_connected);
         // §4 — use_centroid is hard-wired off; survivors keep their own

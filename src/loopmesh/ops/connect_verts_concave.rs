@@ -33,6 +33,10 @@ impl LoopMesh {
     /// only faces; the operator chooses every cut itself. It never creates or
     /// destroys a vertex.
     pub fn connect_verts_concave(&mut self, faces: &[FaceKey]) {
+        self.run_operator_refreshing_normals(|mesh| mesh.connect_verts_concave_body(faces))
+    }
+
+    fn connect_verts_concave_body(&mut self, faces: &[FaceKey]) {
         self.connect_verts_concave_out(faces);
     }
 
@@ -44,6 +48,10 @@ impl LoopMesh {
     /// dividers. The buffer is a set; enumeration order is not observable for
     /// parity (§1, §6).
     pub fn connect_verts_concave_out(&mut self, faces: &[FaceKey]) -> Vec<EdgeKey> {
+        self.run_operator_refreshing_normals(|mesh| mesh.connect_verts_concave_out_body(faces))
+    }
+
+    fn connect_verts_concave_out_body(&mut self, faces: &[FaceKey]) -> Vec<EdgeKey> {
         // §3.1 — the reflex tag is a transient per-vertex working flag,
         // consumed by the §4.2 ordering. One op-flag layer for the whole pass;
         // it is re-stamped per face immediately before that face is decomposed.

@@ -32,6 +32,10 @@ impl LoopMesh {
     /// The input order is part of the contract: it decides which handle survives
     /// (§3) and therefore which per-vert customdata and flags the result carries.
     pub fn pointmerge(&mut self, verts: &[VertexKey], merge_co: [f32; 3]) {
+        self.run_operator_refreshing_normals(|mesh| mesh.pointmerge_body(verts, merge_co))
+    }
+
+    fn pointmerge_body(&mut self, verts: &[VertexKey], merge_co: [f32; 3]) {
         // §5 — empty input writes nothing at all.
         let Some((&survivor, rest)) = verts.split_first() else {
             return;

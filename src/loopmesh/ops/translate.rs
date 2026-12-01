@@ -49,6 +49,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/TRANSLATE.md` for the full reduction and
     /// parity contract.
     pub fn translate(&mut self, verts: &[VertexKey], params: TranslateParams) {
+        self.run_operator_refreshing_normals(|mesh| mesh.translate_body(verts, params))
+    }
+
+    fn translate_body(&mut self, verts: &[VertexKey], params: TranslateParams) {
         self.transform(
             verts,
             TransformParams {

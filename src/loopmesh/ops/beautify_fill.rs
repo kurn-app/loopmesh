@@ -199,6 +199,15 @@ impl LoopMesh {
         edges: &[EdgeKey],
         options: BeautifyFillOptions,
     ) -> BeautifyFillResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.beautify_fill_body(faces, edges, options))
+    }
+
+    fn beautify_fill_body(
+        &mut self,
+        faces: &[FaceKey],
+        edges: &[EdgeKey],
+        options: BeautifyFillOptions,
+    ) -> BeautifyFillResult {
         let mut result = BeautifyFillResult::default();
 
         // §3 gate 3 — only triangle members of the patch participate. The set
@@ -269,7 +278,9 @@ impl LoopMesh {
                 continue;
             };
 
-            let Some(new_edge) = self.edge_rotate(edge, true) else {
+            // §2 — always the backward step, so the entry face is the join's
+            // first face and donates the new triangles' per-face data.
+            let Some(new_edge) = self.edge_rotate(edge, false) else {
                 // The primitive refused (e.g. its no-double guard) — leave the
                 // edge in place (§3 gate 4 / §8).
                 continue;
@@ -371,7 +382,7 @@ impl LoopMesh {
         use_restrict_tag: bool,
     ) -> Option<f32> {
         // §3 gate 2 — manifold, with a well-defined opposite diagonal.
-        let (apex_a, apex_c) = self.edge_rotate_diagonal(edge, true)?;
+        let (apex_a, apex_c) = self.edge_rotate_diagonal(edge, false)?;
         // §3 gate 6 / §6.2 — the seam restriction. Metric-agnostic front-gate:
         // when both opposite corners (apexes) share a tag state — both tagged or
         // both untagged — the edge lies *within* one region and is held out of
@@ -416,7 +427,7 @@ impl LoopMesh {
     /// The §5.2 signature of `edge` in its current state, or `None` if `edge`
     /// has no well-defined flanking quad.
     fn beautify_edge_signature(&self, edge: EdgeKey) -> Option<EdgeState> {
-        let (apex_a, apex_c) = self.edge_rotate_diagonal(edge, true)?;
+        let (apex_a, apex_c) = self.edge_rotate_diagonal(edge, false)?;
         let [e0, e1] = self.edges.get(edge).vertices;
         Some(EdgeState {
             endpoints: sorted_pair(e0, e1),

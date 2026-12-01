@@ -328,6 +328,14 @@ impl LoopMesh {
         faces: &[FaceKey],
         params: JoinTrianglesParams,
     ) -> JoinTrianglesResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.join_triangles_body(faces, params))
+    }
+
+    fn join_triangles_body(
+        &mut self,
+        faces: &[FaceKey],
+        params: JoinTrianglesParams,
+    ) -> JoinTrianglesResult {
         let delimit = self.join_triangles_build_delimit(&params);
 
         // Face normals drive the §4.3 fold gate and the §5.1 quad-error
@@ -417,7 +425,7 @@ impl LoopMesh {
                     _ => continue,
                 }
             }
-            if let Some((quad, kept_normal)) = self.join_triangles_try_merge(candidate.edge) {
+            if let Some(quad) = self.join_triangles_try_merge(candidate.edge) {
                 joined.push(quad);
                 if influence_active {
                     current_error.remove(&candidate.edge);
@@ -425,7 +433,7 @@ impl LoopMesh {
                     // discount carries forward along the grid front.
                     self.join_triangles_reprioritise_quad(
                         quad,
-                        kept_normal,
+                        self.face_normal(quad),
                         candidate.error,
                         params.topology_influence,
                         &mut heap,
@@ -721,20 +729,17 @@ impl LoopMesh {
         LoopCdValue::Float([0.0; 4])
     }
 
-    /// §5.3 — merge the two triangles flanking `edge` into one quad via the
-    /// JFKE primitive, or `None` when either side is no longer a triangle (a
-    /// stale candidate whose triangle was already consumed). The merge keeps
-    /// the JFKE customdata convention from [`LoopMesh::faces_join`].
-    ///
-    /// Also returns the stored normal of the triangle whose per-face data the
-    /// quad keeps: §6.3 measures a freshly merged quad's influence against that
-    /// normal, not one recomputed from the quad's corners.
-    fn join_triangles_try_merge(&mut self, edge: EdgeKey) -> Option<(FaceKey, Vec3)> {
+    /// §5.4 — merge the two triangles flanking `edge` into one quad through the
+    /// pairwise composed join, or `None` when either side is no longer a
+    /// triangle (a stale candidate whose triangle was already consumed, §5.3).
+    /// The entry triangle goes first, so the quad copies its per-face data and
+    /// its stored normal, which §6.3 then reads unrecomputed.
+    fn join_triangles_try_merge(&mut self, edge: EdgeKey) -> Option<FaceKey> {
         if self.edges.try_get(edge).is_none() {
             return None;
         }
         // The walk is entry-seeded (§6.2), so `entry` is the edge's radial entry
-        // and `other` its successor. §8.4 keeps the entry's face as the survivor.
+        // and `other` its successor.
         let mut radial = self.radial_loops(edge);
         let entry = radial.next(self)?;
         let other = radial.next(self)?;
@@ -749,9 +754,7 @@ impl LoopMesh {
         if self.face_len(face_a) != 3 || self.face_len(face_b) != 3 {
             return None;
         }
-        let kept_normal = self.face_normal(face_a);
-        let quad = self.faces_join(&[face_a, face_b])?;
-        Some((quad, kept_normal))
+        self.faces_join(&[face_a, face_b])
     }
 
     /// §4.1 — whether `edge` carries the seam flag, read through the layer key
@@ -2809,5 +2812,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A flat triangle and one folded 30° from it about the shared edge
+    /// `p0–p1`, built in either order, with normals current. Returns
+    /// `(flat, folded, shared)`.
+    fn build_folded_tri_pair(
+        mesh: &mut LoopMesh,
+        folded_first: bool,
+    ) -> (FaceKey, FaceKey, EdgeKey) {
+        let fold = 30.0f32.to_radians();
+        let p0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = mesh.create_vertex(Vec3::new(0.0, 1.0, 0.0));
+        let flat_apex = mesh.create_vertex(Vec3::new(-1.0, 0.5, 0.0));
+        let folded_apex = mesh.create_vertex(Vec3::new(fold.cos(), 0.5, fold.sin()));
+        let (flat, folded) = if folded_first {
+            let folded = build_tri_from_verts(mesh, [p1, p0, folded_apex]);
+            let flat = build_tri_from_verts(mesh, [p0, p1, flat_apex]);
+            (flat, folded)
+        } else {
+            let flat = build_tri_from_verts(mesh, [p0, p1, flat_apex]);
+            let folded = build_tri_from_verts(mesh, [p1, p0, folded_apex]);
+            (flat, folded)
+        };
+        mesh.calc_face_normals();
+        let shared = mesh.query_edge_exists(p0, p1).unwrap();
+        (flat, folded, shared)
+    }
+
+    /// §5.4: inside the operator's body the quad carries the stored normal of
+    /// the triangle holding the merged edge's radial-entry loop, which on a
+    /// freshly built pair is the triangle created second. Run nested inside
+    /// another operator, the quad keeps it (15° from its geometric normal on
+    /// this 30° fold) until the outer operator returns and refreshes.
+    #[test]
+    fn nested_merged_quad_keeps_entry_triangle_stored_normal() {
+        for folded_first in [false, true] {
+            let mut mesh = LoopMesh::new();
+            let (flat, folded, shared) = build_folded_tri_pair(&mut mesh, folded_first);
+            let entry_triangle = mesh.loop_face(mesh.edge_radial_entry(shared).unwrap());
+            let created_second = if folded_first { flat } else { folded };
+            assert_eq!(entry_triangle, created_second);
+            let entry_normal = mesh.face_normal(entry_triangle);
+
+            let quad = mesh.run_operator_refreshing_normals(|mesh| {
+                let result = mesh.join_triangles(&[flat, folded], JoinTrianglesParams::default());
+                assert_eq!(result.joined.len(), 1);
+                let quad = result.joined[0];
+                let stored = mesh.face_normal(quad);
+                assert_eq!(stored, entry_normal, "folded_first={folded_first}");
+                let computed = mesh.face_compute_normal(quad);
+                assert!(
+                    (stored.angle_between(computed) - 15f32.to_radians()).abs() < 1e-3,
+                    "stored {stored}, computed {computed}"
+                );
+                quad
+            });
+            assert_eq!(mesh.face_normal(quad), mesh.face_compute_normal(quad));
+            mesh.validate_topology();
+        }
+    }
+
+    /// `BMESH.md` §11.3: run as the outermost operator, join-triangles returns
+    /// with every stored normal refreshed, so the merged quad stores its own
+    /// geometric normal, and so does every vertex.
+    #[test]
+    fn outermost_join_triangles_refreshes_output_normals() {
+        let mut mesh = LoopMesh::new();
+        let (flat, folded, _) = build_folded_tri_pair(&mut mesh, false);
+        let result = mesh.join_triangles(&[flat, folded], JoinTrianglesParams::default());
+        assert_eq!(result.joined.len(), 1);
+        crate::loopmesh::test_support::assert_face_normals_refreshed(&mesh);
+        let quad_normal = mesh.face_compute_normal(result.joined[0]);
+        for vertex in mesh.face_vert_keys(result.joined[0]) {
+            assert!(
+                (mesh.vertex_normal(vertex) - quad_normal).length() < 1e-5,
+                "a vertex of the lone quad takes the quad's refreshed normal"
+            );
+        }
+        mesh.validate_topology();
     }
 }

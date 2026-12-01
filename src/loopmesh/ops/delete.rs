@@ -240,6 +240,10 @@ impl LoopMesh {
     /// face->edge->vert order with no mark expansion of its own — closure is the
     /// caller's responsibility (§8.3).
     pub fn delete<S: DeleteSeed>(&mut self, seed: S, context: DeleteContext) {
+        self.run_operator_refreshing_normals(|mesh| mesh.delete_body(seed, context))
+    }
+
+    fn delete_body<S: DeleteSeed>(&mut self, seed: S, context: DeleteContext) {
         seed.delete_seeded(self, context);
     }
 

@@ -65,6 +65,10 @@ impl LoopMesh {
     /// (§7's garbage-in-garbage-out contract); callers that need a chained map
     /// flattened must pre-flatten it.
     pub fn weld_verts(&mut self, pairs: &[(VertexKey, VertexKey)], use_centroid: bool) {
+        self.run_operator_refreshing_normals(|mesh| mesh.weld_verts_body(pairs, use_centroid))
+    }
+
+    fn weld_verts_body(&mut self, pairs: &[(VertexKey, VertexKey)], use_centroid: bool) {
         if pairs.is_empty() {
             return;
         }

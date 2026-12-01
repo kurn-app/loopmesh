@@ -64,6 +64,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/SMOOTH_VERT.md` for the full algorithm
     /// and parity contract.
     pub fn smooth_vert(&mut self, verts: &[VertexKey], params: SmoothVertParams) {
+        self.run_operator_refreshing_normals(|mesh| mesh.smooth_vert_body(verts, params))
+    }
+
+    fn smooth_vert_body(&mut self, verts: &[VertexKey], params: SmoothVertParams) {
         if verts.is_empty() {
             return;
         }

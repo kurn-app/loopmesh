@@ -282,6 +282,15 @@ impl LoopMesh {
         verts: &[VertexKey],
         params: &DissolveLimitParams,
     ) -> DissolveLimitResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.dissolve_limit_body(edges, verts, params))
+    }
+
+    fn dissolve_limit_body(
+        &mut self,
+        edges: &[EdgeKey],
+        verts: &[VertexKey],
+        params: &DissolveLimitParams,
+    ) -> DissolveLimitResult {
         // Every documented delimiter bit is implemented; an undocumented bit
         // declines rather than silently mis-filtering.
         if params.delimit & !DELIMIT_SUPPORTED != 0 {

@@ -107,6 +107,17 @@ impl LoopMesh {
         verts_exclude: &[VertexKey],
         faces_exclude: &[FaceKey],
     ) {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_vert_pair_body(verts, verts_exclude, faces_exclude)
+        })
+    }
+
+    fn connect_vert_pair_body(
+        &mut self,
+        verts: &[VertexKey],
+        verts_exclude: &[VertexKey],
+        faces_exclude: &[FaceKey],
+    ) {
         self.connect_vert_pair_out(verts, verts_exclude, faces_exclude);
     }
 
@@ -115,6 +126,17 @@ impl LoopMesh {
     /// (CONNECT_VERT_PAIR.md §1 / §6) — created chord edges plus any
     /// pre-existing edge already joining two route verts.
     pub fn connect_vert_pair_out(
+        &mut self,
+        verts: &[VertexKey],
+        verts_exclude: &[VertexKey],
+        faces_exclude: &[FaceKey],
+    ) -> Vec<EdgeKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_vert_pair_out_body(verts, verts_exclude, faces_exclude)
+        })
+    }
+
+    fn connect_vert_pair_out_body(
         &mut self,
         verts: &[VertexKey],
         verts_exclude: &[VertexKey],

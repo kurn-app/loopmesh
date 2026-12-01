@@ -119,6 +119,10 @@ impl LoopMesh {
     /// silently skipped (§3.1). Returns the new edges produced by successful
     /// rotations (§6).
     pub fn rotate_edges(&mut self, edges: &[EdgeKey], use_ccw: bool) -> RotateEdgesResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.rotate_edges_body(edges, use_ccw))
+    }
+
+    fn rotate_edges_body(&mut self, edges: &[EdgeKey], use_ccw: bool) -> RotateEdgesResult {
         // §3.2 — the guard set is a function of the selection size alone.
         let guards = GuardSet {
             degenerate: edges.len() > 1,

@@ -46,6 +46,10 @@ impl LoopMesh {
     /// has-math loop layers (UVs / colours) snapped to the island midpoint.
     /// Topology and survivor positions are unaffected by the flag.
     pub fn dissolve_degenerate(&mut self, edges: &[EdgeKey], dist: f32) {
+        self.run_operator_refreshing_normals(|mesh| mesh.dissolve_degenerate_body(edges, dist))
+    }
+
+    fn dissolve_degenerate_body(&mut self, edges: &[EdgeKey], dist: f32) {
         // §1 / §8 — an empty candidate set marks nothing and walks nothing.
         if edges.is_empty() {
             return;

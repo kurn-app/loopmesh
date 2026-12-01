@@ -40,6 +40,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/EXTRUDE.md` §9 for the full algorithm
     /// and parity contract.
     pub fn extrude_discrete_faces(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.extrude_discrete_faces_body(faces))
+    }
+
+    fn extrude_discrete_faces_body(&mut self, faces: &[FaceKey]) -> ExtrudeResult {
         self.extrude_discrete_faces_ex(faces, false)
     }
 
@@ -53,6 +57,16 @@ impl LoopMesh {
     /// loop-data placement. The parameter is retained only so callers can pass
     /// it without a separate code path.
     pub fn extrude_discrete_faces_ex(
+        &mut self,
+        faces: &[FaceKey],
+        _use_normal_flip: bool,
+    ) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_discrete_faces_ex_body(faces, _use_normal_flip)
+        })
+    }
+
+    fn extrude_discrete_faces_ex_body(
         &mut self,
         faces: &[FaceKey],
         _use_normal_flip: bool,

@@ -122,6 +122,17 @@ impl LoopMesh {
         thickness: f32,
         use_boundary: bool,
     ) -> WireframeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.wireframe_body(faces, thickness, use_boundary)
+        })
+    }
+
+    fn wireframe_body(
+        &mut self,
+        faces: &[FaceKey],
+        thickness: f32,
+        use_boundary: bool,
+    ) -> WireframeResult {
         // The off-centre bias defaults to a symmetric straddle (§5.1, `b = 0`),
         // the originals are kept (`use_replace = false`), and the inset uses the
         // plain flat distance (`use_even_offset = false`). No crease is written
@@ -148,6 +159,18 @@ impl LoopMesh {
     /// inset-frame vert along the vertex normal by the cross-section centre
     /// (§4.2 / §5.3).
     pub fn wireframe_with_offset(
+        &mut self,
+        faces: &[FaceKey],
+        thickness: f32,
+        offset: f32,
+        use_boundary: bool,
+    ) -> WireframeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.wireframe_with_offset_body(faces, thickness, offset, use_boundary)
+        })
+    }
+
+    fn wireframe_with_offset_body(
         &mut self,
         faces: &[FaceKey],
         thickness: f32,
@@ -186,6 +209,25 @@ impl LoopMesh {
         use_boundary: bool,
         use_even_offset: bool,
     ) -> WireframeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.wireframe_with_even_offset_body(
+                faces,
+                thickness,
+                offset,
+                use_boundary,
+                use_even_offset,
+            )
+        })
+    }
+
+    fn wireframe_with_even_offset_body(
+        &mut self,
+        faces: &[FaceKey],
+        thickness: f32,
+        offset: f32,
+        use_boundary: bool,
+        use_even_offset: bool,
+    ) -> WireframeResult {
         self.wireframe_core(
             faces,
             thickness,
@@ -208,6 +250,19 @@ impl LoopMesh {
     /// When `use_replace` is clear the original faces are retained and no
     /// original vertex is removed (they persist as face-less points).
     pub fn wireframe_with_replace(
+        &mut self,
+        faces: &[FaceKey],
+        thickness: f32,
+        offset: f32,
+        use_boundary: bool,
+        use_replace: bool,
+    ) -> WireframeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.wireframe_with_replace_body(faces, thickness, offset, use_boundary, use_replace)
+        })
+    }
+
+    fn wireframe_with_replace_body(
         &mut self,
         faces: &[FaceKey],
         thickness: f32,
@@ -253,6 +308,25 @@ impl LoopMesh {
         use_boundary: bool,
         use_relative_offset: bool,
     ) -> WireframeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.wireframe_with_relative_offset_body(
+                faces,
+                thickness,
+                offset,
+                use_boundary,
+                use_relative_offset,
+            )
+        })
+    }
+
+    fn wireframe_with_relative_offset_body(
+        &mut self,
+        faces: &[FaceKey],
+        thickness: f32,
+        offset: f32,
+        use_boundary: bool,
+        use_relative_offset: bool,
+    ) -> WireframeResult {
         self.wireframe_core(
             faces,
             thickness,
@@ -283,6 +357,27 @@ impl LoopMesh {
     /// [`Self::wireframe_with_offset`] (the same lazy-omission convention the
     /// seam/sharp paths use).
     pub fn wireframe_with_crease(
+        &mut self,
+        faces: &[FaceKey],
+        thickness: f32,
+        offset: f32,
+        use_boundary: bool,
+        use_crease: bool,
+        crease_weight: f32,
+    ) -> WireframeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.wireframe_with_crease_body(
+                faces,
+                thickness,
+                offset,
+                use_boundary,
+                use_crease,
+                crease_weight,
+            )
+        })
+    }
+
+    fn wireframe_with_crease_body(
         &mut self,
         faces: &[FaceKey],
         thickness: f32,

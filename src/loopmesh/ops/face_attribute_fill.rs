@@ -59,6 +59,17 @@ impl LoopMesh {
         use_normals: bool,
         use_data: bool,
     ) -> FaceAttributeFillResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.face_attribute_fill_body(faces, use_normals, use_data)
+        })
+    }
+
+    fn face_attribute_fill_body(
+        &mut self,
+        faces: &[FaceKey],
+        use_normals: bool,
+        use_data: bool,
+    ) -> FaceAttributeFillResult {
         let mut result = FaceAttributeFillResult::default();
         if faces.is_empty() {
             return result;

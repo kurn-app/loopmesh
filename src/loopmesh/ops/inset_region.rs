@@ -155,6 +155,14 @@ impl LoopMesh {
         faces: &[FaceKey],
         params: InsetRegionParams<'_>,
     ) -> InsetRegionResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.inset_region_body(faces, params))
+    }
+
+    fn inset_region_body(
+        &mut self,
+        faces: &[FaceKey],
+        params: InsetRegionParams<'_>,
+    ) -> InsetRegionResult {
         if faces.is_empty() {
             return InsetRegionResult::default();
         }
@@ -3369,49 +3377,54 @@ mod tests {
             );
         }
 
-        let result = mesh.inset_region(
-            &tagged_faces,
-            InsetRegionParams {
-                thickness: 0.15,
-                depth: 0.4,
-                use_boundary: false,
-                use_even_offset: true,
-                ..Default::default()
-            },
-        );
-        mesh.validate_topology();
-        assert!(!result.wall_faces.is_empty(), "expected wall faces");
-
-        for &wall in &result.wall_faces {
-            let stored_normal = mesh.face_normal(wall);
-
-            // The stored normal must match one of the tagged inset faces'
-            // normals verbatim (the wall was spun from one of them).
-            let matches_inherited = tagged_normals
-                .iter()
-                .any(|inset_normal| (stored_normal - *inset_normal).length() < 1.0e-6);
-            assert!(
-                matches_inherited,
-                "wall stored normal {stored_normal:?} must equal a tagged inset face normal \
-                 verbatim; tagged normals = {tagged_normals:?}"
+        // The copied normal is a body-level value (`BMESH.md` §11.3): read it
+        // from inside an outer operator, then check the refresh on return.
+        mesh.run_operator_refreshing_normals(|mesh| {
+            let result = mesh.inset_region(
+                &tagged_faces,
+                InsetRegionParams {
+                    thickness: 0.15,
+                    depth: 0.4,
+                    use_boundary: false,
+                    use_even_offset: true,
+                    ..Default::default()
+                },
             );
+            mesh.validate_topology();
+            assert!(!result.wall_faces.is_empty(), "expected wall faces");
 
-            // And it must NOT be the wall's own geometric normal: that plane is
-            // near-vertical here, so its normal is near-perpendicular to the
-            // inherited (upward) normal. A geometric normal would have a tiny z
-            // component; the inherited one has a clearly positive z.
-            assert!(
-                stored_normal.z > 0.1,
-                "wall normal should be the inherited upward inset normal, not a near-vertical \
-                 geometric wall normal; got {stored_normal:?}"
-            );
-            let geometric_normal = mesh.face_compute_normal(wall);
-            assert!(
-                stored_normal.dot(geometric_normal).abs() < 0.5,
-                "inherited normal should be far from the wall's own geometric normal \
-                 (stored={stored_normal:?}, geometric={geometric_normal:?})"
-            );
-        }
+            for &wall in &result.wall_faces {
+                let stored_normal = mesh.face_normal(wall);
+
+                // The stored normal must match one of the tagged inset faces'
+                // normals verbatim (the wall was spun from one of them).
+                let matches_inherited = tagged_normals
+                    .iter()
+                    .any(|inset_normal| (stored_normal - *inset_normal).length() < 1.0e-6);
+                assert!(
+                    matches_inherited,
+                    "wall stored normal {stored_normal:?} must equal a tagged inset face normal \
+                     verbatim; tagged normals = {tagged_normals:?}"
+                );
+
+                // And it must NOT be the wall's own geometric normal: that plane is
+                // near-vertical here, so its normal is near-perpendicular to the
+                // inherited (upward) normal. A geometric normal would have a tiny z
+                // component; the inherited one has a clearly positive z.
+                assert!(
+                    stored_normal.z > 0.1,
+                    "wall normal should be the inherited upward inset normal, not a near-vertical \
+                     geometric wall normal; got {stored_normal:?}"
+                );
+                let geometric_normal = mesh.face_compute_normal(wall);
+                assert!(
+                    stored_normal.dot(geometric_normal).abs() < 0.5,
+                    "inherited normal should be far from the wall's own geometric normal \
+                     (stored={stored_normal:?}, geometric={geometric_normal:?})"
+                );
+            }
+        });
+        crate::loopmesh::test_support::assert_face_normals_refreshed(&mesh);
     }
 
     #[test]
@@ -3431,74 +3444,79 @@ mod tests {
         let mut mesh = LoopMesh::new();
         let (tagged_faces, _r0, _r1) = make_folded_strip(&mut mesh, tilt);
 
-        let result = mesh.inset_region(
-            &tagged_faces,
-            InsetRegionParams {
-                thickness: 0.15,
-                depth: 0.4,
-                use_boundary: false,
-                use_even_offset: true,
-                ..Default::default()
-            },
-        );
-        mesh.validate_topology();
-        assert!(!result.wall_faces.is_empty(), "expected wall faces");
+        // The copied normal is a body-level value (`BMESH.md` §11.3): read it
+        // from inside an outer operator, then check the refresh on return.
+        mesh.run_operator_refreshing_normals(|mesh| {
+            let result = mesh.inset_region(
+                &tagged_faces,
+                InsetRegionParams {
+                    thickness: 0.15,
+                    depth: 0.4,
+                    use_boundary: false,
+                    use_even_offset: true,
+                    ..Default::default()
+                },
+            );
+            mesh.validate_topology();
+            assert!(!result.wall_faces.is_empty(), "expected wall faces");
 
-        // The seam-corner move direction `v.no` is, by §8 steps 1–3, close to
-        // the tilted inset faces' normals; use the up-axis bisector of the two
-        // symmetric tent halves as a representative non-degenerate `v.no`.
-        let vertex_normal = Vec3::Z;
+            // The seam-corner move direction `v.no` is, by §8 steps 1–3, close to
+            // the tilted inset faces' normals; use the up-axis bisector of the two
+            // symmetric tent halves as a representative non-degenerate `v.no`.
+            let vertex_normal = Vec3::Z;
 
-        // Per-face shell term as `shell_factor_at` computes it (§8.2.2/§8.2.3).
-        let per_face_shell = |normal: Vec3| -> f32 {
-            let cosine = vertex_normal.dot(normal).abs();
-            if cosine < 1.0e-6 {
-                1.0
-            } else {
-                1.0 / cosine
+            // Per-face shell term as `shell_factor_at` computes it (§8.2.2/§8.2.3).
+            let per_face_shell = |normal: Vec3| -> f32 {
+                let cosine = vertex_normal.dot(normal).abs();
+                if cosine < 1.0e-6 {
+                    1.0
+                } else {
+                    1.0 / cosine
+                }
+            };
+
+            for &wall in &result.wall_faces {
+                let wall_normal = mesh.face_normal(wall);
+                // The inset face whose normal this wall inherited.
+                let source_inset = tagged_faces
+                    .iter()
+                    .copied()
+                    .find(|&f| (mesh.face_normal(f) - wall_normal).length() < 1.0e-6)
+                    .expect("wall normal should match a source inset face normal");
+                let inset_normal = mesh.face_normal(source_inset);
+
+                // Invariant: the wall's per-face term equals its source inset
+                // face's term.
+                let wall_term = per_face_shell(wall_normal);
+                let inset_term = per_face_shell(inset_normal);
+                assert!(
+                    (wall_term - inset_term).abs() < 1.0e-5,
+                    "wall per-face shell term {wall_term} must equal the inset face term \
+                     {inset_term}"
+                );
+
+                // The choice of normal is load-bearing: the wall's own geometric
+                // normal produces a *different* per-face term, so a geometric-normal
+                // implementation would feed a different value into the average. The
+                // inherited rule deliberately makes the wall mirror the inset face
+                // instead of contributing this independent geometric term.
+                let geometric_term = per_face_shell(mesh.face_compute_normal(wall));
+                assert!(
+                    (geometric_term - wall_term).abs() > 1.0e-3,
+                    "a geometric wall normal would contribute a term ({geometric_term}) distinct \
+                     from the inherited one ({wall_term}); the inheritance rule is what aligns it \
+                     with the inset face"
+                );
+                // On this curved corner the inherited (inset-face) term genuinely
+                // exceeds the flat 1 — it is not a degenerate no-op.
+                assert!(
+                    wall_term > 1.0 + 1.0e-4,
+                    "the inherited inset-face term should exceed 1 on this curved corner; \
+                     got {wall_term}"
+                );
             }
-        };
-
-        for &wall in &result.wall_faces {
-            let wall_normal = mesh.face_normal(wall);
-            // The inset face whose normal this wall inherited.
-            let source_inset = tagged_faces
-                .iter()
-                .copied()
-                .find(|&f| (mesh.face_normal(f) - wall_normal).length() < 1.0e-6)
-                .expect("wall normal should match a source inset face normal");
-            let inset_normal = mesh.face_normal(source_inset);
-
-            // Invariant: the wall's per-face term equals its source inset
-            // face's term.
-            let wall_term = per_face_shell(wall_normal);
-            let inset_term = per_face_shell(inset_normal);
-            assert!(
-                (wall_term - inset_term).abs() < 1.0e-5,
-                "wall per-face shell term {wall_term} must equal the inset face term \
-                 {inset_term}"
-            );
-
-            // The choice of normal is load-bearing: the wall's own geometric
-            // normal produces a *different* per-face term, so a geometric-normal
-            // implementation would feed a different value into the average. The
-            // inherited rule deliberately makes the wall mirror the inset face
-            // instead of contributing this independent geometric term.
-            let geometric_term = per_face_shell(mesh.face_compute_normal(wall));
-            assert!(
-                (geometric_term - wall_term).abs() > 1.0e-3,
-                "a geometric wall normal would contribute a term ({geometric_term}) distinct \
-                 from the inherited one ({wall_term}); the inheritance rule is what aligns it \
-                 with the inset face"
-            );
-            // On this curved corner the inherited (inset-face) term genuinely
-            // exceeds the flat 1 — it is not a degenerate no-op.
-            assert!(
-                wall_term > 1.0 + 1.0e-4,
-                "the inherited inset-face term should exceed 1 on this curved corner; \
-                 got {wall_term}"
-            );
-        }
+        });
+        crate::loopmesh::test_support::assert_face_normals_refreshed(&mesh);
     }
 
     // ---- §6.3 step 4: corner CD-merge propagation around a high-valence

@@ -61,6 +61,10 @@ impl LoopMesh {
     /// any cap with more than `sides` corners is deleted (`sides == 0` keeps all,
     /// §5). The surviving caps are returned in `faces.out`.
     pub fn holes_fill(&mut self, edges: &[EdgeKey], params: &HolesFillParams) -> HolesFillResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.holes_fill_body(edges, params))
+    }
+
+    fn holes_fill_body(&mut self, edges: &[EdgeKey], params: &HolesFillParams) -> HolesFillResult {
         let mut result = HolesFillResult::default();
 
         // §3 + §4 — the shared minimal-cycle core: tag the net, cap every enclosed

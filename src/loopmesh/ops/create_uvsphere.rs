@@ -61,6 +61,19 @@ impl LoopMesh {
         matrix: Mat4,
         calc_uvs: bool,
     ) -> Vec<VertexKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.create_uvsphere_body(u_segments, v_segments, radius, matrix, calc_uvs)
+        })
+    }
+
+    fn create_uvsphere_body(
+        &mut self,
+        u_segments: i32,
+        v_segments: i32,
+        radius: f32,
+        matrix: Mat4,
+        calc_uvs: bool,
+    ) -> Vec<VertexKey> {
         use std::f64::consts::{PI, TAU};
 
         // §1 / §7 — clamp each segment count up to a minimum of 1 (NOT a no-op).

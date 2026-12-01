@@ -102,6 +102,15 @@ impl LoopMesh {
         direction: SymmetrizeDirection,
         dist: f32,
     ) -> SymmetrizeResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.symmetrize_body(geom, direction, dist))
+    }
+
+    fn symmetrize_body(
+        &mut self,
+        geom: &[GeomKey],
+        direction: SymmetrizeDirection,
+        dist: f32,
+    ) -> SymmetrizeResult {
         let axis = direction.axis_index();
 
         // Step 1 (§3) — bisect along the origin plane, clear the positive-normal

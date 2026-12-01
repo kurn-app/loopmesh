@@ -109,6 +109,14 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: BridgeLoopsParams,
     ) -> BridgeLoopsResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.bridge_loops_body(edges, params))
+    }
+
+    fn bridge_loops_body(
+        &mut self,
+        edges: &[EdgeKey],
+        params: BridgeLoopsParams,
+    ) -> BridgeLoopsResult {
         let mut loops = self.bridge_discover_loops(edges);
 
         // §3.1 — fewer than two loops cancels.

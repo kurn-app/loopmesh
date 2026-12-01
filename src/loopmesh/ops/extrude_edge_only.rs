@@ -35,6 +35,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/EXTRUDE.md` §10 for the full algorithm
     /// and parity contract.
     pub fn extrude_edge_only(&mut self, edges: &[EdgeKey]) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.extrude_edge_only_body(edges))
+    }
+
+    fn extrude_edge_only_body(&mut self, edges: &[EdgeKey]) -> ExtrudeResult {
         self.extrude_edge_only_ex(edges, false)
     }
 
@@ -46,6 +50,16 @@ impl LoopMesh {
     /// outward normal points the other way. Topology (counts, incidence) is
     /// identical either way — only the per-wall loop direction differs.
     pub fn extrude_edge_only_ex(
+        &mut self,
+        edges: &[EdgeKey],
+        use_normal_flip: bool,
+    ) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_edge_only_ex_body(edges, use_normal_flip)
+        })
+    }
+
+    fn extrude_edge_only_ex_body(
         &mut self,
         edges: &[EdgeKey],
         use_normal_flip: bool,
@@ -722,26 +736,31 @@ mod tests {
         let edge = mesh.face_edge_keys(face)[0];
         mesh.set_edge_hidden(edge, true);
 
-        let result = mesh.extrude_edge_only(&[edge]);
-        mesh.validate_topology();
-        assert_eq!(result.wall_faces.len(), 1);
-        let wall = result.wall_faces[0];
-        assert!(mesh.is_face_smooth(wall));
-        assert!(!mesh.is_face_hidden(wall));
-        assert_eq!(
-            mesh.face_attribs().get_vec3(colour, wall.as_usize()),
-            Some([0.25, 0.5, 0.75])
-        );
-        assert_eq!(mesh.face_normal(wall), mesh.face_normal(face));
-        assert!(mesh.is_edge_hidden(result.edge_map[0].1));
-        for &(_, duplicate) in &result.vert_map {
-            assert!(!mesh.is_vert_hidden(duplicate));
-        }
-        for &vertical in &result.side_edges {
-            assert!(!mesh.is_edge_hidden(vertical));
-            assert!(!mesh.edge_seam(vertical));
-            assert!(!mesh.edge_sharp(vertical));
-        }
+        // The copied normal is a body-level value (`BMESH.md` §11.3): read it
+        // from inside an outer operator, then check the refresh on return.
+        mesh.run_operator_refreshing_normals(|mesh| {
+            let result = mesh.extrude_edge_only(&[edge]);
+            mesh.validate_topology();
+            assert_eq!(result.wall_faces.len(), 1);
+            let wall = result.wall_faces[0];
+            assert!(mesh.is_face_smooth(wall));
+            assert!(!mesh.is_face_hidden(wall));
+            assert_eq!(
+                mesh.face_attribs().get_vec3(colour, wall.as_usize()),
+                Some([0.25, 0.5, 0.75])
+            );
+            assert_eq!(mesh.face_normal(wall), mesh.face_normal(face));
+            assert!(mesh.is_edge_hidden(result.edge_map[0].1));
+            for &(_, duplicate) in &result.vert_map {
+                assert!(!mesh.is_vert_hidden(duplicate));
+            }
+            for &vertical in &result.side_edges {
+                assert!(!mesh.is_edge_hidden(vertical));
+                assert!(!mesh.edge_seam(vertical));
+                assert!(!mesh.edge_sharp(vertical));
+            }
+        });
+        crate::loopmesh::test_support::assert_face_normals_refreshed(&mesh);
     }
 
     #[test]

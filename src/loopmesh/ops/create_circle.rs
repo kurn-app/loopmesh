@@ -69,6 +69,20 @@ impl LoopMesh {
         matrix: Mat4,
         calc_uvs: bool,
     ) -> Vec<VertexKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.create_circle_body(cap_ends, cap_tris, segments, radius, matrix, calc_uvs)
+        })
+    }
+
+    fn create_circle_body(
+        &mut self,
+        cap_ends: bool,
+        cap_tris: bool,
+        segments: i32,
+        radius: f32,
+        matrix: Mat4,
+        calc_uvs: bool,
+    ) -> Vec<VertexKey> {
         // §7 — `segments = 0` (or any non-positive value) builds nothing.
         if segments <= 0 {
             return Vec::new();

@@ -92,6 +92,10 @@ impl LoopMesh {
     /// expanding the shorter member with scaffold vertices and collapsing them
     /// back out after the build, yielding a fan of quads plus `|Δ|` triangles.
     pub fn grid_fill(&mut self, edges: &[EdgeKey], params: &GridFillParams) -> GridFillResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.grid_fill_body(edges, params))
+    }
+
+    fn grid_fill_body(&mut self, edges: &[EdgeKey], params: &GridFillParams) -> GridFillResult {
         let empty = GridFillResult::default();
 
         // §3.1 — discover the two opposing side loops. Exactly two, both open.

@@ -61,3 +61,16 @@ pub(crate) fn mesh_add_cube(mesh: &mut LoopMesh) {
     mesh.face_create(&[v0, v4, v5, v1], &[e8, e4, e9, e0], FaceCreateFlags::NONE);
     // Bottom
 }
+
+/// Every live face's stored normal equals the one computed from its corners,
+/// as a flagged operator leaves the mesh on return (`BMESH.md` §11.3).
+pub(crate) fn assert_face_normals_refreshed(mesh: &LoopMesh) {
+    let mut faces = mesh.mesh_faces();
+    while let Some(face) = faces.next(mesh) {
+        assert_eq!(
+            mesh.face_normal(face),
+            mesh.face_compute_normal(face),
+            "face {face:?} stored normal is not the refreshed one"
+        );
+    }
+}

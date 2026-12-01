@@ -131,6 +131,36 @@ impl LoopMesh {
         use_duplicate: bool,
         space: Option<[f32; 16]>,
     ) -> Vec<GeomKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.spin_body(
+                geom,
+                cent,
+                axis,
+                dvec,
+                angle,
+                steps,
+                use_merge,
+                use_normal_flip,
+                use_duplicate,
+                space,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spin_body(
+        &mut self,
+        geom: &[GeomKey],
+        cent: Vec3,
+        axis: Vec3,
+        dvec: Option<Vec3>,
+        angle: f32,
+        steps: i32,
+        use_merge: bool,
+        use_normal_flip: bool,
+        use_duplicate: bool,
+        space: Option<[f32; 16]>,
+    ) -> Vec<GeomKey> {
         // §7 / §4.4 — the returned `geom_last.out` slot is seeded with a verbatim
         // copy of the input `geom` *before* the per-step loop, and overwritten only
         // by an ordinary step. When the loop never runs — non-positive `steps` — or

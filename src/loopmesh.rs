@@ -684,6 +684,11 @@ pub struct LoopMesh {
     // step separates a chamfer face from its lengthwise shading neighbour. `None`
     // outside a hardening bevel; the op sets it before the build and takes it after.
     pub(crate) bevel_strip_long_edges: Option<Vec<EdgeKey>>,
+
+    // How many operator entries are running on this mesh. Only the outermost
+    // one may run the on-return normals refresh; see
+    // [`LoopMesh::run_operator_refreshing_normals`].
+    pub(crate) operator_depth: u32,
 }
 
 impl Default for LoopMesh {
@@ -721,6 +726,8 @@ impl LoopMesh {
 
             bevel_cap_faces: None,
             bevel_strip_long_edges: None,
+
+            operator_depth: 0,
         }
     }
 

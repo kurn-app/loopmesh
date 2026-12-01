@@ -92,6 +92,17 @@ impl LoopMesh {
         region_faces: &[FaceKey],
         params: SmoothLaplacianParams,
     ) {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.smooth_laplacian_body(verts, region_faces, params)
+        })
+    }
+
+    fn smooth_laplacian_body(
+        &mut self,
+        verts: &[VertexKey],
+        region_faces: &[FaceKey],
+        params: SmoothLaplacianParams,
+    ) {
         // §3.3 — no faces: nothing to assemble, immediate no-op.
         if self.face_count() == 0 {
             return;

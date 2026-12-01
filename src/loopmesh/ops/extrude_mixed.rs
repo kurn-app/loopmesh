@@ -175,6 +175,10 @@ impl LoopMesh {
     /// A call naming no edges and no verts runs the region pass alone, without
     /// building the routing tables; its result then has no wire edges.
     pub fn extrude_region_geom(&mut self, params: &ExtrudeRegionParams<'_>) -> ExtrudeMixedResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.extrude_region_geom_body(params))
+    }
+
+    fn extrude_region_geom_body(&mut self, params: &ExtrudeRegionParams<'_>) -> ExtrudeMixedResult {
         let out = if params.edges.is_empty() && params.verts.is_empty() {
             ExtrudeMixedResult::from_region(
                 self.extrude_region_impl(params, DeleteDecisionEdges::Named(&[])),
@@ -256,6 +260,17 @@ impl LoopMesh {
         edges: &[EdgeKey],
         verts: &[VertexKey],
     ) -> ExtrudeMixedResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_mixed_body(faces, edges, verts)
+        })
+    }
+
+    fn extrude_region_mixed_body(
+        &mut self,
+        faces: &[FaceKey],
+        edges: &[EdgeKey],
+        verts: &[VertexKey],
+    ) -> ExtrudeMixedResult {
         self.extrude_region_geom(&ExtrudeRegionParams {
             faces,
             edges,
@@ -287,6 +302,27 @@ impl LoopMesh {
     /// edge-only pass. An excluded edge naming an interior region edge is a
     /// silent no-op (§8.9).
     pub fn extrude_region_mixed_ex_exclude(
+        &mut self,
+        faces: &[FaceKey],
+        edges: &[EdgeKey],
+        verts: &[VertexKey],
+        edges_exclude: &[EdgeKey],
+        use_keep_orig: bool,
+        use_normal_flip: bool,
+    ) -> ExtrudeMixedResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.extrude_region_mixed_ex_exclude_body(
+                faces,
+                edges,
+                verts,
+                edges_exclude,
+                use_keep_orig,
+                use_normal_flip,
+            )
+        })
+    }
+
+    fn extrude_region_mixed_ex_exclude_body(
         &mut self,
         faces: &[FaceKey],
         edges: &[EdgeKey],

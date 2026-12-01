@@ -55,6 +55,14 @@ impl LoopMesh {
         faces: &[FaceKey],
         options: DissolveFacesOptions,
     ) -> DissolveFacesResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.dissolve_faces_body(faces, options))
+    }
+
+    fn dissolve_faces_body(
+        &mut self,
+        faces: &[FaceKey],
+        options: DissolveFacesOptions,
+    ) -> DissolveFacesResult {
         // §6.1 sub-phase 0 — snapshot which verts were *not* edge-pair
         // before any merge ran. The post-pass (sub-phase 1) collapses
         // exactly those of these verts whose status flipped to edge-pair

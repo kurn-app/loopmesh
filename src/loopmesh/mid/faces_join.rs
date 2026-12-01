@@ -53,8 +53,9 @@ impl LoopMesh {
     /// dissolve-family operator and `edge_rotate` are built on: it constructs
     /// the union, so every edge of the union's perimeter takes the union's loop
     /// as its radial **entry**, and the donor rules that read the entry as a
-    /// face-age channel depend on it. The union keeps `donor`'s handle and
-    /// per-face attributes (§9 seeds the union from the caller's first face).
+    /// face-age channel depend on it. The union keeps `donor`'s handle,
+    /// per-face attributes and stored normal (§9 seeds the union from the
+    /// caller's first face).
     pub fn faces_join_pair(
         &mut self,
         donor: FaceKey,
@@ -227,9 +228,15 @@ impl LoopMesh {
         let seed_face = faces[0];
         self.face_attribs
             .copy_into(union.as_usize(), seed_face.as_usize());
-        let seed_eflags = self.faces.get(seed_face).eflags;
-        self.faces.get_mut(union).eflags = seed_eflags;
-        self.face_normal_update(union);
+        // The stored normal is seeded too, not recomputed: on a non-flat region
+        // the union carries `faces[0]`'s normal, and refreshing it is the
+        // caller's call (`RADIAL_EDGE_STRUCTURE.md` §9, "The union's stored
+        // normal").
+        let seed = self.faces.get(seed_face);
+        let (seed_eflags, seed_normal) = (seed.eflags, seed.normal);
+        let union_face = self.faces.get_mut(union);
+        union_face.eflags = seed_eflags;
+        union_face.normal = seed_normal;
 
         let double = self.faces_join_find_coincident_face(union);
         // The per-loop transfer is skipped only where the pre-existing face is
@@ -1954,6 +1961,84 @@ mod tests {
             "both inputs cascade-died on the manifold interior edge"
         );
 
+        mesh.validate_topology();
+    }
+
+    /// Two triangles sharing the edge `p0–p1` on the y axis: `flat` lies in
+    /// z = 0, `folded` is hinged 30° out of that plane. Normals are current.
+    fn build_folded_tri_pair(mesh: &mut LoopMesh) -> [FaceKey; 2] {
+        let fold = 30.0f32.to_radians();
+        let p0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
+        let p1 = mesh.create_vertex(Vec3::new(0.0, 1.0, 0.0));
+        let flat_apex = mesh.create_vertex(Vec3::new(-1.0, 0.5, 0.0));
+        let folded_apex = mesh.create_vertex(Vec3::new(fold.cos(), 0.5, fold.sin()));
+        let shared = mesh.create_edge([p0, p1], EdgeCreateFlags::NONE);
+        let e_flat_a = mesh.create_edge([p1, flat_apex], EdgeCreateFlags::NONE);
+        let e_flat_b = mesh.create_edge([flat_apex, p0], EdgeCreateFlags::NONE);
+        let e_folded_a = mesh.create_edge([p0, folded_apex], EdgeCreateFlags::NONE);
+        let e_folded_b = mesh.create_edge([folded_apex, p1], EdgeCreateFlags::NONE);
+        let flat = mesh.face_create(
+            &[p0, p1, flat_apex],
+            &[shared, e_flat_a, e_flat_b],
+            FaceCreateFlags::NONE,
+        );
+        let folded = mesh.face_create(
+            &[p1, p0, folded_apex],
+            &[shared, e_folded_a, e_folded_b],
+            FaceCreateFlags::NONE,
+        );
+        mesh.calc_face_normals();
+        [flat, folded]
+    }
+
+    /// `RADIAL_EDGE_STRUCTURE.md` §9, "The union's stored normal": the union
+    /// copies `faces[0]`'s stored normal, whichever face is first and in either
+    /// delete mode, and never recomputes it, so on a non-flat region it is not
+    /// the union's geometric normal.
+    #[test]
+    fn faces_join_union_keeps_first_face_stored_normal() {
+        for delete in [FacesJoinDelete::Yes, FacesJoinDelete::No] {
+            for first_is_flat in [true, false] {
+                let mut mesh = LoopMesh::new();
+                let [flat, folded] = build_folded_tri_pair(&mut mesh);
+                let region = if first_is_flat {
+                    [flat, folded]
+                } else {
+                    [folded, flat]
+                };
+                let seed_normal = mesh.face_normal(region[0]);
+                let other_normal = mesh.face_normal(region[1]);
+                assert!(seed_normal.angle_between(other_normal) > 20f32.to_radians());
+
+                let union = mesh.faces_join_ex(&region, delete).expect("pair joins");
+                let stored = mesh.face_normal(union);
+                assert_eq!(
+                    stored, seed_normal,
+                    "{delete:?}, first_is_flat={first_is_flat}"
+                );
+
+                mesh.face_normal_update(union);
+                let computed = mesh.face_normal(union);
+                assert!(
+                    stored.angle_between(computed) > 10f32.to_radians(),
+                    "the fixture must be non-flat: stored {stored}, computed {computed}"
+                );
+                mesh.validate_topology();
+            }
+        }
+    }
+
+    /// The report-the-double form seeds the union's normal the same way.
+    #[test]
+    fn faces_join_report_double_union_keeps_first_face_stored_normal() {
+        let mut mesh = LoopMesh::new();
+        let [flat, folded] = build_folded_tri_pair(&mut mesh);
+        let seed_normal = mesh.face_normal(folded);
+        let outcome = mesh
+            .faces_join_report_double(&[folded, flat])
+            .expect("pair joins");
+        assert_eq!(outcome.double, None);
+        assert_eq!(mesh.face_normal(outcome.union), seed_normal);
         mesh.validate_topology();
     }
 }

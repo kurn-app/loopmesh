@@ -64,6 +64,14 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: &EdgenetFillParams,
     ) -> EdgenetFillResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.edgenet_fill_body(edges, params))
+    }
+
+    fn edgenet_fill_body(
+        &mut self,
+        edges: &[EdgeKey],
+        params: &EdgenetFillParams,
+    ) -> EdgenetFillResult {
         let mut result = EdgenetFillResult::default();
 
         // §3 + §4 — the shared minimal-cycle core: tag the net, cap every enclosed

@@ -310,6 +310,18 @@ impl LoopMesh {
         quad_method: QuadMethod,
         ngon_method: NgonMethod,
     ) {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.mesh_triangulate_body(faces, min_vertices, quad_method, ngon_method)
+        })
+    }
+
+    fn mesh_triangulate_body(
+        &mut self,
+        faces: &[FaceKey],
+        min_vertices: usize,
+        quad_method: QuadMethod,
+        ngon_method: NgonMethod,
+    ) {
         for &face in faces {
             if self.face_len(face) >= min_vertices {
                 self.face_triangulate(face, quad_method, ngon_method);

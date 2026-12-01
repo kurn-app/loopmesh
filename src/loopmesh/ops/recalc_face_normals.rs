@@ -27,6 +27,10 @@ impl LoopMesh {
     /// boundary, wire, and non-manifold edges stop it, so faces meeting at a
     /// non-manifold join are left in whatever relative orientation they had.
     pub fn recalc_face_normals(&mut self, faces: &[FaceKey], inside: bool) {
+        self.run_operator_refreshing_normals(|mesh| mesh.recalc_face_normals_body(faces, inside))
+    }
+
+    fn recalc_face_normals_body(&mut self, faces: &[FaceKey], inside: bool) {
         if faces.is_empty() {
             return;
         }

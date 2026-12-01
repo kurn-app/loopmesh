@@ -67,6 +67,14 @@ impl LoopMesh {
         geom: &[GeomKey],
         params: ContextualCreateParams,
     ) -> ContextualCreateResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.contextual_create_body(geom, params))
+    }
+
+    fn contextual_create_body(
+        &mut self,
+        geom: &[GeomKey],
+        params: ContextualCreateParams,
+    ) -> ContextualCreateResult {
         let mut result = ContextualCreateResult::default();
 
         // §3 — count and de-duplicate the selection into its three kinds. Every

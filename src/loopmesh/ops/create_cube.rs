@@ -115,6 +115,10 @@ impl LoopMesh {
     ///
     /// See `bmesh-guides/operators/CREATE_CUBE.md` for the full contract.
     pub fn create_cube(&mut self, size: f32, matrix: Mat4, calc_uvs: bool) -> Vec<VertexKey> {
+        self.run_operator_refreshing_normals(|mesh| mesh.create_cube_body(size, matrix, calc_uvs))
+    }
+
+    fn create_cube_body(&mut self, size: f32, matrix: Mat4, calc_uvs: bool) -> Vec<VertexKey> {
         // §7 — exactly `0` maps to the unit cube; every other size, positive or
         // negative, is used directly. A single conditional, not a place-then-fix.
         let half = if size == 0.0 { 0.5 } else { size / 2.0 };

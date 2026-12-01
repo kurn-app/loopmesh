@@ -82,6 +82,14 @@ impl LoopMesh {
         faces: &[FaceKey],
         params: InsetIndividualParams,
     ) -> InsetIndividualResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.inset_individual_body(faces, params))
+    }
+
+    fn inset_individual_body(
+        &mut self,
+        faces: &[FaceKey],
+        params: InsetIndividualParams,
+    ) -> InsetIndividualResult {
         if faces.is_empty() {
             return InsetIndividualResult::default();
         }

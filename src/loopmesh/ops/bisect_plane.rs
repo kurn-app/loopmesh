@@ -95,6 +95,10 @@ impl LoopMesh {
     /// cut and only tagged faces split, matching the BMOP `geom` slot (§1). In
     /// normal use this is the whole mesh.
     pub fn bisect_plane(&mut self, geom: &[GeomKey], params: BisectParams) -> BisectResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.bisect_plane_body(geom, params))
+    }
+
+    fn bisect_plane_body(&mut self, geom: &[GeomKey], params: BisectParams) -> BisectResult {
         let normal = params.plane_no;
         let plane_co = params.plane_co;
 

@@ -60,6 +60,14 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: &EdgeloopFillParams,
     ) -> EdgeloopFillResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.edgeloop_fill_body(edges, params))
+    }
+
+    fn edgeloop_fill_body(
+        &mut self,
+        edges: &[EdgeKey],
+        params: &EdgeloopFillParams,
+    ) -> EdgeloopFillResult {
         let mut result = EdgeloopFillResult::default();
 
         // §7 — fewer than three edges can bound no loop.

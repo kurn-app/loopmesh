@@ -67,6 +67,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/SCALE.md` for the full reduction and
     /// parity contract.
     pub fn scale(&mut self, verts: &[VertexKey], params: ScaleParams) {
+        self.run_operator_refreshing_normals(|mesh| mesh.scale_body(verts, params))
+    }
+
+    fn scale_body(&mut self, verts: &[VertexKey], params: ScaleParams) {
         // §2 — the bare diagonal: factors in the linear block, zero translation
         // column. `Mat4::from_scale` builds exactly `diag(vec.x, vec.y, vec.z)`
         // with an identity (zero-offset) translation, so the bare scale fixes the

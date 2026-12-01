@@ -45,6 +45,16 @@ impl LoopMesh {
         edges: &[EdgeKey],
         use_cap_endpoint: bool,
     ) -> OffsetEdgeLoopsResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.offset_edgeloops_body(edges, use_cap_endpoint)
+        })
+    }
+
+    fn offset_edgeloops_body(
+        &mut self,
+        edges: &[EdgeKey],
+        use_cap_endpoint: bool,
+    ) -> OffsetEdgeLoopsResult {
         let mut result = OffsetEdgeLoopsResult::default();
         if edges.is_empty() {
             return result;

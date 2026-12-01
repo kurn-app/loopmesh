@@ -227,6 +227,10 @@ impl LoopMesh {
     /// the provider returns no hull of any dimension (fewer than two distinct
     /// positions).
     pub fn convex_hull(&mut self, input: &[VertexKey]) -> ConvexHullResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.convex_hull_body(input))
+    }
+
+    fn convex_hull_body(&mut self, input: &[VertexKey]) -> ConvexHullResult {
         self.convex_hull_with_input(input, &[], &[], false)
     }
 
@@ -256,6 +260,17 @@ impl LoopMesh {
     /// pre-existing non-input neighbour inherits its customdata verbatim (the
     /// example-face seed, §6.1).
     pub fn convex_hull_with_faces(
+        &mut self,
+        verts: &[VertexKey],
+        input_faces: &[FaceKey],
+        use_existing_faces: bool,
+    ) -> ConvexHullResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.convex_hull_with_faces_body(verts, input_faces, use_existing_faces)
+        })
+    }
+
+    fn convex_hull_with_faces_body(
         &mut self,
         verts: &[VertexKey],
         input_faces: &[FaceKey],
@@ -291,6 +306,18 @@ impl LoopMesh {
     /// pre-existing non-input neighbour inherits its customdata verbatim (the
     /// example-face seed, §6.1).
     pub fn convex_hull_with_input(
+        &mut self,
+        verts: &[VertexKey],
+        input_edges: &[EdgeKey],
+        input_faces: &[FaceKey],
+        use_existing_faces: bool,
+    ) -> ConvexHullResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.convex_hull_with_input_body(verts, input_edges, input_faces, use_existing_faces)
+        })
+    }
+
+    fn convex_hull_with_input_body(
         &mut self,
         verts: &[VertexKey],
         input_edges: &[EdgeKey],
@@ -336,6 +363,25 @@ impl LoopMesh {
     /// points reach the same body monomorphised on the ZST [`Quickhull`] and pay
     /// nothing.
     pub fn convex_hull_with_provider(
+        &mut self,
+        verts: &[VertexKey],
+        input_edges: &[EdgeKey],
+        input_faces: &[FaceKey],
+        use_existing_faces: bool,
+        provider: &dyn ConvexHullProvider,
+    ) -> ConvexHullResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.convex_hull_with_provider_body(
+                verts,
+                input_edges,
+                input_faces,
+                use_existing_faces,
+                provider,
+            )
+        })
+    }
+
+    fn convex_hull_with_provider_body(
         &mut self,
         verts: &[VertexKey],
         input_edges: &[EdgeKey],

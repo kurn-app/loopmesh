@@ -296,6 +296,29 @@ impl LoopMesh {
             self.vert_normal_update(v);
         }
     }
+
+    /// Run an operator body that carries the normals-refresh flag
+    /// (`BMESH.md` §11.3): when this is the outermost operator on the mesh,
+    /// every stored face normal and then every vertex normal is recomputed
+    /// once the body returns. An operator entered from inside another
+    /// operator's body leaves the refresh to the outermost one, so stored
+    /// normals set inside a body (a join's copied normal, a split's) stay
+    /// visible to the rest of that body.
+    ///
+    /// Operators without the flag do not go through here, and neither do the
+    /// primitives (joins, splits, Euler operators).
+    pub(crate) fn run_operator_refreshing_normals<R>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.operator_depth += 1;
+        let result = body(self);
+        self.operator_depth -= 1;
+        if self.operator_depth == 0 {
+            self.mesh_normals_update();
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -774,5 +797,64 @@ mod tests {
         let face = create_face_from_verts(&mut mesh, &verts);
         let area = mesh.face_calc_area(face);
         assert_eq!(area, 2.0);
+    }
+
+    /// `BMESH.md` §11.3: an operator entered inside another leaves the
+    /// refresh to the outermost one, which recomputes every face and vertex
+    /// normal on return, touched or not.
+    #[test]
+    fn operator_refresh_runs_only_at_the_outermost_return() {
+        let mut mesh = LoopMesh::new();
+        mesh_add_cube(&mut mesh);
+        mesh.mesh_normals_update();
+        let face = mesh.face_keys()[0];
+        let vertex = mesh.vert_keys()[0];
+        let fresh_face = mesh.face_normal(face);
+        let fresh_vertex = mesh.vertex_normal(vertex);
+        let stale = Vec3::new(0.0, 0.6, 0.8);
+
+        mesh.run_operator_refreshing_normals(|mesh| {
+            mesh.run_operator_refreshing_normals(|mesh| {
+                mesh.faces.get_mut(face).normal = stale;
+                mesh.set_vertex_normal(vertex, stale);
+            });
+            assert_eq!(mesh.face_normal(face), stale, "nested return: no refresh");
+            assert_eq!(mesh.vertex_normal(vertex), stale);
+        });
+        assert_eq!(mesh.face_normal(face), fresh_face);
+        assert_eq!(mesh.vertex_normal(vertex), fresh_vertex);
+        assert_eq!(mesh.operator_depth, 0);
+    }
+
+    /// A flagged operator refreshes faces it never touched; an operator
+    /// without the flag (`create_vert`) and a primitive (`face_split`) leave
+    /// stored normals alone.
+    #[test]
+    fn flagged_operator_refreshes_untouched_faces_unflagged_does_not() {
+        let mut mesh = LoopMesh::new();
+        mesh_add_cube(&mut mesh);
+        mesh.mesh_normals_update();
+        let face = mesh.face_keys()[0];
+        let fresh = mesh.face_normal(face);
+        let stale = Vec3::new(0.0, 0.6, 0.8);
+
+        mesh.faces.get_mut(face).normal = stale;
+        mesh.create_vert(Vec3::new(5.0, 5.0, 5.0));
+        assert_eq!(mesh.face_normal(face), stale, "create_vert carries no flag");
+
+        let lone = mesh.create_vertex(Vec3::new(9.0, 0.0, 0.0));
+        mesh.translate(
+            &[lone],
+            TranslateParams {
+                offset: Vec3::X,
+                space: Mat4::ZERO,
+                use_shapekey: false,
+            },
+        );
+        assert_eq!(
+            mesh.face_normal(face),
+            fresh,
+            "translate refreshes every face"
+        );
     }
 }

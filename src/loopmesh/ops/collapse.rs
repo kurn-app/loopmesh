@@ -51,6 +51,10 @@ impl LoopMesh {
     /// blend runs and the surviving loops carry whatever the weld copies through
     /// unchanged; the topology outcome is identical either way.
     pub fn collapse(&mut self, edges: &[EdgeKey], uvs: bool) {
+        self.run_operator_refreshing_normals(|mesh| mesh.collapse_body(edges, uvs))
+    }
+
+    fn collapse_body(&mut self, edges: &[EdgeKey], uvs: bool) {
         // §7 — empty input marks nothing and floods nothing; a complete no-op.
         if edges.is_empty() {
             return;

@@ -90,6 +90,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/MIRROR.md` for the full algorithm and
     /// parity contract.
     pub fn mirror(&mut self, geom: &[GeomKey], params: MirrorParams) -> MirrorResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.mirror_body(geom, params))
+    }
+
+    fn mirror_body(&mut self, geom: &[GeomKey], params: MirrorParams) -> MirrorResult {
         // Step 1 (§6.1) — clone the selection's closure. The clone is coincident
         // with the source; `vert_map` relates each source vert to its clone.
         let dup = self.duplicate(geom, false);

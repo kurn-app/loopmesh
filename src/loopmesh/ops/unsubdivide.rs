@@ -45,6 +45,10 @@ impl LoopMesh {
     /// nothing, no later step can find anything, so the operator converges
     /// rather than corrupting the mesh.
     pub fn unsubdivide(&mut self, verts: &[VertexKey], iterations: i32) {
+        self.run_operator_refreshing_normals(|mesh| mesh.unsubdivide_body(verts, iterations))
+    }
+
+    fn unsubdivide_body(&mut self, verts: &[VertexKey], iterations: i32) {
         let iterations = iterations.max(1);
         for _ in 0..iterations {
             let removed = self.unsubdivide_step(verts);

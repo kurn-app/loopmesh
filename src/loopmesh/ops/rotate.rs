@@ -62,6 +62,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/ROTATE.md` for the full reduction and
     /// parity contract.
     pub fn rotate(&mut self, verts: &[VertexKey], params: RotateParams) {
+        self.run_operator_refreshing_normals(|mesh| mesh.rotate_body(verts, params))
+    }
+
+    fn rotate_body(&mut self, verts: &[VertexKey], params: RotateParams) {
         // §2 — pivot recentre: set the translation column to `cent - R·cent`
         // so the rotation fixes `cent` instead of the world origin. `matrix`
         // carries the rotation in its linear block with a zero translation

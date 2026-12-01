@@ -524,6 +524,10 @@ impl LoopMesh {
     ///
     /// See `bmesh-guides/operators/BEVEL.md`.
     pub fn bevel(&mut self, geom: &[GeomKey], options: BevelOptions) -> BevelResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.bevel_body(geom, options))
+    }
+
+    fn bevel_body(&mut self, geom: &[GeomKey], options: BevelOptions) -> BevelResult {
         let mode = options.face_strength_mode;
         let harden = options.harden_normals;
 

@@ -122,6 +122,16 @@ impl LoopMesh {
         geom: &[GeomKey],
         use_edge_flip_from_face: bool,
     ) -> DuplicateResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.duplicate_body(geom, use_edge_flip_from_face)
+        })
+    }
+
+    fn duplicate_body(
+        &mut self,
+        geom: &[GeomKey],
+        use_edge_flip_from_face: bool,
+    ) -> DuplicateResult {
         let mut result = DuplicateResult::default();
 
         // Selection membership, keyed by source slot, so the §6 classification

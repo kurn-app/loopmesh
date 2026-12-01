@@ -138,6 +138,14 @@ impl LoopMesh {
         edges: &[EdgeKey],
         params: &DissolveEdgesParams,
     ) -> DissolveEdgesResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.dissolve_edges_body(edges, params))
+    }
+
+    fn dissolve_edges_body(
+        &mut self,
+        edges: &[EdgeKey],
+        params: &DissolveEdgesParams,
+    ) -> DissolveEdgesResult {
         let mode = if !params.use_verts {
             UseVertsMode::Off
         } else if params.angle_threshold <= ANGLE_EPS {

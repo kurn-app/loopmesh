@@ -84,6 +84,10 @@ impl LoopMesh {
     /// pre-passes are exposed through [`Self::dissolve_verts_ex`]; this
     /// convenience entry point runs the default-parameter path with both off.
     pub fn dissolve_verts(&mut self, verts: &[VertexKey]) {
+        self.run_operator_refreshing_normals(|mesh| mesh.dissolve_verts_body(verts))
+    }
+
+    fn dissolve_verts_body(&mut self, verts: &[VertexKey]) {
         self.dissolve_verts_ex(verts, &DissolveVertsParams::default());
     }
 
@@ -109,6 +113,10 @@ impl LoopMesh {
     ///   across the whole input, then `use_boundary_tear` over the qualifying
     ///   subset (§5.3).
     pub fn dissolve_verts_ex(&mut self, verts: &[VertexKey], params: &DissolveVertsParams) {
+        self.run_operator_refreshing_normals(|mesh| mesh.dissolve_verts_ex_body(verts, params))
+    }
+
+    fn dissolve_verts_ex_body(&mut self, verts: &[VertexKey], params: &DissolveVertsParams) {
         // §8 empty-input fast path.
         if verts.is_empty() {
             return;

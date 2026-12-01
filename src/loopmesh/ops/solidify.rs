@@ -46,6 +46,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/SOLIDIFY.md` for the full algorithm
     /// and parity contract.
     pub fn solidify(&mut self, faces: &[FaceKey], thickness: f32) -> ExtrudeResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.solidify_body(faces, thickness))
+    }
+
+    fn solidify_body(&mut self, faces: &[FaceKey], thickness: f32) -> ExtrudeResult {
         if faces.is_empty() {
             return ExtrudeResult {
                 vert_map: Vec::new(),

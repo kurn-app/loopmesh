@@ -36,6 +36,17 @@ impl LoopMesh {
         faces_exclude: &[FaceKey],
         check_degenerate: bool,
     ) {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_verts_body(verts, faces_exclude, check_degenerate)
+        })
+    }
+
+    fn connect_verts_body(
+        &mut self,
+        verts: &[VertexKey],
+        faces_exclude: &[FaceKey],
+        check_degenerate: bool,
+    ) {
         self.connect_verts_out(verts, faces_exclude, check_degenerate);
     }
 
@@ -44,6 +55,17 @@ impl LoopMesh {
     /// every pre-existing edge whose two endpoints are both tagged. The
     /// buffer is a set; enumeration order is not observable for parity (§7).
     pub fn connect_verts_out(
+        &mut self,
+        verts: &[VertexKey],
+        faces_exclude: &[FaceKey],
+        check_degenerate: bool,
+    ) -> Vec<EdgeKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_verts_out_body(verts, faces_exclude, check_degenerate)
+        })
+    }
+
+    fn connect_verts_out_body(
         &mut self,
         verts: &[VertexKey],
         faces_exclude: &[FaceKey],

@@ -34,6 +34,10 @@ impl LoopMesh {
     /// See [`Self::split_edges_out`] for the full contract; this convenience
     /// entry point discards the `edges.out` seam buffer.
     pub fn split_edges(&mut self, edges: &[EdgeKey], verts: &[VertexKey], use_verts: bool) {
+        self.run_operator_refreshing_normals(|mesh| mesh.split_edges_body(edges, verts, use_verts))
+    }
+
+    fn split_edges_body(&mut self, edges: &[EdgeKey], verts: &[VertexKey], use_verts: bool) {
         let _ = self.split_edges_out(edges, verts, use_verts);
     }
 
@@ -62,6 +66,17 @@ impl LoopMesh {
     /// contributes `k` entries; a boundary/wire selected edge contributes only
     /// itself. Order is not part of the contract.
     pub fn split_edges_out(
+        &mut self,
+        edges: &[EdgeKey],
+        verts: &[VertexKey],
+        use_verts: bool,
+    ) -> Vec<EdgeKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.split_edges_out_body(edges, verts, use_verts)
+        })
+    }
+
+    fn split_edges_out_body(
         &mut self,
         edges: &[EdgeKey],
         verts: &[VertexKey],

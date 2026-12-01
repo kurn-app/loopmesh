@@ -50,6 +50,12 @@ impl LoopMesh {
     /// Like the other automatic family members the caller names only faces; the
     /// operator chooses every cut and never creates or destroys a vertex.
     pub fn connect_verts_nonplanar(&mut self, faces: &[FaceKey], angle_limit: f32) {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_verts_nonplanar_body(faces, angle_limit)
+        })
+    }
+
+    fn connect_verts_nonplanar_body(&mut self, faces: &[FaceKey], angle_limit: f32) {
         self.connect_verts_nonplanar_out(faces, angle_limit);
     }
 
@@ -62,6 +68,16 @@ impl LoopMesh {
     /// [`Self::connect_verts_nonplanar_capture`], kept as a stable contract;
     /// call the capturing form when `faces.out` is also wanted.
     pub fn connect_verts_nonplanar_out(
+        &mut self,
+        faces: &[FaceKey],
+        angle_limit: f32,
+    ) -> Vec<EdgeKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_verts_nonplanar_out_body(faces, angle_limit)
+        })
+    }
+
+    fn connect_verts_nonplanar_out_body(
         &mut self,
         faces: &[FaceKey],
         angle_limit: f32,
@@ -81,6 +97,16 @@ impl LoopMesh {
     ///
     /// Both are sets; enumeration order is not observable for parity (§1, §6).
     pub fn connect_verts_nonplanar_capture(
+        &mut self,
+        faces: &[FaceKey],
+        angle_limit: f32,
+    ) -> ConnectVertsNonplanarOut {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.connect_verts_nonplanar_capture_body(faces, angle_limit)
+        })
+    }
+
+    fn connect_verts_nonplanar_capture_body(
         &mut self,
         faces: &[FaceKey],
         angle_limit: f32,

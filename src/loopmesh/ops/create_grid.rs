@@ -49,6 +49,19 @@ impl LoopMesh {
         matrix: Mat4,
         calc_uvs: bool,
     ) -> Vec<VertexKey> {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.create_grid_body(x_segments, y_segments, size, matrix, calc_uvs)
+        })
+    }
+
+    fn create_grid_body(
+        &mut self,
+        x_segments: i32,
+        y_segments: i32,
+        size: f32,
+        matrix: Mat4,
+        calc_uvs: bool,
+    ) -> Vec<VertexKey> {
         // §7 — clamp each segment count up to a minimum of 1.
         let nx = x_segments.max(1) as usize;
         let ny = y_segments.max(1) as usize;

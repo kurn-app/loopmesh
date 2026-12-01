@@ -62,6 +62,10 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/SPLIT.md` for the full composition and
     /// parity contract.
     pub fn split(&mut self, geom: &[GeomKey], use_only_faces: bool) -> SplitResult {
+        self.run_operator_refreshing_normals(|mesh| mesh.split_body(geom, use_only_faces))
+    }
+
+    fn split_body(&mut self, geom: &[GeomKey], use_only_faces: bool) -> SplitResult {
         // The non-face parts of the input `geom`, captured before the clone runs
         // so they name the *originals*. SPLIT.md §3.3: split forwards the entire
         // input `geom` (faces *and* its directly-named loose verts / wire edges)
@@ -199,6 +203,17 @@ impl LoopMesh {
     /// See `bmesh-guides/operators/SPLIT.md` §8 for the cross-mesh
     /// composition and its per-mesh element-count deltas (§8.4).
     pub fn split_into(
+        &mut self,
+        geom: &[GeomKey],
+        use_only_faces: bool,
+        dest: &mut LoopMesh,
+    ) -> SplitResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.split_into_body(geom, use_only_faces, dest)
+        })
+    }
+
+    fn split_into_body(
         &mut self,
         geom: &[GeomKey],
         use_only_faces: bool,

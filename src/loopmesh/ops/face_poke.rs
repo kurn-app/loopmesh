@@ -62,6 +62,18 @@ impl LoopMesh {
         offset: f32,
         use_relative_offset: bool,
     ) -> PokeResult {
+        self.run_operator_refreshing_normals(|mesh| {
+            mesh.poke_body(faces, center_mode, offset, use_relative_offset)
+        })
+    }
+
+    fn poke_body(
+        &mut self,
+        faces: &[FaceKey],
+        center_mode: CenterMode,
+        offset: f32,
+        use_relative_offset: bool,
+    ) -> PokeResult {
         let mut result = PokeResult::default();
         for &face in faces {
             let v_center = self.face_poke_into(
