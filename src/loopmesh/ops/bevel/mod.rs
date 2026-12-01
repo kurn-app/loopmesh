@@ -22,6 +22,7 @@ mod custom_profile;
 mod cutoff;
 mod donor;
 mod edge;
+mod edge_clamp;
 mod edge_flags;
 mod geometry;
 mod harden;
@@ -295,10 +296,25 @@ pub struct BevelOptions<'a> {
     pub offset_type: BevelOffsetType,
     pub segments: u32,
     pub affect: BevelAffect,
-    /// When set, the effective offset is reduced just far enough that no ring
-    /// vert ever slides past a collision point on its edge, so the result never
-    /// self-overlaps (BEVEL.md §4.4). A global, uniform pre-pass on the resolved
-    /// slide distances; it changes no topology, only the slide magnitudes.
+    /// When set, the effective offset is reduced just far enough that the bevel does
+    /// not collide with itself. Both modes compute one global limit off the pristine
+    /// mesh and, when it is below `offset`, scale every resolved offset by
+    /// `limit / offset`; neither changes topology, only placement magnitudes.
+    ///
+    /// - **Vertex mode** (BEVEL.md §4.4): the limit is the smallest offset at which
+    ///   a ring vert reaches a collision point on its edge — its far end, or the
+    ///   ring vert sliding toward it from a beveled far end.
+    /// - **Edge mode** (BEVEL.md §7.10): every face-bearing spoke of every endpoint
+    ///   of a beveled edge is visited in one face, which limits where two offset
+    ///   lines would meet across the spoke or where a beveled edge's boundvert
+    ///   would slide off an unbeveled neighbour. The per-edge offsets the visits read
+    ///   follow `offset_type` and the edge weights. Under `Percent` / `Absolute` a
+    ///   visit instead limits at `50` / half the spoke's length, only where both of
+    ///   the spoke's face neighbours are beveled. The clamped bevel is the unclamped
+    ///   one at `offset = limit`; the junction width reconciliation runs afterwards
+    ///   and may exceed the limit.
+    ///
+    /// With the flag off neither pass runs.
     pub clamp_overlap: bool,
     /// Material slot **overridden** on every face the bevel creates (BEVEL.md §6.6).
     /// A leaf, per-face parameter that changes no topology and no placement.
@@ -495,8 +511,8 @@ impl LoopMesh {
     /// any `segments` (§8). Both modes measure `offset` per `offset_type`: vertex mode as
     /// §4.3 states, edge mode per beveled edge and side as §7.9 states. Under
     /// `use_weights` each beveled element's offset is scaled by its bevel weight
-    /// (§8.7): `vert_weights` in vertex mode, `edge_weights` in edge mode. In edge mode
-    /// `clamp_overlap` is not yet read.
+    /// (§8.7): `vert_weights` in vertex mode, `edge_weights` in edge mode.
+    /// `clamp_overlap` limits the offset in either mode (§4.4, §7.10).
     ///
     /// A non-positive `offset`, or a beveled vertex with fewer than two incident
     /// edges, is a no-op for that vertex (BEVEL.md §2.1).
@@ -574,6 +590,23 @@ impl LoopMesh {
     fn bevel_dispatch(&mut self, geom: &[GeomKey], options: &BevelOptions) -> BevelResult {
         let result = BevelResult::default();
 
+        if options.offset <= 0.0 {
+            return result;
+        }
+
+        // §7.10: the edge-mode clamp is one global limit read off the pristine mesh, and every
+        // edge-end offset is linear in `offset`, so the clamped bevel is the bevel built at the
+        // limit.
+        let clamped_options;
+        let options = if options.affect == BevelAffect::Edges && options.clamp_overlap {
+            clamped_options = BevelOptions {
+                offset: self.edge_overlap_limit(geom, options),
+                ..*options
+            };
+            &clamped_options
+        } else {
+            options
+        };
         if options.offset <= 0.0 {
             return result;
         }

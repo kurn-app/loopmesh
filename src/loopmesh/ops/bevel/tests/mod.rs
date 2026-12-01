@@ -13,6 +13,7 @@ mod custom_profile;
 mod cutoff;
 mod donors;
 mod edge_basic;
+mod edge_clamp;
 mod edge_customdata;
 mod edge_decline;
 mod edge_offset_type;

@@ -129,24 +129,44 @@ impl LoopMesh {
             let wire_spokes = self.snapshot_wire_spokes(&endpoints);
 
             let mut rings = BevelRings::for_spokes(&wire_spokes);
+            // §7.5 placement-before-surgery, across the whole set: two isolated edges can
+            // share a leg (or a face), and an edge placed after another's re-stitch would
+            // measure that leg already cut short at the first edge's strip vert.
+            let mut substitutions: Vec<FaceSubstitution> = Vec::new();
+            let mut terminal_fills: Vec<TerminalFill> = Vec::new();
+            let mut placements: Vec<(SingleEdgePlacement, FaceTemplate)> = Vec::new();
             for ((&edge, &strip_template), &fan_templates) in beveled
                 .iter()
                 .zip(&strip_templates)
                 .zip(&terminal_templates)
             {
-                self.bevel_single_edge(
+                if let Some(placement) = self.place_single_edge(
                     edge,
                     measure,
                     options.profile,
                     options.profile_type.custom().is_some(),
-                    material,
-                    &templates,
-                    strip_template,
                     fan_templates,
+                    &mut substitutions,
+                    &mut terminal_fills,
                     &mut rings,
                     &mut result,
-                );
+                ) {
+                    placements.push((placement, strip_template));
+                }
             }
+            let placed: Vec<EdgeKey> = placements
+                .iter()
+                .map(|(placement, _)| placement.edge)
+                .collect();
+            self.build_single_edges(
+                &placed,
+                &placements,
+                &substitutions,
+                &terminal_fills,
+                material,
+                &templates,
+                &mut result,
+            );
 
             self.reattach_wire_spokes(&wire_spokes, &rings);
             for &endpoint in &endpoints {
@@ -262,11 +282,11 @@ impl LoopMesh {
         }
     }
 
-    /// Bevel one isolated manifold edge (BEVEL.md §7). Places the four strip verts —
-    /// and, at a valence-≥4 terminal, that endpoint's on-edge leg verts — against the
-    /// pristine local geometry (§7.5 placement-before-surgery), then re-stitches every
-    /// incident face, builds the strip quad, and fills each valence-≥4 endpoint (§7.5 /
-    /// §8.3.0.2).
+    /// Bevel one isolated manifold edge (BEVEL.md §7): [`place_single_edge`] then
+    /// [`build_single_edges`] for that edge alone.
+    ///
+    /// [`place_single_edge`]: Self::place_single_edge
+    /// [`build_single_edges`]: Self::build_single_edges
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bevel_single_edge(
         &mut self,
@@ -281,7 +301,51 @@ impl LoopMesh {
         rings: &mut BevelRings,
         result: &mut BevelResult,
     ) {
-        let representative = templates.resolve(strip_template);
+        let mut substitutions: Vec<FaceSubstitution> = Vec::new();
+        let mut terminal_fills: Vec<TerminalFill> = Vec::new();
+        let Some(placement) = self.place_single_edge(
+            edge,
+            measure,
+            profile,
+            custom,
+            fan_templates,
+            &mut substitutions,
+            &mut terminal_fills,
+            rings,
+            result,
+        ) else {
+            return;
+        };
+        self.build_single_edges(
+            &[edge],
+            &[(placement, strip_template)],
+            &substitutions,
+            &terminal_fills,
+            material,
+            templates,
+            result,
+        );
+    }
+
+    /// Place one isolated manifold edge's two terminal closes against the pristine mesh
+    /// (BEVEL.md §7.5 placement-before-surgery): the four strip verts and, at a valence-≥4
+    /// terminal, that endpoint's on-edge leg verts, with every face's corner substitution
+    /// and endpoint fill recorded for [`build_single_edges`](Self::build_single_edges).
+    /// Mints nothing and returns `None` for a non-manifold edge or one whose endpoint has no
+    /// close.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_single_edge(
+        &mut self,
+        edge: EdgeKey,
+        measure: EdgeMeasure,
+        profile: f32,
+        custom: bool,
+        fan_templates: [FaceTemplate; 2],
+        substitutions: &mut Vec<FaceSubstitution>,
+        terminal_fills: &mut Vec<TerminalFill>,
+        rings: &mut BevelRings,
+        result: &mut BevelResult,
+    ) -> Option<SingleEdgePlacement> {
         let [a, b] = self.edge_vert_keys(edge);
 
         // §7.1: the two radial faces of the manifold edge. A non-manifold edge
@@ -292,7 +356,7 @@ impl LoopMesh {
             .map(|&l| self.loop_face(l))
             .collect();
         if radial_faces.len() != 2 {
-            return;
+            return None;
         }
         let face_left = radial_faces[0];
         let face_right = radial_faces[1];
@@ -300,16 +364,13 @@ impl LoopMesh {
         // §7.5: both endpoints must *have* a terminal close — two flanking legs for the
         // strip verts to meet against (valence ≥ 3). A zero-length `E` is *not* declined
         // (§7.5.4): it bevels like any other edge, its boundverts collapsing onto the
-        // shared endpoint in the leg meet. Decided before the first mint: the close is
-        // placement-before-surgery, so bailing after one endpoint were placed would strand
-        // its verts.
-        // Both endpoints are probed here, ahead of the first mint: `close_terminal_endpoint`
-        // is placement-before-surgery, so declining `b` after `a` had been closed would
-        // strand `a`'s verts on a mesh that is otherwise left pristine. The probe is exactly
-        // the close's own precondition (the planner is pure, and the close reads its faces
-        // off `E`'s radial pair).
+        // shared endpoint in the leg meet. Both endpoints are probed ahead of the first
+        // mint: the close is placement-before-surgery, so declining `b` after `a` had been
+        // closed would strand `a`'s verts on a mesh that is otherwise left pristine. The
+        // probe is exactly the close's own precondition (the planner is pure, and the close
+        // reads its faces off `E`'s radial pair).
         if !self.terminal_close_admits(a, edge) || !self.terminal_close_admits(b, edge) {
-            return;
+            return None;
         }
 
         // §7.4 / §7.5: what each incident face's endpoint corner becomes. fL / fR swap
@@ -317,45 +378,51 @@ impl LoopMesh {
         // corner as the run of the near-corner verts of its two legs, laid down in the
         // face's winding order (which is what lets the leg re-point read its landing vert
         // straight off it). At valence ≥ 4 the close also mints an on-edge vert per
-        // non-flanking leg and records the endpoint fill built below.
-        let mut substitutions: Vec<FaceSubstitution> = Vec::new();
-        let mut terminal_fills: Vec<TerminalFill> = Vec::new();
-        let endpoints = [a, b];
-        let Some(ends_a) = self.close_terminal_endpoint(
-            a,
+        // non-flanking leg and records the endpoint fill.
+        let mut close = |this: &mut Self, endpoint: VertexKey, fan_template: FaceTemplate| {
+            this.close_terminal_endpoint(
+                endpoint,
+                edge,
+                face_left,
+                face_right,
+                measure,
+                profile,
+                custom,
+                &[],
+                fan_template,
+                substitutions,
+                terminal_fills,
+                rings,
+                result,
+            )
+        };
+        let ends_a = close(self, a, fan_templates[0])?;
+        let ends_b = close(self, b, fan_templates[1])?;
+        Some(SingleEdgePlacement {
             edge,
             face_left,
             face_right,
-            measure,
-            profile,
-            custom,
-            &[],
-            fan_templates[0],
-            &mut substitutions,
-            &mut terminal_fills,
-            rings,
-            result,
-        ) else {
-            return;
-        };
-        let Some(ends_b) = self.close_terminal_endpoint(
-            b,
-            edge,
-            face_left,
-            face_right,
-            measure,
-            profile,
-            custom,
-            &[],
-            fan_templates[1],
-            &mut substitutions,
-            &mut terminal_fills,
-            rings,
-            result,
-        ) else {
-            return;
-        };
+            ends: [ends_a, ends_b],
+        })
+    }
 
+    /// Build the isolated edges `placed` from their [`place_single_edge`] records (BEVEL.md
+    /// §7): one re-stitch of every face incident to their endpoints, then each edge's strip
+    /// quad, the endpoint fills, and the attribute passes. One re-stitch for the whole set
+    /// lets a face carrying corners of two edges take both substitutions at once.
+    ///
+    /// [`place_single_edge`]: Self::place_single_edge
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_single_edges(
+        &mut self,
+        placed: &[EdgeKey],
+        placements: &[(SingleEdgePlacement, FaceTemplate)],
+        substitutions: &[FaceSubstitution],
+        terminal_fills: &[TerminalFill],
+        material: i32,
+        templates: &TemplateBank,
+        result: &mut BevelResult,
+    ) {
         // §7.7.3 / §6.7.1.1(a′): the third face's absorbed corner is its corner run — a
         // single cross edge here — taking the whole per-edge block of that face's
         // winding-outgoing leg, with the seam / sharp bits overridden by the AND of the
@@ -363,23 +430,87 @@ impl LoopMesh {
         // laid the run down (below). The two endpoints' donor legs sit on *opposite*
         // sides of `E` (§7.7.4), and reading each face's own winding is what delivers
         // that without a side-of-`E` special case.
-        let corner_runs = self.snapshot_corner_runs(&substitutions);
+        let corner_runs = self.snapshot_corner_runs(substitutions);
 
-        // §7.1 item 4 / §7.4: re-stitch every face incident to a or b. fL/fR swap
+        // §7.1 item 4 / §7.4: re-stitch every face incident to an endpoint. fL/fR swap
         // their endpoint corners 1-for-1 (a→aL/aR, b→bL/bR), staying the same
         // size and adopting the strip's near long edge as their new `E` side. Each
         // third face replaces its single endpoint corner with the endpoint's two
-        // strip verts (1-for-2), growing by one side. The four unbeveled legs are
+        // strip verts (1-for-2), growing by one side. The unbeveled legs are
         // re-pointed in place first, so each keeps its per-edge attributes (§6.5
         // item 1).
-        let mut incident_faces: Vec<FaceKey> = self.vert_face_keys(a);
-        for face in self.vert_face_keys(b) {
-            if !incident_faces.contains(&face) {
-                incident_faces.push(face);
+        let mut endpoints: Vec<VertexKey> = Vec::with_capacity(placed.len() * 2);
+        let mut incident_faces: Vec<FaceKey> = Vec::new();
+        for &edge in placed {
+            for endpoint in self.edge_vert_keys(edge) {
+                endpoints.push(endpoint);
+                for face in self.vert_face_keys(endpoint) {
+                    if !incident_faces.contains(&face) {
+                        incident_faces.push(face);
+                    }
+                }
             }
         }
         let (rebuilt, donors) =
-            self.restitch_consumed_endpoints(&incident_faces, &endpoints, &[edge], &substitutions);
+            self.restitch_consumed_endpoints(&incident_faces, &endpoints, placed, substitutions);
+
+        for (placement, strip_template) in placements {
+            self.build_single_edge_strip(
+                placement,
+                material,
+                templates.resolve(*strip_template),
+                &donors,
+                result,
+            );
+        }
+
+        // §7.5 / §8.3.0.2: the endpoint fill of a valence-≥4 terminal — the one face that
+        // closes the gap the on-edge leg verts opened across the surviving legs. Built
+        // after the strips and the re-stitched leg faces, so each triangle can wind against
+        // an already-built neighbour on a shared edge. A valence-3 terminal records no
+        // fill: its surviving third face absorbed the corner instead (§7.4).
+        for fill in terminal_fills {
+            self.build_terminal_fill(fill, material, templates, result);
+        }
+
+        // §7.7.3 / §6.7.1.1(a′) mechanism (1)'s corner-run half, UNCONDITIONAL: the
+        // third face's absorbed cross edge takes that face's winding-outgoing leg's
+        // block, its flag bits then re-derived as the AND of both of that terminal's
+        // legs. Run after the re-stitch, when the run's verts are consecutive on the
+        // rebuilt face's boundary and so the cross edge exists.
+        self.apply_corner_run_attributes(&corner_runs);
+
+        // §5.2.1 fact (c) / §5.2.3: the re-stitched originals blend every corner from
+        // themselves, pre-bevel, and are the **last** faces to write per-vertex data —
+        // so this runs after the strip builds above, not inside the re-stitch. For a
+        // strip vert this is the rule that matters: it sits on one of the endpoint's
+        // *legs* — never on the beveled edge — and that leg is a boundary edge of the
+        // very faces rebuilt around it, so the on-edge short-circuit gives
+        // `(1 − t)·cd(v) + t·cd(far end of the leg)`. The beveled edge's own far
+        // endpoint appears in no strip vert's blend.
+        self.blend_restitched_originals(&rebuilt, &donors);
+
+        // §7.1 item 5 / §6.3: every endpoint is now loose, but the free is the caller's
+        // (§8.3.0.4 phase E) — it may not begin until the wire post-pass has run for
+        // **every** beveled vertex of the whole call.
+    }
+
+    /// One isolated edge's strip quad over its four rung ends (BEVEL.md §7.1 item 2), with
+    /// its per-face block, its long edges' per-edge blocks and its own loops' blend.
+    fn build_single_edge_strip(
+        &mut self,
+        placement: &SingleEdgePlacement,
+        material: i32,
+        representative: FaceTemplateRef<'_>,
+        donors: &DonorBank,
+        result: &mut BevelResult,
+    ) {
+        let SingleEdgePlacement {
+            edge,
+            face_left,
+            face_right,
+            ends: [ends_a, ends_b],
+        } = *placement;
 
         // §7.1 item 2 / §7.8.3: build the strip quad over the four rung ends, paired
         // by **side label** — a rail joins opposite labels, `P(a)—N(b)` and
@@ -414,15 +545,6 @@ impl LoopMesh {
         result.faces.push(strip.face);
         result.edges.extend(strip.edges);
 
-        // §7.5 / §8.3.0.2: the endpoint fill of a valence-≥4 terminal — the one face that
-        // closes the gap the on-edge leg verts opened across the surviving legs. Built
-        // after the strip and the re-stitched leg faces, so each triangle can wind against
-        // an already-built neighbour on a shared edge. A valence-3 terminal records no
-        // fill: its surviving third face absorbed the corner instead (§7.4).
-        for fill in &terminal_fills {
-            self.build_terminal_fill(fill, material, templates, result);
-        }
-
         // §7.7.2 / §6.7.1 mechanism (1), UNCONDITIONAL — not gated by `mark_seam` /
         // `mark_sharp`, which are inert for an isolated edge (§6.7.3). `E`'s whole
         // per-edge block rides **both** outer long edges of its strip (aL–bL flanking
@@ -431,7 +553,7 @@ impl LoopMesh {
         // exactly as a re-pointed survivor keeps its own — crease, bevel weight, custom
         // layers, seam and sharp alike. The two end chords run *across* the strip,
         // descend from no original edge, and stay at the layer default. `E` is still
-        // alive here; it dies with its endpoints below.
+        // alive here; it dies with its endpoints.
         for (near_a, near_b) in [
             (ends_a.prev_side, ends_b.next_side),
             (ends_a.next_side, ends_b.prev_side),
@@ -442,19 +564,12 @@ impl LoopMesh {
             }
         }
 
-        // §7.7.3 / §6.7.1.1(a′) mechanism (1)'s corner-run half, UNCONDITIONAL: the
-        // third face's absorbed cross edge takes that face's winding-outgoing leg's
-        // block, its flag bits then re-derived as the AND of both of that terminal's
-        // legs. Run after the re-stitch, when the run's verts are consecutive on the
-        // rebuilt face's boundary and so the cross edge exists.
-        self.apply_corner_run_attributes(&corner_runs);
-
         // §5.2.5 / §5.2.1.1 third bullet: the strip quad owns its four loops. Its
         // per-face block took only the near flank (above), but its per-loop blend is per
         // corner, ordered near/near/far/far (§6.6.2): the two strip verts on `face_left`'s
         // side blend that flank's pre-bevel corner loops, the two on `face_right`'s side the
         // other's — each collapsing to the leg-linear form by the same §10.1.3 short-circuit
-        // as the re-stitch below. `face_left` is `E`'s stored-first radial face, so it is the
+        // as the re-stitch. `face_left` is `E`'s stored-first radial face, so it is the
         // near flank the block already inherited.
         self.blend_strip_quad_loops(
             strip.face,
@@ -462,22 +577,8 @@ impl LoopMesh {
             face_right,
             [ends_a.on_face(face_left), ends_b.on_face(face_left)],
             [ends_a.on_face(face_right), ends_b.on_face(face_right)],
-            &donors,
+            donors,
         );
-
-        // §5.2.1 fact (c) / §5.2.3: the re-stitched originals blend every corner from
-        // themselves, pre-bevel, and are the **last** faces to write per-vertex data —
-        // so this runs after the strip build above, not inside the re-stitch. For a
-        // strip vert this is the rule that matters: it sits on one of the endpoint's
-        // *legs* — never on the beveled edge — and that leg is a boundary edge of the
-        // very faces rebuilt around it, so the on-edge short-circuit gives
-        // `(1 − t)·cd(v) + t·cd(far end of the leg)`. The beveled edge's own far
-        // endpoint appears in no strip vert's blend.
-        self.blend_restitched_originals(&rebuilt, &donors);
-
-        // §7.1 item 5 / §6.3: both endpoints are now loose, but the free is the caller's
-        // (§8.3.0.4 phase E) — it may not begin until the wire post-pass has run for
-        // **every** beveled vertex of the whole call, not just this edge's two.
     }
 
     /// Mint one new bevel vertex **from the beveled corner it belongs to**
@@ -531,4 +632,14 @@ impl LoopMesh {
         self.iter_disk_edges(vertex)
             .all(|edge| self.edge_radial_iter(edge).next().is_none())
     }
+}
+
+/// One isolated edge's terminal closes, placed against the pristine mesh by
+/// [`LoopMesh::place_single_edge`]: its two radial faces and the rung ends at each endpoint.
+#[derive(Clone, Copy)]
+pub(super) struct SingleEdgePlacement {
+    edge: EdgeKey,
+    face_left: FaceKey,
+    face_right: FaceKey,
+    ends: [RungEnds; 2],
 }
