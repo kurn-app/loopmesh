@@ -166,13 +166,10 @@ impl LoopMesh {
         // the closing face that joins the last rung back to the first; its `cur`
         // rung index stays `n` (UV column 0) while the vertex wraps to slot 0.
         //
-        // §7 — a `segments = 1` wall quad is `(b_0, t_0, t_0, b_0)`; consecutive
-        // dedup leaves `(b_0, t_0, b_0)`. Its wrap-around `b_0 == b_0` is the
-        // ring's self-loop closure: kept for an **open** (uncapped) ring, whose
-        // boundary *is* that ring edge, and stripped to a doubled-edge 2-gon for a
-        // **capped** ring, whose closure is carried by the cap. That is why the
-        // minimum wall corner count depends on `cap_ends`.
-        let wall_min_corners = if cap_ends { 2 } else { 3 };
+        // §7 — a `segments = 1` wall quad is `(b_0, t_0, t_0, b_0)`, which
+        // collapses to the 2-gon `(b_0, t_0)` capped or not. BMesh keeps a
+        // self-loop ring edge on an uncapped wall; an edge cannot join a vertex
+        // to itself, so loopmesh deliberately does not (`parity#D10`).
         let mut side_faces: Vec<(FaceKey, usize, usize)> = Vec::with_capacity(segment_count);
         for seg in 1..=segment_count {
             let prev = seg - 1;
@@ -183,7 +180,7 @@ impl LoopMesh {
                 top[cur % segment_count],
                 bottom[cur % segment_count],
             ];
-            if let Some(face) = self.cone_face_create(&corners, wall_min_corners) {
+            if let Some(face) = self.cone_face_create(&corners) {
                 side_faces.push((face, prev, cur));
             }
         }
@@ -197,16 +194,16 @@ impl LoopMesh {
                 if let Some(centre) = centre_bottom {
                     // §3 bottom fan triangle: (centre, b_{a-1}, b_a) — faces -z.
                     // §7 — over a single-vertex ring this pinches to the doubled-
-                    // spoke 2-gon (centre, b_0); `min_corners = 2` admits it.
+                    // spoke 2-gon (centre, b_0).
                     for seg in 1..=segment_count {
                         let corners = [centre, bottom[seg - 1], bottom[seg % segment_count]];
-                        if let Some(face) = self.cone_face_create(&corners, 2) {
+                        if let Some(face) = self.cone_face_create(&corners) {
                             bottom_cap_faces.push(face);
                         }
                     }
                 } else {
                     // §3 bottom n-gon — the ring in order faces -z.
-                    if let Some(face) = self.cone_face_create(&bottom, 3) {
+                    if let Some(face) = self.cone_face_create(&bottom) {
                         bottom_cap_faces.push(face);
                     }
                 }
@@ -217,14 +214,14 @@ impl LoopMesh {
                     // §7 — pinches to the doubled-spoke 2-gon over a 1-vertex ring.
                     for seg in 1..=segment_count {
                         let corners = [centre, top[seg % segment_count], top[seg - 1]];
-                        if let Some(face) = self.cone_face_create(&corners, 2) {
+                        if let Some(face) = self.cone_face_create(&corners) {
                             top_cap_faces.push(face);
                         }
                     }
                 } else {
                     // §3 top n-gon — the ring reversed faces +z.
                     let reversed: Vec<VertexKey> = top.iter().rev().copied().collect();
-                    if let Some(face) = self.cone_face_create(&reversed, 3) {
+                    if let Some(face) = self.cone_face_create(&reversed) {
                         top_cap_faces.push(face);
                     }
                 }
@@ -299,25 +296,24 @@ impl LoopMesh {
     }
 
     /// Build a face from `corners`, collapsing consecutive duplicate vertices
-    /// first, then stripping wrap-around duplicates down to `min_corners`.
+    /// first, then stripping wrap-around duplicates, so no perimeter edge joins
+    /// a vertex to itself.
     ///
     /// A collapsed-ring side quad (`radius = 0`, §2.3) dedups to a triangle: its
-    /// `(apex, t_{a-1}, t_a, apex)` corners strip the wrap `apex == apex` down to
-    /// the three distinct corners. A degenerate low-`segments` face (§7) keeps
-    /// more: `min_corners = 3` retains a single-vertex ring's self-loop closure
-    /// (the `segments = 1` self-edge on an **open** wall), while `min_corners = 2`
-    /// lets a capped wall or a pinched cap fan collapse to a doubled-edge 2-gon.
+    /// `(apex, t_{a-1}, t_a, apex)` corners strip the wrap `apex == apex`. A
+    /// degenerate low-`segments` face (§7) — a `segments = 1` wall or a pinched
+    /// cap fan — collapses to a doubled-edge 2-gon.
     ///
     /// Returns `None` (building nothing) only when fewer than two distinct corners
     /// survive — the doubly-degenerate spindle (both radii `0`, §7 don't-care).
-    fn cone_face_create(&mut self, corners: &[VertexKey], min_corners: usize) -> Option<FaceKey> {
+    fn cone_face_create(&mut self, corners: &[VertexKey]) -> Option<FaceKey> {
         let mut deduped: Vec<VertexKey> = Vec::with_capacity(corners.len());
         for &v in corners {
             if deduped.last() != Some(&v) {
                 deduped.push(v);
             }
         }
-        while deduped.len() > min_corners && deduped.first() == deduped.last() {
+        while deduped.len() > 1 && deduped.first() == deduped.last() {
             deduped.pop();
         }
         if deduped.len() < 2 {
@@ -725,19 +721,18 @@ mod tests {
     }
 
     /// §7 degenerate `segments = 1`, uncapped: the bare kernel does not clamp to
-    /// `segments >= 3`. A single-vertex ring closes on itself, so the wall quad
-    /// `(b_0, t_0, t_0, b_0)` collapses to `(b_0, t_0, b_0)` — one rung edge plus
-    /// the bottom ring's **self-loop** closure. Raw `(V, E, F) = (2, 2, 1)`; the
-    /// self-edge is the load-bearing degeneracy (CanonicalMesh dedups edges and is
-    /// blind to it, so the raw counts are the pin).
+    /// `segments >= 3`. The wall quad `(b_0, t_0, t_0, b_0)` collapses to the
+    /// doubled-edge 2-gon `(b_0, t_0)` on the one rung edge. Raw
+    /// `(V, E, F) = (2, 1, 1)`: BMesh's `(2, 2, 1)` counts a self-loop ring edge
+    /// that loopmesh deliberately does not build (`parity#D10`).
     #[test]
-    fn create_cone_segments_one_uncapped_self_edge() {
+    fn create_cone_segments_one_uncapped_builds_no_self_edge() {
         let mut mesh = LoopMesh::new();
         mesh.create_cone(false, false, 1, 1.0, 1.0, 2.0, Mat4::IDENTITY, false);
         assert_eq!(
             (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
-            (2, 2, 1),
-            "segments = 1 uncapped: rung + one self-loop ring edge, one degenerate side quad"
+            (2, 1, 1),
+            "segments = 1 uncapped: one rung edge, one doubled-edge 2-gon wall, no self-loop"
         );
         assert!(has_vertex_near(&mesh, Vec3::new(0.0, 1.0, -1.0)));
         assert!(has_vertex_near(&mesh, Vec3::new(0.0, 1.0, 1.0)));

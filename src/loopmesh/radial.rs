@@ -18,6 +18,7 @@ impl LoopMesh {
         const MAX_CYCLE: usize = 1_000_000;
 
         // ----- 1. Vertex disk cycles -----
+        let mut total_disk_slots = 0;
         let v_keys: Vec<VertexKey> = self.vertices.iter().collect();
         for v in v_keys {
             let start = self.vertices.get(v).disk_loop_start;
@@ -54,15 +55,37 @@ impl LoopMesh {
                     "vertex {v:?}: disk cycle didn't close in {MAX_CYCLE} steps"
                 );
             }
+            total_disk_slots += steps;
         }
 
-        // ----- 2. Edge radial cycles -----
+        // ----- 2. Edge endpoints and radial cycles -----
+        // Each edge has two distinct live endpoints and must sit on both of
+        // their disks exactly once, so the disks hold exactly two slots per
+        // edge. A shortfall means some edge fell off a disk it still claims.
         let e_keys: Vec<EdgeKey> = self.edges.iter().collect();
+        for &e in &e_keys {
+            let [first_vertex, second_vertex] = self.edges.get(e).vertices;
+            assert_ne!(
+                first_vertex, second_vertex,
+                "edge {e:?}: both endpoints are vertex {first_vertex:?}"
+            );
+            for endpoint in [first_vertex, second_vertex] {
+                assert!(
+                    self.vertices.try_get(endpoint).is_some(),
+                    "edge {e:?}: endpoint {endpoint:?} is not a live vertex"
+                );
+            }
+        }
+        assert_eq!(
+            total_disk_slots,
+            2 * e_keys.len(),
+            "disk cycles hold {total_disk_slots} edge slots but {} edges need {}",
+            e_keys.len(),
+            2 * e_keys.len()
+        );
+
         for e in e_keys {
-            // Every edge's two endpoints must contain `e` in their disks
-            // (otherwise the disk above wouldn't have seen it). Sanity-
-            // check the back-pointer: the radial_link's loop must claim
-            // this edge.
+            // The radial_link's loop must claim this edge.
             let Some(radial_start) = self.edges.get(e).radial_link else {
                 continue;
             };
@@ -399,7 +422,20 @@ impl LoopMesh {
         self.vertex_data_remove(vertex);
     }
 
+    /// Creates an edge between two vertices, linked into both endpoints' disk
+    /// cycles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if both entries of `vertices` are the same vertex. An edge's
+    /// endpoints must be distinct: an edge holds a single disk slot per
+    /// endpoint, so a self-loop cannot sit on its vertex's disk cycle without
+    /// corrupting it.
     pub fn create_edge(&mut self, vertices: [VertexKey; 2], flags: EdgeCreateFlags) -> EdgeKey {
+        assert_ne!(
+            vertices[0], vertices[1],
+            "create_edge: an edge's endpoints must be distinct vertices"
+        );
         if flags & EdgeCreateFlags::NO_DUPLICATE != EdgeCreateFlags::NONE {
             if let Some(edge) = self.query_edge_exists(vertices[0], vertices[1]) {
                 return edge;
@@ -637,9 +673,22 @@ impl LoopMesh {
     ///
     /// Existing edges are reused (`NO_DUPLICATE`), so a shared spoke is minted
     /// once by the first face that needs it and merely re-adopted afterward.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `verts` has fewer than two entries, or if any two cyclically
+    /// consecutive entries (including the last and the first) are the same
+    /// vertex, since that perimeter edge would join a vertex to itself.
     pub fn face_create_verts(&mut self, verts: &[VertexKey], flags: FaceCreateFlags) -> FaceKey {
         let len = verts.len();
-        assert!(len >= 1);
+        assert!(
+            len >= 2,
+            "face_create_verts: a face needs at least two vertices"
+        );
+        assert!(
+            (0..len).all(|i| verts[i] != verts[(i + 1) % len]),
+            "face_create_verts: consecutive vertices must be distinct"
+        );
 
         // Closing edge (v_{len-1}, v0) first, then the leading edges in order.
         // The per-vertex edge slot the face loop expects is edge i == (v_i, v_{i+1});
@@ -1411,5 +1460,66 @@ mod disk_anchor_convention_tests {
 
         assert_eq!(mesh.vert_disk_anchor(verts[0]), None);
         assert!(disk_far_endpoints(&mesh, &verts, 0).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "endpoints must be distinct")]
+    fn create_edge_rejects_a_self_loop() {
+        let mut mesh = LoopMesh::new();
+        let hub = mesh.create_vertex(Vec3::ZERO);
+        let spoke_end = mesh.create_vertex(Vec3::X);
+        mesh.create_edge([hub, spoke_end], EdgeCreateFlags::NONE);
+        mesh.create_edge([hub, hub], EdgeCreateFlags::NO_DUPLICATE);
+    }
+
+    #[test]
+    #[should_panic(expected = "consecutive vertices must be distinct")]
+    fn face_create_verts_rejects_a_repeated_consecutive_vertex() {
+        let mut mesh = LoopMesh::new();
+        let a = mesh.create_vertex(Vec3::ZERO);
+        let b = mesh.create_vertex(Vec3::X);
+        let c = mesh.create_vertex(Vec3::Y);
+        mesh.face_create_verts(&[a, b, b, c], FaceCreateFlags::NONE);
+    }
+
+    #[test]
+    #[should_panic(expected = "consecutive vertices must be distinct")]
+    fn face_create_verts_rejects_a_repeated_closing_vertex() {
+        let mut mesh = LoopMesh::new();
+        let a = mesh.create_vertex(Vec3::ZERO);
+        let b = mesh.create_vertex(Vec3::X);
+        let c = mesh.create_vertex(Vec3::Y);
+        mesh.face_create_verts(&[a, b, c, a], FaceCreateFlags::NONE);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least two vertices")]
+    fn face_create_verts_rejects_a_single_vertex() {
+        let mut mesh = LoopMesh::new();
+        let a = mesh.create_vertex(Vec3::ZERO);
+        mesh.face_create_verts(&[a], FaceCreateFlags::NONE);
+    }
+
+    #[test]
+    #[should_panic(expected = "edge slots")]
+    fn validate_topology_catches_an_edge_missing_from_a_disk() {
+        let mut mesh = LoopMesh::new();
+        let hub = mesh.create_vertex(Vec3::ZERO);
+        let spoke_end = mesh.create_vertex(Vec3::X);
+        let spoke = mesh.create_edge([hub, spoke_end], EdgeCreateFlags::NONE);
+        mesh.vertex_disk_remove_edge(hub, spoke);
+        mesh.validate_topology();
+    }
+
+    #[test]
+    #[should_panic(expected = "is not a live vertex")]
+    fn validate_topology_catches_an_edge_on_a_freed_vertex() {
+        let mut mesh = LoopMesh::new();
+        let hub = mesh.create_vertex(Vec3::ZERO);
+        let spoke_end = mesh.create_vertex(Vec3::X);
+        let spoke = mesh.create_edge([hub, spoke_end], EdgeCreateFlags::NONE);
+        mesh.vertex_disk_remove_edge(hub, spoke);
+        mesh.remove_vertex_slab_entry(hub);
+        mesh.validate_topology();
     }
 }
