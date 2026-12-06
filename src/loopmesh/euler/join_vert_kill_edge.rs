@@ -9,6 +9,18 @@ impl LoopMesh {
     /// Unlike [`Self::euler_join_edge_kill_vert`] this works for arbitrary-valence
     /// `v_kill` and may produce degenerate (length < 3) faces — the caller is
     /// responsible for kill_degenerate_faces / double-face cleanup as needed.
+    ///
+    /// Returns `None`, changing nothing, if `v_kill` is not an endpoint of
+    /// `e_kill`.
+    ///
+    /// # Preconditions
+    ///
+    /// No edge other than `e_kill` may join its two endpoints. Such an edge,
+    /// including the other side of a 2-gon on `e_kill`, would be repointed into
+    /// a self-loop and corrupt the surviving vertex's disk cycle. This is
+    /// checked only in debug builds, so the kernel stays as cheap as the
+    /// collapse itself; [`Self::edge_collapse`] checks it in every build and
+    /// is the entry point for callers that cannot guarantee it.
     pub fn euler_join_vert_kill_edge(
         &mut self,
         e_kill: EdgeKey,
@@ -17,6 +29,10 @@ impl LoopMesh {
         if self.edges.get(e_kill).contains(v_kill).is_none() {
             return None;
         }
+        debug_assert!(
+            !self.edge_has_parallel(e_kill),
+            "euler_join_vert_kill_edge: another edge joins the collapsed edge's endpoints"
+        );
         let v_target = self.edges.get(e_kill).other_vertex(v_kill).unwrap();
 
         // 1. For every loop on e_kill's radial cycle: splice it out of its
@@ -91,15 +107,11 @@ mod tests {
         let v_target = mesh.euler_join_vert_kill_edge(e_kill, v_kill);
         assert_eq!(v_target, Some(v_target_expected));
 
-        // The cube has 8 verts / 12 edges / 6 faces.
-        // After collapsing one edge:
-        //   - 1 vert killed (8 -> 7)
-        //   - The killed edge itself is gone, plus the two faces adjacent each
-        //     lose one perimeter edge (degenerate-face cleanup is the caller's
-        //     concern, so face count stays the same; counts of edges go down by
-        //     1 because two parallel edges may end up merging via the splice).
+        // The cube has 8 verts / 12 edges / 6 faces. Collapsing one edge kills
+        // one vert and that edge; the two quads on it become triangles, so the
+        // face count is unchanged.
         assert_eq!(mesh.vertex_count(), pre_v - 1, "v_kill killed");
-        assert!(mesh.edge_count() < pre_e, "edges should decrease");
+        assert_eq!(mesh.edge_count(), pre_e - 1, "only the collapsed edge dies");
         assert_eq!(
             mesh.face_count(),
             pre_f,
@@ -116,5 +128,19 @@ mod tests {
         for l in mesh.loop_keys() {
             assert_ne!(mesh.loop_vertex(l), v_kill);
         }
+        mesh.validate_topology();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "another edge joins the collapsed edge's endpoints")]
+    fn euler_join_vert_kill_edge_debug_asserts_on_a_parallel_edge() {
+        use glam::Vec3;
+        let mut mesh = LoopMesh::new();
+        let survivor = mesh.create_vertex(Vec3::ZERO);
+        let doomed = mesh.create_vertex(Vec3::X);
+        let collapsed = mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        mesh.euler_join_vert_kill_edge(collapsed, doomed);
     }
 }

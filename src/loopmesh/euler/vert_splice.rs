@@ -11,11 +11,25 @@ impl LoopMesh {
     /// the vertex behind).
     ///
     /// The destination vertex's customdata is left as-is — the splice does
-    /// not interpolate.
+    /// not interpolate. Splicing a vertex onto itself does nothing.
+    ///
+    /// # Preconditions
+    ///
+    /// No edge may join `v_dst` and `v_src`, since it would end with both
+    /// endpoints on `v_dst`, and the two vertices may not share a face. Both
+    /// are checked only in debug builds.
     pub fn euler_vert_splice(&mut self, v_dst: VertexKey, v_src: VertexKey) {
         if v_dst == v_src {
             return;
         }
+        debug_assert!(
+            self.query_edge_exists(v_dst, v_src).is_none(),
+            "euler_vert_splice: an edge joins the two vertices"
+        );
+        debug_assert!(
+            self.query_vertex_shared_face(v_dst, v_src).is_none(),
+            "euler_vert_splice: the two vertices share a face"
+        );
         let edges: Vec<EdgeKey> = self.vertex_disk_iter(v_src).collect();
         for e in edges {
             self.edge_replace_vertex_raw(e, v_src, v_dst);
@@ -60,5 +74,16 @@ mod tests {
         mesh.euler_vert_splice(fans[0], fans[1]);
         assert_eq!(mesh.vertex_count(), v_before);
         mesh.validate_topology();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "an edge joins the two vertices")]
+    fn vert_splice_debug_asserts_on_a_joining_edge() {
+        let mut mesh = LoopMesh::new();
+        let destination = mesh.create_vertex(Vec3::ZERO);
+        let source = mesh.create_vertex(Vec3::X);
+        mesh.create_edge([destination, source], EdgeCreateFlags::NONE);
+        mesh.euler_vert_splice(destination, source);
     }
 }

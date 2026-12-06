@@ -37,19 +37,33 @@ impl EdgeCollapseFlags {
 
 impl LoopMesh {
     /// Collapses `edge` by merging `v_kill` onto the other endpoint. Returns
-    /// the surviving vertex. Thin convenience wrapper over
-    /// [`Self::euler_join_vert_kill_edge`].
+    /// the surviving vertex. Wrapper over [`Self::euler_join_vert_kill_edge`]
+    /// that checks its precondition.
+    ///
+    /// Returns `None`, changing nothing, if `v_kill` is not an endpoint of
+    /// `edge`, or if another edge also joins the two endpoints (for example
+    /// the other side of a 2-gon on `edge`): collapsing would turn that edge
+    /// into a self-loop.
     pub fn edge_collapse(&mut self, edge: EdgeKey, v_kill: VertexKey) -> Option<VertexKey> {
+        let v_keep = self.edges.get(edge).other_vertex(v_kill)?;
+        if self.edge_has_parallel(edge) {
+            return None;
+        }
         // Customdata: blend the surviving vertex's CD to the 50/50 mix of the
         // two endpoints. Performed before the JVKE call so v_kill's attribute
-        // slot is still live; if v_kill isn't on `edge`, JVKE rejects and the
-        // interp above is a no-op overwrite of v_keep with its own value.
-        if let Some(v_keep) = self.edges.get(edge).other_vertex(v_kill) {
-            let sources = [(0.5, v_keep.as_usize()), (0.5, v_kill.as_usize())];
-            self.vertex_attribs
-                .interpolate_into(v_keep.as_usize(), &sources);
-        }
+        // slot is still live.
+        let sources = [(0.5, v_keep.as_usize()), (0.5, v_kill.as_usize())];
+        self.vertex_attribs
+            .interpolate_into(v_keep.as_usize(), &sources);
         self.euler_join_vert_kill_edge(edge, v_kill)
+    }
+
+    /// Whether some edge other than `edge` joins the same two vertices.
+    /// Walks the disk cycle of `edge`'s first endpoint.
+    pub(crate) fn edge_has_parallel(&self, edge: EdgeKey) -> bool {
+        let [first_vertex, second_vertex] = self.edges.get(edge).vertices;
+        self.vertex_disk_iter(first_vertex)
+            .any(|other| other != edge && self.edges.get(other).contains(second_vertex).is_some())
     }
 
     /// Collapses `v_kill` along `e_kill` onto the edge's other endpoint,
@@ -520,6 +534,70 @@ mod tests {
         let live: std::collections::HashSet<VertexKey> = mesh.vert_keys().into_iter().collect();
         assert!(!live.contains(&v1));
         assert!(live.contains(&v0) && live.contains(&v2));
+        mesh.validate_topology();
+    }
+
+    fn topology_counts(mesh: &LoopMesh) -> (usize, usize, usize, usize) {
+        (
+            mesh.vertex_count(),
+            mesh.edge_count(),
+            mesh.face_count(),
+            mesh.loop_keys().len(),
+        )
+    }
+
+    #[test]
+    fn edge_collapse_refuses_when_a_parallel_edge_joins_the_endpoints() {
+        let mut mesh = LoopMesh::new();
+        let survivor = mesh.create_vertex(Vec3::ZERO);
+        let doomed = mesh.create_vertex(Vec3::X);
+        let neighbour = mesh.create_vertex(Vec3::Y);
+        mesh.create_edge([survivor, neighbour], EdgeCreateFlags::NONE);
+        let collapsed = mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        let before = topology_counts(&mesh);
+
+        assert_eq!(mesh.edge_collapse(collapsed, doomed), None);
+        assert_eq!(
+            topology_counts(&mesh),
+            before,
+            "a refused collapse changes nothing"
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn edge_collapse_refuses_on_a_two_gon_side() {
+        let mut mesh = LoopMesh::new();
+        let survivor = mesh.create_vertex(Vec3::ZERO);
+        let doomed = mesh.create_vertex(Vec3::X);
+        let side_a = mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        let side_b = mesh.create_edge([doomed, survivor], EdgeCreateFlags::NONE);
+        mesh.face_create(
+            &[survivor, doomed],
+            &[side_a, side_b],
+            FaceCreateFlags::NONE,
+        );
+        let before = topology_counts(&mesh);
+
+        assert_eq!(mesh.edge_collapse(side_a, doomed), None);
+        assert_eq!(
+            topology_counts(&mesh),
+            before,
+            "a refused collapse changes nothing"
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn edge_collapse_of_a_triangle_side_leaves_a_valid_two_gon() {
+        let mut mesh = LoopMesh::new();
+        let v = build_triangle(&mut mesh);
+        let side = mesh.query_edge_exists(v[0], v[1]).unwrap();
+
+        assert_eq!(mesh.edge_collapse(side, v[1]), Some(v[0]));
+        assert_eq!(mesh.vertex_count(), 2);
+        assert_eq!(mesh.face_count(), 1);
         mesh.validate_topology();
     }
 }
