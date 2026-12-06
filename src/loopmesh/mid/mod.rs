@@ -9,7 +9,7 @@
 mod edge_collapse;
 mod edge_rotate;
 
-pub use edge_collapse::EdgeCollapseFlags;
+pub use edge_collapse::{EdgeCollapseFlags, EdgeCollapseOptions};
 mod edge_split;
 mod face_split;
 mod faces_join;

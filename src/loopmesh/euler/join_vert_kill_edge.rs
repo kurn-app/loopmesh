@@ -1,47 +1,93 @@
+use smallvec::SmallVec;
+
 use crate::loopmesh::*;
+
+/// Behaviour switches for [`LoopMesh::euler_join_vert_kill_edge_with`]
+/// (`RADIAL_EDGE_STRUCTURE.md` §8.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinVertKillEdgeFlags {
+    /// Free `v_kill` at the end. When `false` it is left alive with no edges,
+    /// for the caller to free.
+    pub delete: bool,
+    /// Before moving each edge `(v_kill, x)` onto `v_target`, look for an edge
+    /// that already joins `v_target` and `x`, and splice the moved edge into
+    /// it. When `false` the two are left as parallel edges.
+    pub check_double: bool,
+    /// After every edge has moved, kill each face that lost a corner and fell
+    /// below three sides. Its edges stay.
+    pub kill_degenerate_faces: bool,
+}
+
+impl JoinVertKillEdgeFlags {
+    /// The bare kernel: free `v_kill`, merge no edges, kill no faces.
+    pub const KERNEL: Self = Self {
+        delete: true,
+        check_double: false,
+        kill_degenerate_faces: false,
+    };
+}
 
 impl LoopMesh {
     /// Collapses edge `e_kill`, merging `v_kill` onto the other endpoint
-    /// `v_target`. All loops on `e_kill`'s radial cycle are removed and the
-    /// surrounding face perimeters shrink by one. All other edges incident
-    /// to `v_kill` are retargeted to `v_target`. Returns the surviving vertex.
+    /// `v_target`, with [`JoinVertKillEdgeFlags::KERNEL`]: no edge merging and
+    /// no face cleanup. See [`Self::euler_join_vert_kill_edge_with`].
+    pub fn euler_join_vert_kill_edge(
+        &mut self,
+        e_kill: EdgeKey,
+        v_kill: VertexKey,
+    ) -> Option<VertexKey> {
+        self.euler_join_vert_kill_edge_with(e_kill, v_kill, JoinVertKillEdgeFlags::KERNEL)
+    }
+
+    /// Collapses edge `e_kill`, merging `v_kill` onto the other endpoint
+    /// `v_target` (`RADIAL_EDGE_STRUCTURE.md` §8.5). The loops on `e_kill` are
+    /// removed, so every face that used it loses a corner; `e_kill` is freed;
+    /// then `v_kill`'s other edges move to `v_target` one at a time, in disk
+    /// order. `flags` decides whether moved edges merge into existing twins,
+    /// whether faces left below three sides are killed, and whether `v_kill`
+    /// is freed. Returns `v_target`.
     ///
-    /// Unlike [`Self::euler_join_edge_kill_vert`] this works for arbitrary-valence
-    /// `v_kill` and may produce degenerate (length < 3) faces — the caller is
-    /// responsible for kill_degenerate_faces / double-face cleanup as needed.
+    /// Unlike [`Self::euler_join_edge_kill_vert`] this works for any valence of
+    /// `v_kill`. A face that keeps three or more corners but now visits
+    /// `v_target` twice is left in place, and duplicate faces are not removed.
     ///
     /// Returns `None`, changing nothing, if `v_kill` is not an endpoint of
     /// `e_kill`.
     ///
     /// # Preconditions
     ///
-    /// No edge other than `e_kill` may join its two endpoints. Such an edge,
-    /// including the other side of a 2-gon on `e_kill`, would be repointed into
-    /// a self-loop and corrupt the surviving vertex's disk cycle. This is
-    /// checked only in debug builds, so the kernel stays as cheap as the
-    /// collapse itself; [`Self::edge_collapse`] checks it in every build and
-    /// is the entry point for callers that cannot guarantee it.
-    pub fn euler_join_vert_kill_edge(
+    /// No edge other than `e_kill` may join its two endpoints: such an edge,
+    /// including the other side of a 2-gon on `e_kill`, would become a
+    /// self-loop and corrupt the surviving vertex's disk cycle. And no face
+    /// may have every corner on `e_kill`, since it would be left with none.
+    /// Both are checked only in debug builds, so the kernel stays as cheap as
+    /// the collapse itself; [`Self::edge_collapse_with`] checks them in every
+    /// build and is the entry point for callers that cannot guarantee them.
+    pub fn euler_join_vert_kill_edge_with(
         &mut self,
         e_kill: EdgeKey,
         v_kill: VertexKey,
+        flags: JoinVertKillEdgeFlags,
     ) -> Option<VertexKey> {
-        if self.edges.get(e_kill).contains(v_kill).is_none() {
-            return None;
-        }
+        let v_target = self.edges.get(e_kill).other_vertex(v_kill)?;
         debug_assert!(
             !self.edge_has_parallel(e_kill),
             "euler_join_vert_kill_edge: another edge joins the collapsed edge's endpoints"
         );
-        let v_target = self.edges.get(e_kill).other_vertex(v_kill).unwrap();
+        debug_assert!(
+            !self.edge_holds_every_corner_of_a_face(e_kill),
+            "euler_join_vert_kill_edge: a face has every corner on the collapsed edge"
+        );
 
         // 1. For every loop on e_kill's radial cycle: splice it out of its
-        //    face cycle, fix neighbour vertex pointers, decrement face.len.
-        let radial_loops: Vec<LoopKey> = if self.edges.get(e_kill).radial_link.is_some() {
+        //    face cycle, fix neighbour vertex pointers, decrement face.len,
+        //    and note the faces that drop below three sides.
+        let radial_loops: SmallVec<[LoopKey; 4]> = if self.edges.get(e_kill).radial_link.is_some() {
             self.edge_radial_iter(e_kill).collect()
         } else {
-            Vec::new()
+            SmallVec::new()
         };
+        let mut degenerate_faces: SmallVec<[FaceKey; 4]> = SmallVec::new();
         for &l_kill in &radial_loops {
             let l_kill_face = self.loops.get(l_kill).face;
             let l_kill_prev = self.loops.get(l_kill).face_loop_links.prev;
@@ -58,6 +104,12 @@ impl LoopMesh {
                 self.faces.get_mut(l_kill_face).first_edge_loop = l_kill_next;
             }
             self.faces.get_mut(l_kill_face).len -= 1;
+            if flags.kill_degenerate_faces
+                && self.faces.get(l_kill_face).len < 3
+                && !degenerate_faces.contains(&l_kill_face)
+            {
+                degenerate_faces.push(l_kill_face);
+            }
 
             self.face_loop_disconnect_edge(l_kill);
             self.remove_loop_slab_entry(l_kill);
@@ -67,21 +119,62 @@ impl LoopMesh {
         //    touch the two disk cycles and free the slab entry.
         self.edge_kill(e_kill);
 
-        // 3. Splice v_kill's remaining edges onto v_target, retargeting each
-        //    edge's endpoint and updating per-face loop vertex pointers along
-        //    the way (this is what `edge_replace_vertex_raw` does).
-        loop {
-            let next_edge = self.vertices.get(v_kill).disk_loop_start;
-            match next_edge {
-                Some(e) => self.edge_replace_vertex_raw(e, v_kill, v_target),
-                None => break,
+        // 3. Move v_kill's remaining edges onto v_target, one per round, always
+        //    taking v_kill's current disk anchor. The twin lookup runs before
+        //    the move, so it can find an edge an earlier round moved but cannot
+        //    find the moving edge itself.
+        while let Some(moving_edge) = self.vertices.get(v_kill).disk_loop_start {
+            let twin = if flags.check_double {
+                let far_vertex = self.edges.get(moving_edge).other_vertex(v_kill).unwrap();
+                self.query_edge_exists(v_target, far_vertex)
+            } else {
+                None
+            };
+            self.edge_replace_vertex_raw(moving_edge, v_kill, v_target);
+            if let Some(twin) = twin {
+                let spliced = self.edge_splice(twin, moving_edge);
+                debug_assert!(
+                    spliced,
+                    "a moved edge and its twin must share both endpoints"
+                );
             }
         }
 
-        // 4. Free v_kill.
-        self.remove_vertex_slab_entry(v_kill);
+        // 4. Kill the faces step 1 left below three sides, now that their
+        //    loops sit on the merged edges. Their edges stay.
+        for face in degenerate_faces {
+            self.face_kill(face);
+        }
+
+        // 5. Free v_kill.
+        if flags.delete {
+            self.remove_vertex_slab_entry(v_kill);
+        }
 
         Some(v_target)
+    }
+
+    /// Whether some face has every one of its corners on `edge`'s radial
+    /// cycle, so collapsing `edge` would leave it with none (a 2-gon whose two
+    /// sides are both `edge`).
+    ///
+    /// Only a face no longer than the radial cycle can qualify, so ordinary
+    /// faces skip the per-face count and the common case stays O(radial).
+    pub(crate) fn edge_holds_every_corner_of_a_face(&self, edge: EdgeKey) -> bool {
+        if self.edges.get(edge).radial_link.is_none() {
+            return false;
+        }
+        let radial_length = self.edge_radial_iter(edge).count();
+        self.edge_radial_iter(edge).any(|corner| {
+            let face = self.loops.get(corner).face;
+            let face_length = self.faces.get(face).len as usize;
+            face_length <= radial_length
+                && self
+                    .edge_radial_iter(edge)
+                    .filter(|&other| self.loops.get(other).face == face)
+                    .count()
+                    >= face_length
+        })
     }
 }
 
@@ -129,6 +222,28 @@ mod tests {
             assert_ne!(mesh.loop_vertex(l), v_kill);
         }
         mesh.validate_topology();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a face has every corner on the collapsed edge")]
+    fn euler_join_vert_kill_edge_debug_asserts_on_a_face_with_every_corner_on_the_edge() {
+        use glam::Vec3;
+        let mut mesh = LoopMesh::new();
+        let survivor = mesh.create_vertex(Vec3::ZERO);
+        let doomed = mesh.create_vertex(Vec3::X);
+        let apex = mesh.create_vertex(Vec3::Y);
+        let side = mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        let right = mesh.create_edge([doomed, apex], EdgeCreateFlags::NONE);
+        let left = mesh.create_edge([apex, survivor], EdgeCreateFlags::NONE);
+        mesh.face_create(
+            &[survivor, doomed, apex],
+            &[side, right, left],
+            FaceCreateFlags::NONE,
+        );
+        mesh.edge_collapse(side, doomed).unwrap();
+        let two_gon_edge = mesh.edge_keys()[0];
+        mesh.euler_join_vert_kill_edge(two_gon_edge, apex);
     }
 
     #[cfg(debug_assertions)]

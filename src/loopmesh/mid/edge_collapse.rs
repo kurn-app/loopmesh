@@ -2,8 +2,9 @@ use smallvec::SmallVec;
 
 use crate::loopmesh::*;
 
-/// Behaviour switches for the edge-collapse primitive
-/// ([`LoopMesh::vert_collapse_edge_with`]).
+/// Behaviour switches for the degree-2 vertex collapse
+/// ([`LoopMesh::vert_collapse_edge_with`]). The general edge collapse,
+/// [`LoopMesh::edge_collapse_with`], takes [`EdgeCollapseOptions`].
 ///
 /// The collapse always splices the two edges at the degree-2 vertex into one
 /// and removes the vertex; these flags govern what happens to faces the
@@ -35,18 +36,62 @@ impl EdgeCollapseFlags {
     };
 }
 
+/// Behaviour switches for the general edge collapse
+/// ([`LoopMesh::edge_collapse_with`]). The degree-2 vertex collapse,
+/// [`LoopMesh::vert_collapse_edge_with`], takes [`EdgeCollapseFlags`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeCollapseOptions {
+    /// Free the collapsed vertex. When `false` it is left alive with no
+    /// edges, for the caller to free.
+    pub delete: bool,
+    /// After every edge has moved, kill each face that lost a corner and fell
+    /// below three sides. Its edges stay.
+    pub kill_degenerate_faces: bool,
+}
+
+impl EdgeCollapseOptions {
+    /// What [`LoopMesh::edge_collapse`] uses: free the collapsed vertex and
+    /// leave faces that drop below three sides in place.
+    pub const DEFAULT: Self = Self {
+        delete: true,
+        kill_degenerate_faces: false,
+    };
+}
+
+impl Default for EdgeCollapseOptions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 impl LoopMesh {
-    /// Collapses `edge` by merging `v_kill` onto the other endpoint. Returns
-    /// the surviving vertex. Wrapper over [`Self::euler_join_vert_kill_edge`]
-    /// that checks its precondition.
+    /// Collapses `edge` by merging `v_kill` onto the other endpoint, freeing
+    /// `v_kill` and leaving any face that drops below three sides in place.
+    /// Same as [`Self::edge_collapse_with`] with [`EdgeCollapseOptions::DEFAULT`].
+    pub fn edge_collapse(&mut self, edge: EdgeKey, v_kill: VertexKey) -> Option<VertexKey> {
+        self.edge_collapse_with(edge, v_kill, EdgeCollapseOptions::DEFAULT)
+    }
+
+    /// Collapses `edge` by merging `v_kill` onto the other endpoint and
+    /// returns the surviving vertex. Wrapper over
+    /// [`Self::euler_join_vert_kill_edge_with`] that always merges each moved
+    /// edge into an existing twin (`check_double`), passes `options` through,
+    /// and checks the kernel's preconditions
+    /// first (`RADIAL_EDGE_STRUCTURE.md` §8.5).
     ///
     /// Returns `None`, changing nothing, if `v_kill` is not an endpoint of
-    /// `edge`, or if another edge also joins the two endpoints (for example
-    /// the other side of a 2-gon on `edge`): collapsing would turn that edge
-    /// into a self-loop.
-    pub fn edge_collapse(&mut self, edge: EdgeKey, v_kill: VertexKey) -> Option<VertexKey> {
+    /// `edge`; if another edge also joins the two endpoints (for example the
+    /// other side of a 2-gon on `edge`), since collapsing would turn it into a
+    /// self-loop; or if some face has every corner on `edge`, since it would
+    /// be left with none.
+    pub fn edge_collapse_with(
+        &mut self,
+        edge: EdgeKey,
+        v_kill: VertexKey,
+        options: EdgeCollapseOptions,
+    ) -> Option<VertexKey> {
         let v_keep = self.edges.get(edge).other_vertex(v_kill)?;
-        if self.edge_has_parallel(edge) {
+        if self.edge_has_parallel(edge) || self.edge_holds_every_corner_of_a_face(edge) {
             return None;
         }
         // Customdata: blend the surviving vertex's CD to the 50/50 mix of the
@@ -55,15 +100,43 @@ impl LoopMesh {
         let sources = [(0.5, v_keep.as_usize()), (0.5, v_kill.as_usize())];
         self.vertex_attribs
             .interpolate_into(v_keep.as_usize(), &sources);
-        self.euler_join_vert_kill_edge(edge, v_kill)
+        self.euler_join_vert_kill_edge_with(
+            edge,
+            v_kill,
+            JoinVertKillEdgeFlags {
+                delete: options.delete,
+                check_double: true,
+                kill_degenerate_faces: options.kill_degenerate_faces,
+            },
+        )
     }
 
     /// Whether some edge other than `edge` joins the same two vertices.
-    /// Walks the disk cycle of `edge`'s first endpoint.
+    ///
+    /// A parallel edge sits in both endpoints' disk cycles, so the two disks
+    /// are walked in lockstep and the search stops when the shorter one ends:
+    /// O(the smaller valence), which matters when one endpoint is a hub.
     pub(crate) fn edge_has_parallel(&self, edge: EdgeKey) -> bool {
         let [first_vertex, second_vertex] = self.edges.get(edge).vertices;
-        self.vertex_disk_iter(first_vertex)
-            .any(|other| other != edge && self.edges.get(other).contains(second_vertex).is_some())
+        let is_parallel = |candidate: EdgeKey| {
+            candidate != edge && {
+                let [a, b] = self.edges.get(candidate).vertices;
+                (a == first_vertex && b == second_vertex)
+                    || (a == second_vertex && b == first_vertex)
+            }
+        };
+        let mut first_disk = self.vertex_disk_iter(first_vertex);
+        let mut second_disk = self.vertex_disk_iter(second_vertex);
+        loop {
+            match (first_disk.next(), second_disk.next()) {
+                (Some(from_first), Some(from_second)) => {
+                    if is_parallel(from_first) || is_parallel(from_second) {
+                        return true;
+                    }
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// Collapses `v_kill` along `e_kill` onto the edge's other endpoint,
@@ -590,14 +663,121 @@ mod tests {
     }
 
     #[test]
-    fn edge_collapse_of_a_triangle_side_leaves_a_valid_two_gon() {
+    fn edge_collapse_of_a_triangle_side_merges_into_a_two_gon_on_one_edge() {
+        let mut mesh = LoopMesh::new();
+        let v = build_triangle(&mut mesh);
+        let side = mesh.query_edge_exists(v[0], v[1]).unwrap();
+        let surviving_edge = mesh.query_edge_exists(v[2], v[0]).unwrap();
+
+        assert_eq!(mesh.edge_collapse(side, v[1]), Some(v[0]));
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (2, 1, 1),
+            "the moved side merges into the existing edge; the 2-gon stays"
+        );
+        assert_eq!(
+            mesh.edge_keys(),
+            vec![surviving_edge],
+            "the existing edge survives"
+        );
+        assert_eq!(mesh.edge_radial_iter(surviving_edge).count(), 2);
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn edge_collapse_with_kill_degenerate_faces_removes_the_two_gon() {
         let mut mesh = LoopMesh::new();
         let v = build_triangle(&mut mesh);
         let side = mesh.query_edge_exists(v[0], v[1]).unwrap();
 
-        assert_eq!(mesh.edge_collapse(side, v[1]), Some(v[0]));
-        assert_eq!(mesh.vertex_count(), 2);
-        assert_eq!(mesh.face_count(), 1);
+        assert_eq!(
+            mesh.edge_collapse_with(
+                side,
+                v[1],
+                EdgeCollapseOptions {
+                    delete: true,
+                    kill_degenerate_faces: true
+                }
+            ),
+            Some(v[0])
+        );
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (2, 1, 0)
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn edge_collapse_without_delete_leaves_the_killed_vertex_isolated() {
+        let mut mesh = LoopMesh::new();
+        let v = build_triangle(&mut mesh);
+        let side = mesh.query_edge_exists(v[0], v[1]).unwrap();
+
+        assert_eq!(
+            mesh.edge_collapse_with(
+                side,
+                v[1],
+                EdgeCollapseOptions {
+                    delete: false,
+                    kill_degenerate_faces: false
+                }
+            ),
+            Some(v[0])
+        );
+        assert_eq!(mesh.vertex_count(), 3);
+        assert_eq!(mesh.vertex_disk_count_edges(v[1]), 0);
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn edge_collapse_refuses_when_a_face_has_every_corner_on_the_edge() {
+        let mut mesh = LoopMesh::new();
+        let v = build_triangle(&mut mesh);
+        let side = mesh.query_edge_exists(v[0], v[1]).unwrap();
+        mesh.edge_collapse(side, v[1]).unwrap();
+        let two_gon_edge = mesh.edge_keys()[0];
+        let before = topology_counts(&mesh);
+
+        assert_eq!(mesh.edge_collapse(two_gon_edge, v[2]), None);
+        assert_eq!(
+            topology_counts(&mesh),
+            before,
+            "a refused collapse changes nothing"
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn edge_collapse_merges_two_wire_edges_to_the_same_far_vertex() {
+        let mut mesh = LoopMesh::new();
+        let survivor = mesh.create_vertex(Vec3::ZERO);
+        let doomed = mesh.create_vertex(Vec3::X);
+        let far = mesh.create_vertex(Vec3::Y);
+        let collapsed = mesh.create_edge([survivor, doomed], EdgeCreateFlags::NONE);
+        mesh.create_edge([doomed, far], EdgeCreateFlags::NONE);
+        mesh.create_edge([doomed, far], EdgeCreateFlags::NONE);
+
+        assert_eq!(mesh.edge_collapse(collapsed, doomed), Some(survivor));
+        assert_eq!(
+            mesh.edge_count(),
+            1,
+            "the second moved edge finds the first, already moved, as its twin"
+        );
+        mesh.validate_topology();
+    }
+
+    #[test]
+    fn kernel_without_check_double_leaves_parallel_edges() {
+        let mut mesh = LoopMesh::new();
+        let v = build_triangle(&mut mesh);
+        let side = mesh.query_edge_exists(v[0], v[1]).unwrap();
+
+        assert_eq!(mesh.euler_join_vert_kill_edge(side, v[1]), Some(v[0]));
+        assert_eq!(
+            (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
+            (2, 2, 1)
+        );
         mesh.validate_topology();
     }
 }

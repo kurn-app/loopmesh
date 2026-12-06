@@ -78,10 +78,11 @@ mod queries;
 mod radial;
 
 pub use attributes::*;
+pub use euler::JoinVertKillEdgeFlags;
 pub use geom::{convex_hull, ConvexHullProvider, HullFace, HullTopology, Quickhull};
 pub use iter::*;
 pub use math::{SparseCholesky, SparseSolveError};
-pub use mid::{EdgeCollapseFlags, FacesJoinDelete, FacesJoinOutcome};
+pub use mid::{EdgeCollapseFlags, EdgeCollapseOptions, FacesJoinDelete, FacesJoinOutcome};
 pub use ops::{
     Axis, BeautifyFillOptions, BeautifyFillResult, BeautifyMethod, BevelAffect, BevelCurveProfile,
     BevelFaceStrengthMode, BevelHandle, BevelMiter, BevelOffsetType, BevelOptions,

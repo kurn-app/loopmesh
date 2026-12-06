@@ -19,3 +19,5 @@ mod split_face_make_edge;
 mod unglue_region_make_vert;
 mod vert_separate;
 mod vert_splice;
+
+pub use join_vert_kill_edge::JoinVertKillEdgeFlags;
