@@ -74,7 +74,7 @@ pub struct TriangleFillParams {
     /// triangles after the raw fill (§6) and before any dissolve. Input edges
     /// stay as they are.
     pub use_beauty: bool,
-    /// When set, dissolve the fill's new interior edges into larger n-gons
+    /// When set, join the fill's faces across its fill edges into larger n-gons
     /// after the fill (§7).
     pub use_dissolve: bool,
     /// Projection-plane normal, which is also the side the fill faces (§1/§3).
@@ -114,8 +114,7 @@ impl TriangleFillResult {
 
 impl LoopMesh {
     /// Span the regions bounded by an undirected set of `edges` with triangles.
-    /// No vertex is created, and without `params.use_dissolve` nothing is removed
-    /// (§2).
+    /// No vertex is created or removed, and no input edge is removed (§2).
     ///
     /// Algorithm in
     /// [`TRIANGLE_FILL.md`](../../../../bmesh-guides/operators/TRIANGLE_FILL.md):
@@ -133,8 +132,9 @@ impl LoopMesh {
     /// - The faces already on the input edges vote once on the winding of the
     ///   whole call, unless the normal was supplied (§4).
     /// - `params.use_beauty` and `params.use_dissolve` refine the fill (§6, §7).
-    ///   A dissolve can remove input edges and vertices that two joined faces
-    ///   enclose, because [`Self::faces_join`] deletes them.
+    ///   Of the edges and vertices, a dissolve removes only fill edges. A face
+    ///   already on a fill edge is joined like the fill's own, and a refused join
+    ///   can leave it reversed.
     ///
     /// Faces are created in the order the sweep emits the triangles, and each
     /// one's closing side before its other two. The result lists edges and faces
@@ -435,8 +435,10 @@ impl LoopMesh {
     }
 
     /// §7 dissolve pass: walk the fill edges, which the caller lists in storage
-    /// order, and join the two faces on each one that has exactly two. Returns the
-    /// fill faces left, in no particular order.
+    /// order, join the two faces on each one that has exactly two, and kill the
+    /// edges joined across and those with no face. A join that swallows other edges
+    /// or vertices leaves them, so a fill edge among them dies only if the walk is
+    /// yet to reach it. Returns the fill faces left, in no particular order.
     fn triangle_fill_dissolve(
         &mut self,
         fill_edges: &[EdgeKey],
@@ -444,10 +446,6 @@ impl LoopMesh {
     ) -> Vec<FaceKey> {
         let mut surviving_faces: HashSet<FaceKey> = fill_faces.into_iter().collect();
         for &edge in fill_edges {
-            // An earlier join may have removed the edge already.
-            if self.edges.try_get(edge).is_none() {
-                continue;
-            }
             let mut radial = self.radial_loops(edge);
             let Some(first_loop) = radial.next(self) else {
                 self.edge_kill(edge);
@@ -461,10 +459,20 @@ impl LoopMesh {
             if first_face == second_face {
                 continue;
             }
-            if let Some(joined) = self.faces_join(&[first_face, second_face]) {
+            // The reversal comes before the join is tried, and a refusal does not
+            // undo it.
+            if self.loop_vertex(first_loop) == self.loop_vertex(second_loop) {
+                self.euler_loop_reverse(second_face);
+            }
+            // The reporting form keeps a union that repeats a face already there,
+            // where `faces_join_ex` would return that face instead.
+            if let Some(outcome) =
+                self.faces_join_report_double_ex(&[first_face, second_face], FacesJoinDelete::No)
+            {
                 surviving_faces.remove(&first_face);
                 surviving_faces.remove(&second_face);
-                surviving_faces.insert(joined);
+                surviving_faces.insert(outcome.union);
+                self.edge_kill(edge);
             }
         }
         surviving_faces.into_iter().collect()
@@ -477,7 +485,7 @@ mod tests {
 
     use glam::{Vec2, Vec3};
 
-    use super::TriangleFillParams;
+    use super::{TriangleFillParams, TriangleFillResult};
     use crate::loopmesh::*;
 
     impl LoopMesh {
@@ -1877,6 +1885,194 @@ mod tests {
         assert_eq!(observed[0].1, ["rC", "Bq"]);
         assert_eq!(observed[1].0, ["ABCpr", "ABpqr"]);
         assert_eq!(observed[1].1, ["Ap", "Br"]);
+    }
+
+    /// A fill whose sides find older edges. An edge listed in `older` is created
+    /// first and is not an input edge, so where it is parallel to an input edge
+    /// the fill uses it instead, as a fill edge (§5). A face on such an edge is
+    /// then joined to the fill by the dissolve pass.
+    struct FillOverOlderEdges {
+        mesh: LoopMesh,
+        verts: Vec<VertexKey>,
+        older: Vec<EdgeKey>,
+        input: Vec<EdgeKey>,
+    }
+
+    impl FillOverOlderEdges {
+        fn new(positions: &[(f32, f32)], older: &[[usize; 2]], input: &[[usize; 2]]) -> Self {
+            let mut mesh = LoopMesh::new();
+            let verts: Vec<VertexKey> = positions
+                .iter()
+                .map(|&(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)))
+                .collect();
+            let [older, input] = [older, input].map(|endpoints| {
+                endpoints
+                    .iter()
+                    .map(|&ends| {
+                        mesh.create_edge(ends.map(|end| verts[end]), EdgeCreateFlags::NONE)
+                    })
+                    .collect()
+            });
+            Self {
+                mesh,
+                verts,
+                older,
+                input,
+            }
+        }
+
+        /// A face on the first edge found between each pair of `corners`, which is
+        /// the older one of two that are parallel.
+        fn add_face(&mut self, corners: &[usize]) -> FaceKey {
+            let corners: Vec<VertexKey> = corners.iter().map(|&index| self.verts[index]).collect();
+            self.mesh.face_create_verts(&corners, FaceCreateFlags::NONE)
+        }
+
+        fn dissolved_fill(&mut self) -> TriangleFillResult {
+            let result = self.mesh.triangle_fill(
+                &self.input,
+                &TriangleFillParams {
+                    use_dissolve: true,
+                    normal: Some(Vec3::NEG_Z),
+                    ..Default::default()
+                },
+            );
+            self.mesh.validate_topology();
+            result
+        }
+
+        fn corners(&self, face: FaceKey) -> Vec<usize> {
+            vertex_indices(&self.verts, &self.mesh.face_vert_keys(face))
+        }
+
+        /// How many faces the edge has, or `None` if it is gone.
+        fn face_count_on(&self, edge: EdgeKey) -> Option<usize> {
+            self.mesh.edges.try_get(edge)?;
+            Some(self.mesh.edge_loop_keys(edge).len())
+        }
+    }
+
+    /// Vertices 0 to 2 make a triangle that a fill facing −Z runs 2 → 0 → 1. The
+    /// rest are corners for faces beside it.
+    const TRIANGLE_AND_SPARES: [(f32, f32); 5] = [
+        (0.0, 2.0),
+        (2.0, 0.0),
+        (-2.0, -1.0),
+        (3.0, -3.0),
+        (-3.0, 3.0),
+    ];
+
+    /// Vertices 0 to 3 make a quad whose fill facing −Z is 1 → 0 → 3 and
+    /// 2 → 1 → 3. Vertex 4 is a corner for a face beside it.
+    const QUAD_AND_SPARE: [(f32, f32); 5] =
+        [(0.0, 2.0), (-2.0, 0.0), (0.0, -2.0), (2.0, 0.0), (3.0, 3.0)];
+
+    #[test]
+    fn dissolve_keeps_an_input_edge_two_joined_faces_share() {
+        // §7: the fill triangle and the quad share the run 0-1-2. They join at the
+        // older 0-1, which is killed, and the input edge 1-2 stays as a wire. The
+        // union runs as the triangle does and takes its data, whichever way the
+        // quad runs, since the triangle is on the edge's radial entry.
+        for quad in [[1, 0, 3, 2], [0, 1, 2, 3]] {
+            let mut fill = FillOverOlderEdges::new(&TRIANGLE_AND_SPARES, &[[0, 1]], &TRIANGLE_RING);
+            let quad_face = fill.add_face(&quad);
+            fill.mesh.set_face_material_index(quad_face, 3);
+            let result = fill.dissolved_fill();
+
+            assert_eq!(fill.mesh.face_keys(), result.faces(), "quad {quad:?}");
+            assert_eq!(result.faces().len(), 1, "quad {quad:?}");
+            assert_eq!(fill.corners(result.faces()[0]), [2, 0, 3], "quad {quad:?}");
+            assert_eq!(fill.mesh.face_material_index(result.faces()[0]), 0);
+            assert!(result.edges().is_empty());
+            assert_eq!(fill.face_count_on(fill.older[0]), None);
+            assert_eq!(
+                [0, 1, 2].map(|side| fill.face_count_on(fill.input[side])),
+                [Some(0), Some(0), Some(1)],
+                "faces on the input edges, quad {quad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dissolve_keeps_a_vertex_two_joined_faces_enclose() {
+        // §7: the two triangles join at the older 1-3, and the quad they make
+        // shares the run 0-1-2-3 with the pentagon. Only that run meets vertex 2,
+        // which stays with its two input edges.
+        let mut fill = FillOverOlderEdges::new(&QUAD_AND_SPARE, &[[1, 3], [0, 1]], &QUAD_RING);
+        fill.add_face(&[0, 1, 2, 3, 4]);
+        let result = fill.dissolved_fill();
+
+        assert_eq!(fill.mesh.vertex_count(), 5, "no vertex is removed");
+        assert_eq!(fill.mesh.face_keys(), result.faces());
+        assert_eq!(result.faces().len(), 1);
+        assert_eq!(fill.corners(result.faces()[0]), [0, 3, 4]);
+        assert!(result.edges().is_empty());
+        assert_eq!(
+            [0, 1, 2, 3].map(|side| fill.face_count_on(fill.input[side])),
+            [Some(0), Some(0), Some(0), Some(1)],
+            "faces on the input edges"
+        );
+    }
+
+    #[test]
+    fn dissolve_keeps_a_fill_edge_it_has_passed() {
+        // §7: at the older 0-1 the triangle 1 → 0 → 3 and the pentagon also meet
+        // at vertex 3, so the join is refused. The triangles then join at 1-3, and
+        // their quad joins the pentagon at the older 2-3. The run they share takes
+        // in 0-1, which is not tried again and stays as a wire fill edge.
+        let mut fill =
+            FillOverOlderEdges::new(&QUAD_AND_SPARE, &[[0, 1], [1, 3], [2, 3]], &QUAD_RING);
+        fill.add_face(&[0, 1, 2, 3, 4]);
+        let result = fill.dissolved_fill();
+
+        assert_eq!(fill.mesh.face_keys(), result.faces());
+        assert_eq!(result.faces().len(), 1);
+        assert_eq!(fill.corners(result.faces()[0]), [0, 3, 4]);
+        assert_eq!(result.edges(), [fill.older[0]]);
+        assert_eq!(
+            [0, 1, 2].map(|index| fill.face_count_on(fill.older[index])),
+            [Some(0), None, None],
+            "faces on the older edges"
+        );
+    }
+
+    #[test]
+    fn dissolve_keeps_a_union_that_repeats_a_face() {
+        // §7: the triangles join into a quad on the corners of a face that is
+        // there already. Both stay, and only the union is a fill face.
+        let mut fill = FillOverOlderEdges::new(&QUAD_AND_SPARE, &[], &QUAD_RING);
+        let quad_face = fill.add_face(&[0, 1, 2, 3]);
+        let result = fill.dissolved_fill();
+
+        assert_eq!(fill.mesh.face_count(), 2, "the old face and the union");
+        assert_eq!(result.faces().len(), 1);
+        assert_ne!(result.faces()[0], quad_face);
+        assert_eq!(fill.corners(result.faces()[0]), [2, 1, 0, 3]);
+        assert_eq!(fill.corners(quad_face), [0, 1, 2, 3]);
+        assert!(result.edges().is_empty());
+        assert_eq!(fill.mesh.edge_count(), 4);
+    }
+
+    #[test]
+    fn a_refused_join_leaves_the_second_face_reversed() {
+        // §7: the triangle and the pentagon both run the older edge 0 → 1, so the
+        // pentagon, second on the edge, is turned round first. They also meet at
+        // vertex 2, away from that edge, so the join is refused and nothing else
+        // changes. A pentagon that runs 1 → 0 is left alone.
+        for (pentagon, expected) in [
+            ([0, 1, 3, 2, 4], [0, 4, 2, 3, 1]),
+            ([1, 0, 4, 2, 3], [1, 0, 4, 2, 3]),
+        ] {
+            let mut fill = FillOverOlderEdges::new(&TRIANGLE_AND_SPARES, &[[0, 1]], &TRIANGLE_RING);
+            let pentagon_face = fill.add_face(&pentagon);
+            let result = fill.dissolved_fill();
+
+            assert_eq!(fill.corners(pentagon_face), expected);
+            assert_eq!(fill.mesh.face_count(), 2);
+            assert_eq!(result.faces().len(), 1);
+            assert_eq!(fill.corners(result.faces()[0]), [2, 0, 1]);
+            assert_eq!(result.edges(), fill.older);
+        }
     }
 
     #[test]
