@@ -5,191 +5,22 @@ use std::collections::{
 
 use glam::{Vec2, Vec3};
 
+use super::triangle_fill_sweep::fill_net;
 use crate::loopmesh::*;
-use crate::triangulate::{self, axis_dominant_basis, beautify_polygon, ear_clip};
-
-/// Order a vertex-key pair so the two orientations of an undirected edge give
-/// the same key.
-fn unordered_pair(a: VertexKey, b: VertexKey) -> (VertexKey, VertexKey) {
-    if a.as_usize() <= b.as_usize() {
-        (a, b)
-    } else {
-        (b, a)
-    }
-}
-
-/// Axis-aligned 2D bounding box of a component's projected vertices,
-/// used by the §1.2.3 hole-coalesce pass.
-#[derive(Copy, Clone, Debug)]
-struct BoundingBox2D {
-    min: Vec2,
-    max: Vec2,
-}
-
-impl BoundingBox2D {
-    fn empty() -> Self {
-        Self {
-            min: Vec2::splat(f32::INFINITY),
-            max: Vec2::splat(f32::NEG_INFINITY),
-        }
-    }
-
-    fn expand(&mut self, p: Vec2) {
-        self.min = self.min.min(p);
-        self.max = self.max.max(p);
-    }
-
-    fn union(&mut self, other: &BoundingBox2D) {
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
-    }
-
-    fn overlaps(&self, other: &BoundingBox2D) -> bool {
-        self.min.x <= other.max.x
-            && other.min.x <= self.max.x
-            && self.min.y <= other.max.y
-            && other.min.y <= self.max.y
-    }
-
-    fn area(&self) -> f32 {
-        let extent = (self.max - self.min).max(Vec2::ZERO);
-        extent.x * extent.y
-    }
-}
-
-/// Twice the signed area of a polygon, positive when it runs counter-clockwise.
-/// Measured from its first corner, so that a small polygon far from the origin
-/// keeps its sign.
-fn twice_signed_area(polygon: &[Vec2]) -> f32 {
-    let origin = polygon[0];
-    polygon[1..]
-        .windows(2)
-        .map(|side| (side[0] - origin).perp_dot(side[1] - origin))
-        .sum()
-}
-
-/// Triangulate a bridged keyhole polygon (§1.2.4) — a simple polygon whose
-/// vertex sequence may repeat the two bridge endpoints — by ear-clipping with a
-/// **full** interior-vertex rejection test. Unlike the single-loop ear-clip,
-/// every candidate ear is checked against *all* remaining vertices (not only
-/// reflex ones), which is what keeps any ear from escaping across the hole: a
-/// hole-loop vertex inside a candidate triangle always rejects it. Emits index
-/// triples into `coords`.
-///
-/// Accepts a polygon of either winding, and every triangle turns the way the
-/// polygon does: facing them along the fill normal (§3.3) is the caller's job.
-/// Produces *a* valid triangulation of the region-with-holes (§1.1 "any valid
-/// triangulation"), leaving the hole empty.
-fn triangle_fill_ear_clip_with_holes(coords: &[Vec2], out_tris: &mut Vec<[u32; 3]>) {
-    let n = coords.len();
-    if n < 3 {
-        return;
-    }
-
-    // Signed area: positive ⇒ CCW. The interior of a convex corner is on the
-    // left for a CCW polygon, on the right for CW; `interior_sign` carries that
-    // so the ear/inclusion tests work for either winding.
-    let interior_sign = if twice_signed_area(coords) >= 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
-
-    let cross = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-    // Strict point-in-triangle (apex `b`, neighbours `a`,`c`) for the polygon's
-    // winding. A point shared with a triangle corner is treated as outside so a
-    // repeated bridge vertex never rejects its own ear.
-    let point_in_tri = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| {
-        let d1 = interior_sign * cross(a, b, p);
-        let d2 = interior_sign * cross(b, c, p);
-        let d3 = interior_sign * cross(c, a, p);
-        d1 > 1e-9 && d2 > 1e-9 && d3 > 1e-9
-    };
-
-    let mut next: Vec<usize> = (0..n).map(|i| (i + 1) % n).collect();
-    let mut prev: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
-    let mut remaining = n;
-    let mut cursor = 0usize;
-    let mut guard = 0usize;
-    let guard_limit = n * n + n;
-
-    while remaining > 3 {
-        guard += 1;
-        if guard > guard_limit {
-            break;
-        }
-        let i_prev = prev[cursor];
-        let i_next = next[cursor];
-        let a = coords[i_prev];
-        let b = coords[cursor];
-        let c = coords[i_next];
-
-        // Convex (an ear must turn toward the interior) and non-degenerate.
-        let turn = interior_sign * cross(a, b, c);
-        let is_convex = turn > 1e-12;
-
-        let mut is_ear = is_convex;
-        if is_ear {
-            // Full inclusion test: reject if any *other* remaining vertex lies
-            // strictly inside the candidate triangle (§1.2.4 hole guard).
-            let mut probe = next[i_next];
-            while probe != i_prev {
-                if probe != cursor
-                    && coords[probe] != a
-                    && coords[probe] != b
-                    && coords[probe] != c
-                    && point_in_tri(coords[probe], a, b, c)
-                {
-                    is_ear = false;
-                    break;
-                }
-                probe = next[probe];
-            }
-        }
-
-        if is_ear {
-            out_tris.push([i_prev as u32, cursor as u32, i_next as u32]);
-            next[i_prev] = i_next;
-            prev[i_next] = i_prev;
-            remaining -= 1;
-            cursor = i_prev;
-            guard = 0;
-        } else {
-            cursor = i_next;
-        }
-    }
-
-    if remaining == 3 {
-        let i_prev = prev[cursor];
-        let i_next = next[cursor];
-        out_tris.push([i_prev as u32, cursor as u32, i_next as u32]);
-    }
-}
-
-/// Projected bounding box of a single loop, for the §1.2.3 outer-loop ordering.
-fn loop_box(
-    mesh: &LoopMesh,
-    loop_verts: &[VertexKey],
-    project: &impl Fn(&LoopMesh, VertexKey) -> Vec2,
-) -> BoundingBox2D {
-    let mut bbox = BoundingBox2D::empty();
-    for &v in loop_verts {
-        bbox.expand(project(mesh, v));
-    }
-    bbox
-}
+use crate::triangulate::{axis_dominant_basis_negated, beautify_polygon_protected};
 
 /// §3.2 step 4: a fill normal, supplied or derived, whose squared length is not
 /// above this, NaN included, is replaced by +Z.
 const MIN_FILL_NORMAL_LEN_SQ: f32 = 1e-35;
 
 /// The zero guard of §3.2 step 4, for a supplied vector and a derived sum
-/// alike.
+/// alike. The components are multiplied by the reciprocal of the length and not
+/// divided by it: the last bit can order vertices that are level (§3.4).
 fn normalize_or_plus_z(vector: Vec3) -> Vec3 {
     let length_squared = vector.length_squared();
     // Tested with `>` so that a NaN length falls to +Z as well.
     if length_squared > MIN_FILL_NORMAL_LEN_SQ {
-        vector / length_squared.sqrt()
+        vector * (1.0 / length_squared.sqrt())
     } else {
         Vec3::Z
     }
@@ -239,14 +70,9 @@ impl InputEdgesAtVertex {
 /// §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TriangleFillParams {
-    /// When set, run the beautify edge-rotation pass after the raw fill (§6):
-    /// rotate the fill's interior diagonals toward a Delaunay-like
-    /// triangulation, before the §7 dissolve (so beautify runs before dissolve
-    /// when both flags are set). Applied to the whole fill region — the
-    /// single-loop (no-holes) fill and the bridged with-holes/keyhole fill
-    /// (§1.2.4) alike; on the keyhole, the region's loop edges, hole rims, and
-    /// the zero-width bridge slit are protected so only genuine interior
-    /// diagonals rotate and no diagonal escapes into the hole.
+    /// When set, rotate the fill's interior diagonals toward better-shaped
+    /// triangles after the raw fill (§6) and before any dissolve. Input edges
+    /// stay as they are.
     pub use_beauty: bool,
     /// When set, dissolve the fill's new interior edges into larger n-gons
     /// after the fill (§7).
@@ -264,10 +90,10 @@ pub struct TriangleFillParams {
     pub normal: Option<Vec3>,
 }
 
-/// The `geom.out` of [`LoopMesh::triangle_fill`]: every **new** interior edge
-/// and **new** fill face the operator created (§1). Input boundary edges are
-/// never reported. After a dissolve pass the surviving joined faces and
-/// surviving fill edges are reported.
+/// The `geom.out` of [`LoopMesh::triangle_fill`]: the fill faces and those of
+/// their sides that are not input edges, whether the fill created them or found
+/// them in the mesh (§5). After a dissolve pass, the joined faces and the fill
+/// edges left. Both lists are in storage order.
 #[derive(Clone, Debug, Default)]
 pub struct TriangleFillResult {
     edges: Vec<EdgeKey>,
@@ -287,41 +113,37 @@ impl TriangleFillResult {
 }
 
 impl LoopMesh {
-    /// Span the empty region bounded by an undirected set of `edges` with
-    /// triangles (§1). The operator never creates a vertex (every corner is
-    /// an existing input endpoint, §2) and never deletes an input edge.
+    /// Span the regions bounded by an undirected set of `edges` with triangles.
+    /// No vertex is created, and without `params.use_dissolve` nothing is removed
+    /// (§2).
     ///
     /// Algorithm in
     /// [`TRIANGLE_FILL.md`](../../../../bmesh-guides/operators/TRIANGLE_FILL.md):
-    /// the fill is a planar triangulation of the bounded region (§1.1 — the
-    /// contract is *any* valid triangulation, optionally beautified), the
-    /// projection plane comes from the derived or supplied normal (§3), the
-    /// faces across the input boundary edges vote once on the winding of the
-    /// whole call (§4), each triangle is materialised with the no-double edge
-    /// discipline (§5), and — when `params.use_dissolve` is set — the new
-    /// interior edges are JFKE-joined back into n-gons (§7).
     ///
-    /// A `params.normal` that is not exactly zero skips the §4 winding vote, and
-    /// the fill faces it, or +Z when it is too short to normalise or NaN;
-    /// [`TriangleFillParams::normal`] has the details.
+    /// - The fill plane and its facing come from `params.normal`, or from the
+    ///   input edges when that is absent or zero (§3).
+    /// - Dangling chains are trimmed, and connected components whose bounding
+    ///   boxes in the plane share a point are filled together (§1.2). The snap of
+    ///   §1.2.2 is not done: a loose end that touches an edge of its own component
+    ///   is trimmed like any other.
+    /// - Each such region is swept from top to bottom into triangles (§1.2.4). A
+    ///   loop inside another is a hole and stays empty, and so does the gap
+    ///   between loops side by side. If a vertex of the region has three or more
+    ///   input edges, its holes are usually filled as well.
+    /// - The faces already on the input edges vote once on the winding of the
+    ///   whole call, unless the normal was supplied (§4).
+    /// - `params.use_beauty` and `params.use_dissolve` refine the fill (§6, §7).
+    ///   A dissolve can remove input edges and vertices that two joined faces
+    ///   enclose, because [`Self::faces_join`] deletes them.
     ///
-    /// **Scope:** a single simple closed loop rides the fast path
-    /// ([`Self::triangle_fill_order_single_loop`] → ear-clip). An edge set
-    /// that is *not* one simple closed loop — multiple disjoint loops, an
-    /// annulus/hole, an open chain, or loose edges (§8) — is handled by the
-    /// region-discovery path (§1.2): connected-component labelling (§1.2.1),
-    /// loose-edge / dangling-chain trim (§1.2.2), bounding-box coalescing of
-    /// components into fill regions (§1.2.3), and a with-holes fill that leaves
-    /// an enclosed inner loop empty (§1.2.4). Multiple disjoint regions are
-    /// triangulated independently in the one call and share its normal and its
-    /// §4 vote; loose edges create nothing.
+    /// Faces are created in the order the sweep emits the triangles, and each
+    /// one's closing side before its other two. The result lists edges and faces
+    /// in storage order, which differs from that when the mesh has free slots or
+    /// the fill uses an edge or face that was already there (§5).
     ///
-    /// **`use_beauty`:** when set, the beautify post-pass (§6) rotates the
-    /// fill's interior diagonals toward a Delaunay-like triangulation before the
-    /// §7 dissolve. Applied to the whole fill region — both the single-loop
-    /// (no-holes) fill and the bridged with-holes/keyhole fill (§1.2.4); on the
-    /// keyhole, loop edges, hole rims, and the bridge slit are protected so only
-    /// interior diagonals rotate.
+    /// Nothing is filled when the edges bound no region, or when one vertex has
+    /// 252 or more input edges (§1.2.2). An edge that `edges` names more than once
+    /// counts once.
     pub fn triangle_fill(
         &mut self,
         edges: &[EdgeKey],
@@ -352,44 +174,18 @@ impl LoopMesh {
             _ => (self.triangle_fill_derive_normal(edges), true),
         };
 
+        // The input edges alone while the net is read and the vote is taken. The
+        // fill edges join them below, so that each is listed once.
+        let mut accounted_edges: HashSet<EdgeKey> = HashSet::with_capacity(3 * edges.len());
+
         // Every region is triangulated before any face is created: the §4 vote
         // is over all of them and must see only the faces the call started with.
-        let mut fill_triangles: Vec<[VertexKey; 3]> = Vec::new();
-        let mut bridge_pairs: Vec<(VertexKey, VertexKey)> = Vec::new();
-        if let Some(loop_verts) = self.triangle_fill_order_single_loop(edges) {
-            // Fast path: the whole edge set is one simple closed loop.
-            self.triangle_fill_region(
-                &[loop_verts],
-                fill_normal,
-                params,
-                &mut fill_triangles,
-                &mut bridge_pairs,
-            );
-        } else {
-            // §1.2 region-discovery path: multiple loops, an annulus/hole, an
-            // open chain, or loose edges. Decompose the net into regions, trim
-            // dangling edges, and fill each region (holes left empty).
-            for region_loops in self.triangle_fill_discover_regions(edges, fill_normal) {
-                self.triangle_fill_region(
-                    &region_loops,
-                    fill_normal,
-                    params,
-                    &mut fill_triangles,
-                    &mut bridge_pairs,
-                );
-            }
-        }
-
-        if fill_triangles.is_empty() {
-            return result;
-        }
-
-        // Every edge the fill need not report as new. It starts as the input
-        // edges, which pre-existed and must survive the dissolve pass (§7), and
-        // is exactly those while the vote reads it. The capacity also holds the
-        // interior edges of any region with at most one hole.
-        let mut accounted_edges: HashSet<EdgeKey> = HashSet::with_capacity(2 * edges.len());
-        accounted_edges.extend(edges.iter().copied());
+        let mut fill_triangles = self.triangle_fill_triangulate(
+            edges,
+            fill_normal,
+            params.use_beauty,
+            &mut accounted_edges,
+        );
 
         // §4 — one decision for the call, and only for a derived normal.
         if normal_was_derived && self.triangle_fill_winding_vote(&accounted_edges, &fill_triangles)
@@ -399,559 +195,117 @@ impl LoopMesh {
             }
         }
 
-        // §5 — materialise each triangle with no-double edge creation. An edge
-        // is interior iff it is not one of the input edges.
-        let mut interior_edges: Vec<EdgeKey> = Vec::new();
-        let mut created_faces: Vec<FaceKey> = Vec::with_capacity(fill_triangles.len());
-        for triangle in &fill_triangles {
-            let face = self.face_create_verts(triangle, FaceCreateFlags::NO_DUPLICATE);
-            created_faces.push(face);
-            for edge in self.face_edge_keys(face) {
-                if accounted_edges.insert(edge) {
-                    interior_edges.push(edge);
+        let mut interior_edges: Vec<EdgeKey> = Vec::with_capacity(fill_triangles.len());
+        let mut fill_faces: Vec<FaceKey> = Vec::with_capacity(fill_triangles.len());
+        for &[first, second, third] in &fill_triangles {
+            // The closing side comes first, which fixes the storage order of new
+            // edges and their place on the disk cycles (§5).
+            let [closing, leading, trailing] = [[third, first], [first, second], [second, third]]
+                .map(|ends| self.create_edge(ends, EdgeCreateFlags::NO_DUPLICATE));
+            for side in [closing, leading, trailing] {
+                if accounted_edges.insert(side) {
+                    interior_edges.push(side);
                 }
             }
+            fill_faces.push(self.face_create(
+                &[first, second, third],
+                &[leading, trailing, closing],
+                FaceCreateFlags::NO_DUPLICATE,
+            ));
         }
 
+        interior_edges.sort_unstable_by_key(|edge| edge.as_usize());
         if params.use_dissolve {
-            // Seed the survivor set with *every* fill face just created, so a
-            // face whose edges are never visited as a manifold interior edge
-            // (e.g. the lone triangle of a 3-edge loop) is still reported in
-            // geom.out (§1/§7).
-            //
-            // §7/§8 — the §1.2.4 bridge edges, which join a hole rim into the
-            // outer boundary, are protected from the pass. JFKE-joining across
-            // one would merge the hole rim into the outer disk and fill the
-            // hole; keeping it as a surviving slit edge leaves the dissolved
-            // annulus with its hole empty (χ = 0). Only a region with holes has
-            // any.
-            let protected_edges: HashSet<EdgeKey> = bridge_pairs
-                .iter()
-                .filter_map(|&(outer_vertex, hole_vertex)| {
-                    self.query_edge_exists(outer_vertex, hole_vertex)
-                })
-                .collect();
-            self.triangle_fill_dissolve(
-                &interior_edges,
-                created_faces,
-                &protected_edges,
-                &mut result,
-            );
-        } else {
-            result.faces = created_faces;
-            result.edges = interior_edges;
+            fill_faces = self.triangle_fill_dissolve(&interior_edges, fill_faces);
+            // No edge is created while faces are joined, so a key that is still
+            // live names the same fill edge.
+            interior_edges.retain(|&edge| self.edges.try_get(edge).is_some());
         }
-
+        fill_faces.sort_unstable_by_key(|face| face.as_usize());
+        // Two triangles on the same three vertices share one face.
+        fill_faces.dedup();
+        result.edges = interior_edges;
+        result.faces = fill_faces;
         result
     }
 
-    /// Triangulate one region — an outer loop plus zero or more enclosed hole
-    /// loops (§1.2.4) — appending its triangles, wound to face the fill normal
-    /// (§3.3), and its bridge pairs to the caller's accumulators. Creates no
-    /// face: the winding is settled only by the call-wide §4 vote. The fill is a
-    /// planar triangulation of the outer-with-holes region; a hole is bridged
-    /// into the outer boundary so the band between them is tiled while the hole
-    /// stays empty.
-    ///
-    /// `region_loops[0]` is the outer loop; `region_loops[1..]` are holes. A
-    /// single-loop region (no holes) is the §1.1 simple-polygon case.
-    fn triangle_fill_region(
-        &self,
-        region_loops: &[Vec<VertexKey>],
-        fill_normal: Vec3,
-        params: &TriangleFillParams,
-        fill_triangles: &mut Vec<[VertexKey; 3]>,
-        bridge_pairs: &mut Vec<(VertexKey, VertexKey)>,
-    ) {
-        let outer = &region_loops[0];
-        if outer.len() < 3 {
-            return;
-        }
-
-        // This frame's third axis is `+fill_normal` (`axis_u × axis_w =
-        // fill_normal`), the opposite of the one §3.3 describes, whose third
-        // axis is `-n` and whose sweep emits clockwise triangles. Here a
-        // triangle must wind counter-clockwise in the projection to face `+n`.
-        let (axis_u, axis_w) = axis_dominant_basis(fill_normal);
-        let project = |mesh: &LoopMesh, v: VertexKey| {
-            let p = mesh.vertex_position(v);
-            Vec2::new(axis_u.dot(p), axis_w.dot(p))
-        };
-
-        // §1.2.4 — bridge each hole loop into the outer boundary, yielding a
-        // single simple-polygon vertex sequence whose triangulation leaves the
-        // hole empty. With no holes this is just the outer loop verbatim.
-        let has_holes = region_loops.len() > 1;
-        let (sweep_verts, region_bridges) = self.triangle_fill_bridge_holes(region_loops, &project);
-        let projected: Vec<Vec2> = sweep_verts.iter().map(|&v| project(self, v)).collect();
-
-        let mut tris: Vec<[u32; 3]> = Vec::with_capacity(sweep_verts.len());
-        if has_holes {
-            // A bridged keyhole is a simple polygon, but its repeated bridge
-            // vertices and zero-width slit defeat the single-loop ear-clip's
-            // convex-skip fast path (§1.2.4 needs the interior-vertex test to
-            // run against *every* candidate, not only reflex ones). Use the
-            // full-inclusion triangulator so no ear escapes across the hole.
-            triangle_fill_ear_clip_with_holes(&projected, &mut tris);
-        } else {
-            ear_clip(&projected, 0, &mut tris);
-        }
-        if tris.is_empty() {
-            return;
-        }
-
-        // §6 — beautify post-pass: rotate the fill's interior diagonals toward
-        // a Delaunay-like triangulation before any faces are materialised. Only
-        // which interior diagonals exist changes; the boundary edges and the
-        // vertex set are untouched. Mutating `tris` here (before face creation,
-        // hence before the §7 dissolve in `triangle_fill`) is what satisfies
-        // §6's "beautify before dissolve" ordering.
-        if params.use_beauty {
-            if has_holes {
-                // The bridged keyhole is one polygon, but its sequence repeats
-                // the two bridge endpoints and carries a zero-width slit, so the
-                // simple-polygon index-adjacency perimeter rule is unsafe (it
-                // could rotate a diagonal into the slit or across the hole).
-                // Drive beautify with an explicit boundary predicate over the
-                // region's *actual* loop edges (outer loop + every hole rim),
-                // keyed on VertexKey so a vertex repeated at several sweep
-                // indices is protected at all of them. Beautify then only
-                // rotates genuine interior diagonals (§6).
-                let boundary_pairs = self.triangle_fill_boundary_pairs(region_loops);
-                let is_boundary = |a: u32, b: u32| {
-                    let va = sweep_verts[a as usize];
-                    let vb = sweep_verts[b as usize];
-                    // A repeated bridge vertex at two distinct sweep indices is
-                    // a zero-width slit edge — always fixed.
-                    va == vb || boundary_pairs.contains(&unordered_pair(va, vb))
-                };
-                triangulate::beautify_polygon_protected(&projected, &mut tris, is_boundary);
-            } else {
-                beautify_polygon(&projected, &mut tris);
-            }
-        }
-
-        // §3.3 — turn the triangles over when they face away from the fill
-        // normal. In a region that does not cross itself they all share one
-        // turn, but which one depends on the triangulator: `ear_clip` returns
-        // them clockwise from either walk of the loop, and a bridged region's
-        // follow its chain. So the turn is read off the triangles themselves.
-        // This follows beautify, whose choice among equal-cost swaps depends on
-        // the triangles' corner order. A region with no projected area has no
-        // side to turn and keeps its walk order.
-        let twice_facing_area: f32 = tris
-            .iter()
-            .map(|tri| twice_signed_area(&tri.map(|corner| projected[corner as usize])))
-            .sum();
-        if twice_facing_area < 0.0 {
-            for tri in &mut tris {
-                tri.swap(1, 2);
-            }
-        }
-
-        // A bridge introduces the same vertex twice in `sweep_verts`; a triangle
-        // that would collapse onto a repeated vertex is degenerate (zero area
-        // in the band) and is dropped rather than creating a self-edge. It
-        // takes no vote with it: its two remaining sides are one edge run both
-        // ways, which cancel.
-        fill_triangles.reserve(tris.len());
-        fill_triangles.extend(
-            tris.iter()
-                .map(|tri| tri.map(|corner| sweep_verts[corner as usize]))
-                .filter(|&[first, second, third]| {
-                    first != second && second != third && third != first
-                }),
-        );
-        bridge_pairs.extend(region_bridges);
-    }
-
-    /// §1.2.4 — splice every hole loop of a region into its outer loop with a
-    /// bridge diagonal, producing a single simple-polygon vertex sequence. The
-    /// bridge re-enters the outer chain so the band between outer and hole is
-    /// fillable while the hole interior is left empty. Each hole is wound
-    /// opposite to the outer loop (in projection) so the bridged polygon stays
-    /// simple.
-    ///
-    /// Returns the spliced chain and, for each hole, the undirected VertexKey
-    /// pair of its bridge endpoints (outer vertex, hole vertex). Those pairs are
-    /// the bridge/slit edges the §7 dissolve must protect: a bridge separates the
-    /// band from the hole, so joining across it would merge the hole rim into the
-    /// outer disk and fill the hole (§8 requires the hole to stay empty).
-    fn triangle_fill_bridge_holes(
-        &self,
-        region_loops: &[Vec<VertexKey>],
-        project: &impl Fn(&LoopMesh, VertexKey) -> Vec2,
-    ) -> (Vec<VertexKey>, Vec<(VertexKey, VertexKey)>) {
-        let mut chain: Vec<VertexKey> = region_loops[0].clone();
-        let mut bridge_pairs: Vec<(VertexKey, VertexKey)> = Vec::new();
-        if region_loops.len() == 1 {
-            return (chain, bridge_pairs);
-        }
-
-        let outer_ccw = self.triangle_fill_loop_is_ccw(&chain, project);
-        for hole in &region_loops[1..] {
-            if hole.len() < 3 {
-                continue;
-            }
-            // Wind the hole opposite to the outer loop so the bridged polygon
-            // is simple (the band stays on one side of the bridge).
-            let mut hole_seq = hole.clone();
-            if self.triangle_fill_loop_is_ccw(&hole_seq, project) == outer_ccw {
-                hole_seq.reverse();
-            }
-
-            // Bridge at the closest outer/hole vertex pair (a short bridge is
-            // the least likely to cross the band geometry).
-            let (outer_index, hole_index) =
-                self.triangle_fill_closest_pair(&chain, &hole_seq, project);
-            bridge_pairs.push(unordered_pair(chain[outer_index], hole_seq[hole_index]));
-
-            // Splice: ... outer[outer_index], hole[hole_index..], hole[hole_index],
-            // outer[outer_index] ... — the repeated outer and hole vertices are
-            // the two bridge endpoints, traversed out along the bridge, around
-            // the hole, and back.
-            let mut spliced: Vec<VertexKey> = Vec::with_capacity(chain.len() + hole_seq.len() + 2);
-            spliced.extend_from_slice(&chain[..=outer_index]);
-            for offset in 0..hole_seq.len() {
-                spliced.push(hole_seq[(hole_index + offset) % hole_seq.len()]);
-            }
-            spliced.push(hole_seq[hole_index]);
-            spliced.extend_from_slice(&chain[outer_index..]);
-            chain = spliced;
-        }
-        (chain, bridge_pairs)
-    }
-
-    /// Collect every region-boundary edge as an undirected VertexKey pair: the
-    /// outer loop's edges and every hole rim's edges (§1.2.4). The §6 beautify
-    /// pass treats these as fixed — it may rotate only genuine interior
-    /// diagonals, never a loop edge — which is what keeps a rotation from
-    /// escaping the region or covering a hole.
-    fn triangle_fill_boundary_pairs(
-        &self,
-        region_loops: &[Vec<VertexKey>],
-    ) -> std::collections::HashSet<(VertexKey, VertexKey)> {
-        let mut pairs = std::collections::HashSet::new();
-        for loop_verts in region_loops {
-            let n = loop_verts.len();
-            if n < 2 {
-                continue;
-            }
-            for i in 0..n {
-                let a = loop_verts[i];
-                let b = loop_verts[(i + 1) % n];
-                pairs.insert(unordered_pair(a, b));
-            }
-        }
-        pairs
-    }
-
-    /// True when the loop runs counter-clockwise in the projection plane.
-    fn triangle_fill_loop_is_ccw(
-        &self,
-        loop_verts: &[VertexKey],
-        project: &impl Fn(&LoopMesh, VertexKey) -> Vec2,
-    ) -> bool {
-        let projected: Vec<Vec2> = loop_verts.iter().map(|&v| project(self, v)).collect();
-        twice_signed_area(&projected) > 0.0
-    }
-
-    /// Index pair `(outer_index, hole_index)` minimising the projected
-    /// distance between an outer-loop vertex and a hole-loop vertex — the
-    /// bridge endpoints for [`Self::triangle_fill_bridge_holes`].
-    fn triangle_fill_closest_pair(
-        &self,
-        outer: &[VertexKey],
-        hole: &[VertexKey],
-        project: &impl Fn(&LoopMesh, VertexKey) -> Vec2,
-    ) -> (usize, usize) {
-        let mut best = (0usize, 0usize);
-        let mut best_dist = f32::INFINITY;
-        for (oi, &ov) in outer.iter().enumerate() {
-            let op = project(self, ov);
-            for (hi, &hv) in hole.iter().enumerate() {
-                let dist = op.distance_squared(project(self, hv));
-                if dist < best_dist {
-                    best_dist = dist;
-                    best = (oi, hi);
-                }
-            }
-        }
-        best
-    }
-
-    /// §1.2.1–§1.2.3 — decompose the input edge net into fill regions. Each
-    /// returned region is a list of closed loops: index 0 the outer loop, the
-    /// rest enclosed holes. Loose edges and dangling chains (§1.2.2) are
-    /// trimmed and contribute no region.
-    fn triangle_fill_discover_regions(
+    /// The fill's triangles in creation order, each wound to face `fill_normal`,
+    /// before the §4 vote. Collects the distinct input edges in `input_edges`.
+    fn triangle_fill_triangulate(
         &self,
         edges: &[EdgeKey],
         fill_normal: Vec3,
-    ) -> Vec<Vec<Vec<VertexKey>>> {
-        // §1.2.2 — iterative leaf-trim: repeatedly drop every edge incident to
-        // a valence-1 vertex until only edges that lie on a cycle survive.
-        let mut surviving: Vec<EdgeKey> = Vec::new();
-        let mut degree: HashMap<VertexKey, u32> = HashMap::new();
+        use_beauty: bool,
+        input_edges: &mut HashSet<EdgeKey>,
+    ) -> Vec<[VertexKey; 3]> {
+        // §3.4 normalises the fill normal once more than §3.2 does. The frame's
+        // third axis is `-fill_normal`, so the sweep's clockwise triangles face
+        // `+fill_normal`.
+        let (x_axis, y_axis) = axis_dominant_basis_negated(normalize_or_plus_z(fill_normal));
+
+        // The net in visit order (§3.1), its vertices numbered from zero.
+        let mut vertices: Vec<VertexKey> = Vec::with_capacity(edges.len());
+        let mut positions: Vec<Vec2> = Vec::with_capacity(edges.len());
+        let mut index_of: HashMap<VertexKey, u32> = HashMap::with_capacity(edges.len());
+        let mut net: Vec<[u32; 2]> = Vec::with_capacity(edges.len());
         for &edge in edges {
-            let [v0, v1] = self.edge_vert_keys(edge);
-            if v0 == v1 {
+            let ends = self.edge_vert_keys(edge);
+            if !input_edges.insert(edge) || ends[0] == ends[1] {
                 continue;
             }
-            surviving.push(edge);
-            *degree.entry(v0).or_default() += 1;
-            *degree.entry(v1).or_default() += 1;
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let mut kept: Vec<EdgeKey> = Vec::with_capacity(surviving.len());
-            for &edge in &surviving {
-                let [v0, v1] = self.edge_vert_keys(edge);
-                if degree[&v0] == 1 || degree[&v1] == 1 {
-                    *degree.get_mut(&v0).unwrap() -= 1;
-                    *degree.get_mut(&v1).unwrap() -= 1;
-                    changed = true;
-                } else {
-                    kept.push(edge);
-                }
-            }
-            surviving = kept;
-        }
-        if surviving.is_empty() {
-            return Vec::new();
+            net.push(ends.map(|vertex| {
+                *index_of.entry(vertex).or_insert_with(|| {
+                    let position = self.vertex_position(vertex);
+                    vertices.push(vertex);
+                    positions.push(Vec2::new(x_axis.dot(position), y_axis.dot(position)));
+                    vertices.len() as u32 - 1
+                })
+            }));
         }
 
-        // §1.2.1 — connected-component labelling over the surviving cycle
-        // edges, then order each component into its closed loops.
-        let mut component_of: HashMap<VertexKey, usize> = HashMap::new();
-        let mut adjacency: HashMap<VertexKey, smallvec::SmallVec<[VertexKey; 4]>> = HashMap::new();
-        for &edge in &surviving {
-            let [v0, v1] = self.edge_vert_keys(edge);
-            adjacency.entry(v0).or_default().push(v1);
-            adjacency.entry(v1).or_default().push(v0);
-        }
-        let mut component_loops: Vec<Vec<Vec<VertexKey>>> = Vec::new();
-        let mut stack: Vec<VertexKey> = Vec::new();
-        for &edge in &surviving {
-            let [seed, _] = self.edge_vert_keys(edge);
-            if component_of.contains_key(&seed) {
-                continue;
-            }
-            let component_index = component_loops.len();
-            let mut component_verts: Vec<VertexKey> = Vec::new();
-            stack.push(seed);
-            component_of.insert(seed, component_index);
-            while let Some(v) = stack.pop() {
-                component_verts.push(v);
-                for &neighbour in &adjacency[&v] {
-                    if !component_of.contains_key(&neighbour) {
-                        component_of.insert(neighbour, component_index);
-                        stack.push(neighbour);
-                    }
-                }
-            }
-            let loops = self.triangle_fill_extract_loops(&component_verts, &adjacency);
-            component_loops.push(loops);
-        }
+        let mut fill = fill_net(&positions, &net);
 
-        // §1.2.3 — coalesce components whose 2D bounding boxes overlap into one
-        // region (no point-in-polygon / nesting test), boxed in the fill plane.
-        self.triangle_fill_coalesce_regions(component_loops, fill_normal)
-    }
-
-    /// Order one component's vertices into its constituent closed loops. A
-    /// component is usually one loop; a figure-eight or multi-cycle component
-    /// yields several. Each loop walks degree-2 chains; higher-degree junctions
-    /// pick an unused incident edge.
-    fn triangle_fill_extract_loops(
-        &self,
-        component_verts: &[VertexKey],
-        adjacency: &HashMap<VertexKey, smallvec::SmallVec<[VertexKey; 4]>>,
-    ) -> Vec<Vec<VertexKey>> {
-        // Track unused undirected edges as a multiset of neighbour slots.
-        let mut remaining: HashMap<VertexKey, Vec<VertexKey>> = HashMap::new();
-        for &v in component_verts {
-            remaining.insert(v, adjacency[&v].to_vec());
-        }
-        let take_edge =
-            |remaining: &mut HashMap<VertexKey, Vec<VertexKey>>, from: VertexKey, to: VertexKey| {
-                if let Some(slots) = remaining.get_mut(&from) {
-                    if let Some(pos) = slots.iter().position(|&n| n == to) {
-                        slots.swap_remove(pos);
-                    }
-                }
-                if let Some(slots) = remaining.get_mut(&to) {
-                    if let Some(pos) = slots.iter().position(|&n| n == from) {
-                        slots.swap_remove(pos);
-                    }
-                }
+        if use_beauty {
+            for ends in &mut net {
+                ends.sort_unstable();
+            }
+            net.sort_unstable();
+            let is_input_side = |first: u32, second: u32| {
+                net.binary_search(&[first.min(second), first.max(second)])
+                    .is_ok()
             };
-
-        let mut loops: Vec<Vec<VertexKey>> = Vec::new();
-        for &start in component_verts {
-            while !remaining[&start].is_empty() {
-                let mut loop_verts: Vec<VertexKey> = vec![start];
-                let first_step = remaining[&start][0];
-                take_edge(&mut remaining, start, first_step);
-                let mut next = first_step;
-                while next != start {
-                    loop_verts.push(next);
-                    let following = remaining
-                        .get(&next)
-                        .and_then(|slots| slots.first().copied());
-                    let Some(following) = following else {
-                        break;
-                    };
-                    take_edge(&mut remaining, next, following);
-                    next = following;
-                }
-                if loop_verts.len() >= 3 && next == start {
-                    loops.push(loop_verts);
-                }
-            }
-        }
-        loops
-    }
-
-    /// §1.2.3 — group components into regions by transitive 2D bounding-box
-    /// overlap. The region's loops are concatenated with the largest-box loop
-    /// first (the outer loop); the rest are treated as holes by the fill.
-    fn triangle_fill_coalesce_regions(
-        &self,
-        component_loops: Vec<Vec<Vec<VertexKey>>>,
-        fill_normal: Vec3,
-    ) -> Vec<Vec<Vec<VertexKey>>> {
-        let component_count = component_loops.len();
-
-        let (axis_u, axis_w) = axis_dominant_basis(fill_normal);
-        let project = |mesh: &LoopMesh, v: VertexKey| {
-            let p = mesh.vertex_position(v);
-            Vec2::new(axis_u.dot(p), axis_w.dot(p))
-        };
-
-        let mut boxes: Vec<BoundingBox2D> = vec![BoundingBox2D::empty(); component_count];
-        for (i, loops) in component_loops.iter().enumerate() {
-            for loop_verts in loops {
-                for &v in loop_verts {
-                    boxes[i].expand(project(self, v));
-                }
+            for region in &fill.regions {
+                beautify_polygon_protected(
+                    &positions,
+                    &mut fill.triangles[region.clone()],
+                    is_input_side,
+                );
             }
         }
 
-        // Union-find by transitive box overlap.
-        let mut target: Vec<usize> = (0..component_count).collect();
-        fn find(target: &mut [usize], mut i: usize) -> usize {
-            while target[i] != i {
-                target[i] = target[target[i]];
-                i = target[i];
-            }
-            i
-        }
-        for a in 0..component_count {
-            for b in (a + 1)..component_count {
-                if boxes[a].overlaps(&boxes[b]) {
-                    let ra = find(&mut target, a);
-                    let rb = find(&mut target, b);
-                    if ra != rb {
-                        target[rb] = ra;
-                        let merged = boxes[rb];
-                        boxes[ra].union(&merged);
-                    }
-                }
-            }
-        }
-
-        // Gather each region's loops; order so the largest-box loop is first
-        // (the outer boundary, with the rest as holes).
-        // Indexed by root component so regions come out in component order.
-        let mut regions: Vec<Vec<Vec<VertexKey>>> = vec![Vec::new(); component_count];
-        for (i, loops) in component_loops.into_iter().enumerate() {
-            let root = find(&mut target, i);
-            regions[root].extend(loops);
-        }
-        let mut out: Vec<Vec<Vec<VertexKey>>> = Vec::new();
-        for mut loops in regions {
-            loops.retain(|l| l.len() >= 3);
-            if loops.is_empty() {
-                continue;
-            }
-            loops.sort_by(|a, b| {
-                let box_a = loop_box(self, a, &project);
-                let box_b = loop_box(self, b, &project);
-                box_b
-                    .area()
-                    .partial_cmp(&box_a.area())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            out.push(loops);
-        }
-        out
-    }
-
-    /// Order an undirected edge set into a single simple closed loop's vertex
-    /// cycle, or `None` if the edges do not form exactly one such loop (every
-    /// vertex must have degree exactly two within the set, and the set must be
-    /// a single connected cycle covering all its edges).
-    fn triangle_fill_order_single_loop(&self, edges: &[EdgeKey]) -> Option<Vec<VertexKey>> {
-        let mut adjacency: HashMap<VertexKey, smallvec::SmallVec<[VertexKey; 2]>> = HashMap::new();
-        for &edge in edges {
-            let [v0, v1] = self.edge_vert_keys(edge);
-            if v0 == v1 {
-                return None;
-            }
-            adjacency.entry(v0).or_default().push(v1);
-            adjacency.entry(v1).or_default().push(v0);
-        }
-        // A single simple cycle has every vertex at degree exactly two.
-        if adjacency.values().any(|neighbors| neighbors.len() != 2) {
-            return None;
-        }
-
-        // Walk from the first input edge's first vertex toward its second, so
-        // the loop order is fixed by the input rather than by hash order.
-        let start = self.edge_vert_keys(*edges.first()?)[0];
-        let mut ordered: Vec<VertexKey> = Vec::with_capacity(adjacency.len());
-        let mut current = start;
-        let mut previous: Option<VertexKey> = None;
-        loop {
-            ordered.push(current);
-            let neighbors = &adjacency[&current];
-            let next = if Some(neighbors[0]) == previous {
-                neighbors[1]
-            } else {
-                neighbors[0]
-            };
-            previous = Some(current);
-            current = next;
-            if current == start {
-                break;
-            }
-            // Unreachable safety net: a degree-2 net traversed from `start`
-            // either closes back to `start` within `adjacency.len()` steps or is
-            // a disjoint cycle (rejected by the post-loop coverage check). This
-            // guards against an unbounded walk should that invariant ever break.
-            if ordered.len() > adjacency.len() {
-                return None;
-            }
-        }
-        // The walk closed back to `start` — reject if it did not cover every
-        // vertex of the net (disjoint cycles).
-        if ordered.len() != adjacency.len() {
-            return None;
-        }
-        Some(ordered)
+        fill.triangles
+            .iter()
+            .map(|triangle| triangle.map(|corner| vertices[corner as usize]))
+            .collect()
     }
 
     /// Derive the fill normal `n` of §3 from the input edges: the corner
     /// normals of §3.1, summed as §3.2 lays out and normalised under step 4's
     /// guard. `+n` is the side the fill faces before any §4 vote (§3.3).
     fn triangle_fill_derive_normal(&self, edges: &[EdgeKey]) -> Vec3 {
-        normalize_or_plus_z(self.triangle_fill_corner_normal_sum(edges))
+        let (sum, sums_corners) = self.triangle_fill_normal_sum(edges);
+        // §3.4: a sum of corner normals is also normalised before step 4, which
+        // can move its last bit. Stored normals are not.
+        if sums_corners {
+            normalize_or_plus_z(normalize_or_plus_z(sum))
+        } else {
+            normalize_or_plus_z(sum)
+        }
     }
 
-    /// The vector §3.2 steps 1 to 3 arrive at, before step 4 normalises it.
-    fn triangle_fill_corner_normal_sum(&self, edges: &[EdgeKey]) -> Vec3 {
+    /// The vector §3.2 steps 1 to 3 arrive at, before step 4 normalises it, and
+    /// whether it is a sum of corner normals rather than of stored ones.
+    fn triangle_fill_normal_sum(&self, edges: &[EdgeKey]) -> (Vec3, bool) {
         // §3.1 visit order: vertices as the buffer first names them, each edge
         // giving its first stored endpoint and then its second.
         let mut visit_order: Vec<VertexKey> = Vec::with_capacity(edges.len());
@@ -1012,10 +366,8 @@ impl LoopMesh {
         // §3.2 step 3: stored vertex normals stand in only for a net with no
         // corner at all. Corners that all have zero magnitude keep a zero sum.
         if corners.is_empty() {
-            return visit_order
-                .iter()
-                .map(|&vertex| self.vertex_normal(vertex))
-                .sum();
+            let stored_normals = visit_order.iter().map(|&vertex| self.vertex_normal(vertex));
+            return (stored_normals.sum(), false);
         }
 
         // §3.2 steps 1 and 2: the seed is the corner of largest magnitude, the
@@ -1034,7 +386,7 @@ impl LoopMesh {
                 corner_normal
             };
         }
-        normal_sum
+        (normal_sum, true)
     }
 
     /// §4 winding vote over every triangle of the call, before any fill face
@@ -1082,106 +434,40 @@ impl LoopMesh {
         total < 0
     }
 
-    /// True when `face_a` and `face_b` share — besides `joining_edge` — at least
-    /// one *protected* edge. Joining the pair across `joining_edge` would then
-    /// strand that protected edge as a same-face filament (and the join surgery
-    /// would dissolve it), filling a hole the §1.2.4 bridge was keeping open.
-    fn faces_share_protected_edge(
-        &self,
-        face_a: FaceKey,
-        face_b: FaceKey,
-        joining_edge: EdgeKey,
-        protected_edges: &std::collections::HashSet<EdgeKey>,
-    ) -> bool {
-        let edges_b: std::collections::HashSet<EdgeKey> =
-            self.face_edge_keys(face_b).into_iter().collect();
-        self.face_edge_keys(face_a).into_iter().any(|edge| {
-            edge != joining_edge && protected_edges.contains(&edge) && edges_b.contains(&edge)
-        })
-    }
-
-    /// §7 dissolve pass: JFKE-join the two fill triangles flanking each new
-    /// manifold interior edge, removing the edge; report the surviving joined
-    /// faces and any surviving fill edges in `geom.out`.
+    /// §7 dissolve pass: walk the fill edges, which the caller lists in storage
+    /// order, and join the two faces on each one that has exactly two. Returns the
+    /// fill faces left, in no particular order.
     fn triangle_fill_dissolve(
         &mut self,
-        interior_edges: &[EdgeKey],
-        created_faces: Vec<FaceKey>,
-        protected_edges: &std::collections::HashSet<EdgeKey>,
-        result: &mut TriangleFillResult,
-    ) {
-        // Seed with every fill face created during materialisation (§5); each
-        // join removes the two consumed faces and inserts the survivor, so a
-        // face never touched by an interior-edge join (e.g. the single triangle
-        // of a 3-edge loop) still survives to geom.out (§1/§7).
-        let mut surviving_faces: std::collections::HashSet<FaceKey> =
-            created_faces.iter().copied().collect();
-        // Every face that ever survived, in creation / join order, so geom.out
-        // lists faces in a fixed order rather than hash order.
-        let mut face_order: Vec<FaceKey> = created_faces;
-        for &edge in interior_edges {
-            // The edge may already be gone (killed when an earlier neighbour
-            // edge's join removed it) — skip stale keys.
+        fill_edges: &[EdgeKey],
+        fill_faces: Vec<FaceKey>,
+    ) -> Vec<FaceKey> {
+        let mut surviving_faces: HashSet<FaceKey> = fill_faces.into_iter().collect();
+        for &edge in fill_edges {
+            // An earlier join may have removed the edge already.
             if self.edges.try_get(edge).is_none() {
                 continue;
             }
-            // §7/§8 — a §1.2.4 bridge/slit edge separates the band from its
-            // hole; JFKE-joining across it would fill the hole. Leave it as a
-            // surviving fill edge so a dissolved annulus keeps its hole empty
-            // (χ = 0). The no-holes path never protects any edge, so its
-            // dissolve is unaffected.
-            if protected_edges.contains(&edge) {
-                result.edges.push(edge);
+            let mut radial = self.radial_loops(edge);
+            let Some(first_loop) = radial.next(self) else {
+                self.edge_kill(edge);
+                continue;
+            };
+            let (Some(second_loop), None) = (radial.next(self), radial.next(self)) else {
+                continue;
+            };
+            let first_face = self.loop_face(first_loop);
+            let second_face = self.loop_face(second_loop);
+            if first_face == second_face {
                 continue;
             }
-            let radial = self.edge_loop_keys(edge);
-            match radial.len() {
-                2 => {
-                    let face_a = self.loop_face(radial[0]);
-                    let face_b = self.loop_face(radial[1]);
-                    if face_a == face_b {
-                        // Same-face filament — joining is undefined; leave it.
-                        result.edges.push(edge);
-                        continue;
-                    }
-                    // §7/§8 — when the two flanking faces share a *protected*
-                    // edge in addition to `edge` (the case where dissolving the
-                    // band's last spoke would close the annular ring), the join
-                    // would consume the protected §1.2.4 bridge as a same-face
-                    // filament and fill the hole. The JFKE precondition (a clean
-                    // single-shared-edge merge that introduces no internal
-                    // duplicate vertex) is violated, so the join is refused and
-                    // `edge` survives — leaving the dissolved annulus open
-                    // (χ = 0). Only the with-holes path populates `protected_
-                    // edges`, so the no-holes dissolve is unaffected.
-                    if !protected_edges.is_empty()
-                        && self.faces_share_protected_edge(face_a, face_b, edge, protected_edges)
-                    {
-                        result.edges.push(edge);
-                        continue;
-                    }
-                    if let Some(joined) = self.faces_join(&[face_a, face_b]) {
-                        surviving_faces.remove(&face_a);
-                        surviving_faces.remove(&face_b);
-                        if surviving_faces.insert(joined) {
-                            face_order.push(joined);
-                        }
-                    } else {
-                        result.edges.push(edge);
-                    }
-                }
-                0 => {
-                    // Loose interior edge (degenerate net) — kill it (§7).
-                    self.edge_kill(edge);
-                }
-                _ => {
-                    // One or three-plus faces — joining undefined; leave it.
-                    result.edges.push(edge);
-                }
+            if let Some(joined) = self.faces_join(&[first_face, second_face]) {
+                surviving_faces.remove(&first_face);
+                surviving_faces.remove(&second_face);
+                surviving_faces.insert(joined);
             }
         }
-        face_order.retain(|face| surviving_faces.remove(face));
-        result.faces = face_order;
+        surviving_faces.into_iter().collect()
     }
 }
 
@@ -1193,6 +479,12 @@ mod tests {
 
     use super::TriangleFillParams;
     use crate::loopmesh::*;
+
+    impl LoopMesh {
+        fn triangle_fill_corner_normal_sum(&self, edges: &[EdgeKey]) -> Vec3 {
+            self.triangle_fill_normal_sum(edges).0
+        }
+    }
 
     /// Build a free wire ring of `n` verts on a unit circle in the z=0 plane,
     /// returning the ring edges in arbitrary (set) order.
@@ -1296,33 +588,22 @@ mod tests {
         mesh.validate_topology();
     }
 
-    /// A thin convex quad whose raw ear-clip diagonal differs from the
-    /// beautified (Delaunay-like) diagonal. The four corners sit on a very flat
-    /// rhombus: the horizontal diagonal is far shorter than the vertical one, so
-    /// a quality-driven rotation prefers the short diagonal.
+    /// The corners of a thin rhombus in ring order. 0 and 2 are close together
+    /// on the y axis (the short diagonal), 1 and 3 far apart on the x axis (the
+    /// long one).
     fn thin_quad_ring(mesh: &mut LoopMesh) -> [VertexKey; 4] {
-        // Corners 0,1,2,3 run clockwise seen from +Z. 0 and 2 are close
-        // together on the x axis (short diagonal 0-2); 1 and 3 are far apart on
-        // the y axis (long diagonal 1-3).
-        let v0 = mesh.create_vertex(Vec3::new(-0.2, 0.0, 0.0));
-        let v1 = mesh.create_vertex(Vec3::new(0.0, 3.0, 0.0));
-        let v2 = mesh.create_vertex(Vec3::new(0.2, 0.0, 0.0));
-        let v3 = mesh.create_vertex(Vec3::new(0.0, -3.0, 0.0));
-        [v0, v1, v2, v3]
+        [(0.0, -0.2), (-3.0, 0.0), (0.0, 0.2), (3.0, 0.0)]
+            .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)))
     }
 
-    /// Returns the single interior diagonal of a quad fill as the unordered
-    /// vertex pair `{a, b}` plus the live mesh: a fill of a 4-vertex loop emits
-    /// 2 triangles sharing exactly one interior diagonal. `quad` is the four
-    /// corner verts in ring order, so `quad[0]`/`quad[2]` is the short diagonal
-    /// and `quad[1]`/`quad[3]` the long one. The ring is created and listed from
-    /// `quad[1]`, which makes the raw fill take the long one.
-    fn quad_fill_diagonal(use_beauty: bool) -> ([VertexKey; 4], VertexKey, VertexKey, LoopMesh) {
+    /// Fill the thin rhombus and return the ends of its one fill edge as
+    /// positions in the ring, lower first.
+    fn thin_quad_fill_diagonal(use_beauty: bool) -> [usize; 2] {
         let mut mesh = LoopMesh::new();
         let quad = thin_quad_ring(&mut mesh);
-        let [v0, v1, v2, v3] = quad;
-        let ring = [[v1, v2], [v2, v3], [v3, v0], [v0, v1]]
-            .map(|endpoints| mesh.create_edge(endpoints, EdgeCreateFlags::NO_DUPLICATE));
+        let ring = [[1, 2], [2, 3], [3, 0], [0, 1]].map(|[start, end]| {
+            mesh.create_edge([quad[start], quad[end]], EdgeCreateFlags::NO_DUPLICATE)
+        });
         let result = mesh.triangle_fill(
             &ring,
             &TriangleFillParams {
@@ -1332,47 +613,25 @@ mod tests {
             },
         );
         assert_eq!(result.faces().len(), 2, "quad → 2 triangles");
-        assert_eq!(
-            result.edges().len(),
-            1,
-            "quad fill has one interior diagonal"
-        );
-        let diagonal = result.edges()[0];
-        let [a, b] = mesh.edge_vert_keys(diagonal);
-        (quad, a, b, mesh)
+        assert_eq!(result.edges().len(), 1, "quad fill has one fill edge");
+        mesh.validate_topology();
+        let mut ends = mesh
+            .edge_vert_keys(result.edges()[0])
+            .map(|end| quad.iter().position(|&corner| corner == end).unwrap());
+        ends.sort_unstable();
+        ends
     }
 
     #[test]
     fn use_beauty_rotates_interior_diagonal() {
-        // The thin quad's two diagonals are very different lengths: the short
-        // one is quad[0]-quad[2] (|x| ≈ 0.4), the long one quad[1]-quad[3]
-        // (|y| = 6). The raw fill takes the long one, so landing on the short,
-        // Delaunay-preferred one shows that the beautify pass rotated it.
-        let (raw_quad, raw_a, raw_b, _) = quad_fill_diagonal(false);
+        // §1.2.4: the sweep starts at the rhombus's top corner and joins the two
+        // ends level with its centre, which is the long diagonal. Landing on the
+        // short one shows that the beautify pass rotated it.
         assert_eq!(
-            super::unordered_pair(raw_a, raw_b),
-            super::unordered_pair(raw_quad[1], raw_quad[3]),
-            "the raw fill must start from the long diagonal"
+            [false, true].map(thin_quad_fill_diagonal),
+            [[1, 3], [0, 2]],
+            "the raw diagonal, then the beautified one"
         );
-        let (quad, beauty_a, beauty_b, beauty_mesh) = quad_fill_diagonal(true);
-        let short_pair = (quad[0], quad[2]);
-        let on_short = (beauty_a == short_pair.0 && beauty_b == short_pair.1)
-            || (beauty_a == short_pair.1 && beauty_b == short_pair.0);
-        assert!(
-            on_short,
-            "beautify must land on the short (Delaunay-preferred) diagonal"
-        );
-        let beauty_len = beauty_mesh
-            .vertex_position(beauty_a)
-            .distance(beauty_mesh.vertex_position(beauty_b));
-        let long_len = beauty_mesh
-            .vertex_position(quad[1])
-            .distance(beauty_mesh.vertex_position(quad[3]));
-        assert!(
-            beauty_len < long_len,
-            "beautified diagonal ({beauty_len}) must be the short one, not the long ({long_len})"
-        );
-        beauty_mesh.validate_topology();
     }
 
     /// Fill a fresh n-gon ring with the supplied projection normal and return
@@ -1670,12 +929,10 @@ mod tests {
 
     #[test]
     fn annulus_dissolve_keeps_hole_empty() {
-        // §7/§8 + §1.2.4: a dissolved annulus must keep its hole empty. The
-        // dissolve pass JFKE-joins the band's interior diagonals into n-gons,
-        // but it must NOT join across the §1.2.4 bridge/slit edge that splices
-        // the hole rim into the outer boundary — joining there would merge the
-        // hole rim into the outer disk and fill the hole (χ would collapse from
-        // 0 to 1). The surviving annulus has χ = 0.
+        // §7 and §8: a dissolved annulus keeps its hole empty. The pass joins the
+        // band's triangles into n-gons across the fill edges, but refuses a join
+        // whose rim would pass a vertex twice. The last join around the hole is
+        // always one of those, so the annulus keeps χ = 0.
         let mut mesh = LoopMesh::new();
         let outer = wire_ring_at(&mut mesh, 4, Vec3::ZERO, 4.0);
         let inner = wire_ring_at(&mut mesh, 4, Vec3::ZERO, 1.0);
@@ -1734,16 +991,14 @@ mod tests {
             "dissolved annulus has Euler characteristic 0 (hole empty)"
         );
 
-        // The band dissolves as far as the manifold-join rule allows (§7/§8):
-        // the §1.2.4 bridge survives, and so does the one ring-closing spoke
-        // whose join would have consumed the bridge as a filament (closing the
-        // annular ring would fill the hole). The band ends up as two large
-        // faces separated by bridge + spoke. 8 verts, 8 boundary + 2 surviving
-        // interior = 10 edges, 2 faces (χ = 8 − 10 + 2 = 0).
+        // The band dissolves as far as the join rule allows (§7), to two faces
+        // that meet along two fill edges, which no join can take. 8 verts, 8
+        // boundary + 2 surviving fill edges = 10 edges, 2 faces (χ = 8 − 10 + 2
+        // = 0).
         assert_eq!(
             mesh.edge_count(),
             10,
-            "8 boundary edges + the bridge + the ring-closing spoke"
+            "8 boundary edges + the 2 fill edges between the faces"
         );
         assert_eq!(
             mesh.face_count(),
@@ -1786,9 +1041,8 @@ mod tests {
     }
 
     /// Like [`rect_annulus`] but the two rectangles are given by explicit
-    /// lo/hi corners, so the hole can be placed off-centre — which skews the
-    /// band quads and makes the raw bridged ear-clip pick a non-Delaunay
-    /// diagonal that beautify then rotates.
+    /// lo/hi corners, so the hole can be placed off-centre. That skews the
+    /// band, and the raw fill then has a long diagonal for beautify to rotate.
     fn rect_annulus_box(
         mesh: &mut LoopMesh,
         outer_lo: Vec2,
@@ -1843,7 +1097,7 @@ mod tests {
     #[test]
     fn beauty_on_annulus_preserves_hole_and_boundary() {
         // §6 over a with-holes fill (§1.2.4): beautify must rotate only genuine
-        // interior diagonals — never a loop edge, hole rim, or the bridge slit —
+        // interior diagonals — never a loop edge or hole rim —
         // so the hole stays empty, every boundary/hole-rim edge survives, and
         // the band is still a valid all-triangle fill.
         let mut mesh = LoopMesh::new();
@@ -1907,8 +1161,8 @@ mod tests {
     #[test]
     fn beauty_changes_annulus_raw_fill() {
         // Contrast: an annulus with a strongly *off-centre* hole (hugging the
-        // left of a wide outer rectangle). The skewed band quads make the raw
-        // bridged ear-clip pick a long across-the-band diagonal; beautify must
+        // left of a wide outer rectangle). The skewed band makes the raw
+        // fill pick a long across-the-band diagonal; beautify must
         // rotate at least one such diagonal toward the shorter, Delaunay-like
         // choice — so the two interior-diagonal sets must differ.
         let outer_lo = Vec2::new(-10.0, -3.0);
@@ -2449,43 +1703,326 @@ mod tests {
         );
     }
 
-    #[test]
-    fn collinear_three_vertex_loop_keeps_its_walk_order() {
-        // A loop with no area has no side to turn towards the normal, so both
-        // signs of the normal leave the triangle as the loop was walked. The
-        // guide does not say which way a zero-area triangle runs; this pins
-        // loopmesh's choice.
-        let collinear = [Vec3::ZERO, Vec3::X, Vec3::X * 3.0];
-        let outlines = [Vec3::Z, Vec3::NEG_Z].map(|normal| {
-            let (mut mesh, verts, edges) = wire_mesh(&collinear, &TRIANGLE_RING);
-            let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
-            assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
-            let mut outline = mesh.face_vert_keys(faces[0]).to_vec();
-            let start = outline.iter().position(|&v| v == verts[0]).unwrap();
-            outline.rotate_left(start);
-            outline == verts
-        });
-        assert_eq!(outlines, [true, true], "runs 0 → 1 → 2 under +Z, then −Z");
+    /// The corners of each face as indices into `verts`, from its first corner.
+    fn face_corners(mesh: &LoopMesh, verts: &[VertexKey], faces: &[FaceKey]) -> Vec<Vec<usize>> {
+        faces
+            .iter()
+            .map(|&face| vertex_indices(verts, &mesh.face_vert_keys(face)))
+            .collect()
+    }
+
+    fn vertex_indices(verts: &[VertexKey], corners: &[VertexKey]) -> Vec<usize> {
+        corners
+            .iter()
+            .map(|corner| verts.iter().position(|vertex| vertex == corner).unwrap())
+            .collect()
+    }
+
+    /// The raw fill of a closed ring of level points at the given `x`, as
+    /// triangles read from their first corners in creation order.
+    fn level_ring_fill(ring_x: &[f32], normal: Vec3) -> Vec<Vec<usize>> {
+        let positions: Vec<Vec3> = ring_x.iter().map(|&x| Vec3::X * x).collect();
+        let ring: Vec<[usize; 2]> = (0..ring_x.len())
+            .map(|start| [start, (start + 1) % ring_x.len()])
+            .collect();
+        let (mut mesh, verts, edges) = wire_mesh(&positions, &ring);
+        let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
+        face_corners(&mesh, &verts, &faces)
     }
 
     #[test]
-    fn collinear_four_vertex_loop_keeps_its_walk_order() {
-        // As above for a loop long enough to be ear-clipped: every triangle
-        // names its corners in the loop's own cyclic order.
-        let collinear = [Vec3::ZERO, Vec3::X, Vec3::X * 3.0, Vec3::X * 7.0];
-        for normal in [Vec3::Z, Vec3::NEG_Z] {
-            let (mut mesh, verts, edges) = wire_mesh(&collinear, &QUAD_RING);
-            let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
-            assert_eq!(faces.len(), 2, "a quad fills with two triangles");
-            for face in faces {
-                let mut outline: Vec<usize> = mesh
-                    .face_vert_keys(face)
-                    .iter()
-                    .map(|corner| verts.iter().position(|vertex| vertex == corner).unwrap())
-                    .collect();
-                let first = (0..3).min_by_key(|&corner| outline[corner]).unwrap();
-                outline.rotate_left(first);
-                assert!(outline.is_sorted(), "{outline:?} under {normal}");
+    fn collinear_three_vertex_loop_puts_the_nearer_neighbour_first() {
+        // §8: a level loop is swept from its leftmost vertex, whose nearer
+        // neighbour is the left corner and whose farther one is the right. The
+        // 2D x axis is −X under +Z and +X under −Z (§3.4), so the two normals
+        // start from opposite ends.
+        let fills = [Vec3::Z, Vec3::NEG_Z].map(|normal| level_ring_fill(&[0.0, 1.0, 3.0], normal));
+        assert_eq!(fills, [[[1, 2, 0]], [[1, 0, 2]]], "under +Z, then −Z");
+    }
+
+    #[test]
+    fn collinear_four_vertex_loop_puts_the_nearer_neighbour_first() {
+        // As above; the edge that closes the first triangle gives the next
+        // vertex along its second neighbour.
+        let fills =
+            [Vec3::Z, Vec3::NEG_Z].map(|normal| level_ring_fill(&[0.0, 1.0, 3.0, 7.0], normal));
+        assert_eq!(
+            fills,
+            [[[2, 3, 0], [1, 2, 0]], [[1, 0, 3], [2, 1, 3]]],
+            "under +Z, then −Z"
+        );
+    }
+
+    #[test]
+    fn collinear_five_vertex_loop_matches_the_worked_example() {
+        // §8's figures, at 2D x = 0, -1, -3, -4, -2.
+        assert_eq!(
+            level_ring_fill(&[0.0, -1.0, -3.0, -4.0, -2.0], Vec3::NEG_Z),
+            [[2, 3, 4], [4, 2, 1], [1, 4, 0]]
+        );
+    }
+
+    const WORKED_EXAMPLE_NAMES: [&str; 6] = ["A", "B", "C", "p", "q", "r"];
+
+    /// §1.2.4's worked example at (x, y, 0), whose 2D position under −Z is
+    /// (x, y). `older_edge` is created first and left out of the returned input
+    /// edges.
+    fn worked_example(older_edge: Option<[usize; 2]>) -> (LoopMesh, Vec<VertexKey>, Vec<EdgeKey>) {
+        let positions = [
+            (0.0, 6.0),
+            (6.0, -4.0),
+            (-5.0, -5.0),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (-2.0, -2.0),
+        ]
+        .map(|(x, y)| Vec3::new(x, y, 0.0));
+        let input = [[0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3]];
+        let endpoints: Vec<[usize; 2]> = older_edge.into_iter().chain(input).collect();
+        let (mesh, verts, edges) = wire_mesh(&positions, &endpoints);
+        let input_edges = edges[endpoints.len() - input.len()..].to_vec();
+        (mesh, verts, input_edges)
+    }
+
+    /// Fill the worked example and name each listed face from its first corner
+    /// and each listed edge by its stored ends.
+    fn worked_example_fill(
+        mesh: &mut LoopMesh,
+        verts: &[VertexKey],
+        edges: &[EdgeKey],
+        use_dissolve: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let result = mesh.triangle_fill(
+            edges,
+            &TriangleFillParams {
+                use_dissolve,
+                normal: Some(Vec3::NEG_Z),
+                ..Default::default()
+            },
+        );
+        mesh.validate_topology();
+        let mut fill_faces = mesh.face_keys();
+        fill_faces.retain(|face| result.faces().contains(face));
+        assert_eq!(result.faces(), fill_faces, "faces in storage order");
+        let name = |corners: &[VertexKey]| -> String {
+            vertex_indices(verts, corners)
+                .into_iter()
+                .map(|index| WORKED_EXAMPLE_NAMES[index])
+                .collect()
+        };
+        (
+            result
+                .faces()
+                .iter()
+                .map(|&face| name(&mesh.face_vert_keys(face)))
+                .collect(),
+            result
+                .edges()
+                .iter()
+                .map(|&edge| name(&mesh.edge_vert_keys(edge)))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn worked_example_creates_faces_and_edges_in_order() {
+        // §1.2.4 gives the faces, and §5 the fill edges and their stored ends.
+        let (mut mesh, verts, edges) = worked_example(None);
+        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, false);
+        assert_eq!(faces, ["CAp", "pAB", "Cpr", "qpB", "rqB", "CrB"]);
+        assert_eq!(fill_edges, ["pC", "Ap", "Bp", "rC", "Bq", "Br"]);
+    }
+
+    #[test]
+    fn a_fill_is_listed_in_storage_order() {
+        // §5: the older edge C–r comes first although the third triangle is the
+        // first to use it. Two freed face slots are taken last-freed first, so
+        // the second triangle is stored ahead of the first.
+        let (mut mesh, verts, edges) = worked_example(Some([2, 5]));
+        let scrap = [0.0, 1.0].map(|x| {
+            let corners = [(x, 20.0), (x + 0.5, 20.0), (x, 21.0)]
+                .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+            mesh.face_create_verts(&corners, FaceCreateFlags::NO_DUPLICATE)
+        });
+        for face in scrap {
+            mesh.face_kill(face);
+        }
+        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, false);
+        assert_eq!(faces, ["pAB", "CAp", "Cpr", "qpB", "rqB", "CrB"]);
+        assert_eq!(fill_edges, ["Cr", "pC", "Ap", "Bp", "Bq", "Br"]);
+    }
+
+    #[test]
+    fn dissolve_walks_the_fill_edges_in_storage_order() {
+        // §7. With new edges only, the walk is pC Ap Bp rC Bq Br, and refuses rC
+        // and Bq as in the section's example. With C–r older than the rest it is
+        // Cr pC Ap Bp Bq Br: Cr and pC join three triangles into p r B C A, Ap
+        // would pass B twice, Bp and Bq join the other three into A B r q p, and
+        // Br would leave two separate rims.
+        let observed = [None, Some([2, 5])].map(|older_edge| {
+            let (mut mesh, verts, edges) = worked_example(older_edge);
+            let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, true);
+            let mut corner_sets: Vec<String> = faces
+                .iter()
+                .map(|face| {
+                    let mut corners: Vec<char> = face.chars().collect();
+                    corners.sort_unstable();
+                    corners.into_iter().collect()
+                })
+                .collect();
+            corner_sets.sort_unstable();
+            (corner_sets, fill_edges)
+        });
+        assert_eq!(observed[0].0, ["ABCpqr", "BCqr"]);
+        assert_eq!(observed[0].1, ["rC", "Bq"]);
+        assert_eq!(observed[1].0, ["ABCpr", "ABpqr"]);
+        assert_eq!(observed[1].1, ["Ap", "Br"]);
+    }
+
+    #[test]
+    fn square_in_a_square_fills_only_the_band() {
+        // §1.2.4 worked by hand: half-widths 4 (vertices 0 to 3) and 1 (4 to 7).
+        // The first three triangles come from splices to 7 and 6.
+        let square = |half: f32| {
+            [(-half, -half), (half, -half), (half, half), (-half, half)]
+                .map(|(x, y)| Vec3::new(x, y, 0.0))
+        };
+        let inner_ring = QUAD_RING.map(|ends| ends.map(|end| end + 4));
+        let (mut mesh, verts, edges) = wire_mesh(
+            &[square(4.0), square(1.0)].concat(),
+            &[QUAD_RING, inner_ring].concat(),
+        );
+        let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::NEG_Z, false);
+        assert_eq!(
+            face_corners(&mesh, &verts, &faces),
+            [
+                [0, 3, 7],
+                [7, 3, 2],
+                [7, 2, 6],
+                [6, 2, 1],
+                [0, 7, 4],
+                [5, 6, 1],
+                [0, 4, 5],
+                [0, 5, 1]
+            ]
+        );
+    }
+
+    #[test]
+    fn vertex_on_a_candidate_border_counts_as_inside() {
+        // §1.2.4's interior test: vertex 1 lies on the side 3 → 0 of the
+        // candidate (2, 3, 0), so the sweep splices to it instead of emitting.
+        let ring = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (4.0, 1.0), (3.0, 4.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0));
+        let (mut mesh, verts, edges) = wire_mesh(&ring, &[[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]]);
+        let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, false);
+        assert_eq!(
+            face_corners(&mesh, &verts, &faces),
+            [[3, 4, 0], [2, 3, 1], [1, 3, 0]]
+        );
+    }
+
+    #[test]
+    fn a_vertex_with_252_input_edges_fills_nothing() {
+        // §1.2.2's limit, on blades that share only a hub: each brings two edges
+        // to it, and each loose spoke one. The limit is on input edges, so a spoke
+        // counts although the trim removes it. A free triangle in the same call is
+        // not filled either.
+        let filled = [(125, 0), (125, 1), (125, 2), (126, 0)].map(|(blades, spokes)| {
+            let mut positions = vec![Vec3::ZERO];
+            let mut endpoints = Vec::new();
+            for blade in 0..blades {
+                let first = positions.len();
+                for side in 0..2 {
+                    let turn = (2 * blade + side) as f32 / (2 * blades) as f32;
+                    let (sin, cos) = (turn * TAU).sin_cos();
+                    positions.push(Vec3::new(cos, sin, 0.0));
+                }
+                endpoints.extend([[0, first], [first, first + 1], [first + 1, 0]]);
+            }
+            for spoke in 0..spokes {
+                endpoints.push([0, positions.len()]);
+                positions.push(Vec3::new(2.0, spoke as f32, 0.0));
+            }
+            let free = positions.len();
+            positions
+                .extend([(5.0, 0.0), (6.0, 0.0), (5.0, 1.0)].map(|(x, y)| Vec3::new(x, y, 0.0)));
+            endpoints.extend([[free, free + 1], [free + 1, free + 2], [free + 2, free]]);
+            let (mut mesh, _, edges) = wire_mesh(&positions, &endpoints);
+            let result = mesh.triangle_fill(
+                &edges,
+                &TriangleFillParams {
+                    normal: Some(Vec3::Z),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(mesh.face_count(), result.faces().len());
+            !result.is_empty()
+        });
+        assert_eq!(
+            filled,
+            [true, true, false, false],
+            "at 250, 251, 252 and 252 input edges"
+        );
+    }
+
+    #[test]
+    fn a_repeated_buffer_edge_changes_nothing() {
+        // `edges` is a set (§1): naming a side twice must not make its ends
+        // junctions, which would fill the hole.
+        let fills = [false, true].map(|repeat| {
+            let (mut mesh, verts, mut edges) = rectangle_with_triangular_hole();
+            if repeat {
+                edges.extend([edges[0], edges[4]]);
+            }
+            let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, false);
+            face_corners(&mesh, &verts, &faces)
+        });
+        assert_eq!(fills[0].len(), 7, "the band takes seven triangles");
+        assert_eq!(fills[0], fills[1]);
+    }
+
+    #[test]
+    fn non_finite_positions_do_not_panic() {
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for vertex in 0..7 {
+                for use_beauty in [false, true] {
+                    let (mut mesh, verts, edges) = rectangle_with_triangular_hole();
+                    let position = mesh.vertex_position(verts[vertex]);
+                    mesh.set_vertex_position(verts[vertex], Vec3::new(position.x, bad, 0.0));
+                    supplied_normal_fill(&mut mesh, &edges, Vec3::Z, use_beauty);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_nets_finish_with_a_valid_mesh() {
+        // Random nets on a 4 × 4 grid: junctions, crossings, vertices in line and
+        // vertices at one position, which the sweep's stop and tie rules bound.
+        let mut state = 0x2545_f491_u32;
+        let mut next = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % limit
+        };
+        for _ in 0..400 {
+            let positions: Vec<Vec3> = (0..10)
+                .map(|_| Vec3::new(next(4) as f32, next(4) as f32, 0.0))
+                .collect();
+            let endpoints: Vec<[usize; 2]> = (0..16)
+                .map(|_| {
+                    let start = next(10);
+                    [start as usize, ((start + 1 + next(9)) % 10) as usize]
+                })
+                .collect();
+            for use_beauty in [false, true] {
+                let (mut mesh, _, edges) = wire_mesh(&positions, &endpoints);
+                let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, use_beauty);
+                let distinct: std::collections::HashSet<FaceKey> = faces.iter().copied().collect();
+                assert_eq!(distinct.len(), faces.len(), "each fill face is listed once");
+                assert_eq!(mesh.face_count(), faces.len());
             }
         }
     }
@@ -2552,10 +2089,9 @@ mod tests {
 
     #[test]
     fn hole_far_from_the_origin_stays_empty_whichever_way_it_is_listed() {
-        // §1.2.4: the hole stays empty. `triangle_fill_bridge_holes` gets there by
-        // turning over a hole that runs the same way as the outer loop. This one's
-        // area of 0.5 is lost in products of whole coordinates near 10^8, so only
-        // the vertices' offsets from each other show which way it runs.
+        // §1.2.4: the hole stays empty whichever way its edges run. Its area of
+        // 0.5 is lost in products of whole coordinates near 10^8, so the interior
+        // test has to work from the vertices' offsets from each other.
         let hole_listings = [[[4, 5], [5, 6], [6, 4]], [[4, 6], [6, 5], [5, 4]]];
         let observed = hole_listings.map(|hole_ring| {
             let positions = [

@@ -304,19 +304,14 @@ pub fn beautify_polygon(coords: &[Vec2], tris: &mut [[u32; 3]]) -> Vec<BeautifyS
 }
 
 /// Like [`beautify_polygon`] but with a caller-supplied **boundary predicate**
-/// instead of the index-adjacency perimeter rule, for triangulations whose
-/// vertex sequence is *not* a single simple cycle in index order — notably the
-/// bridged-keyhole fill (`TRIANGLE_FILL.md` §1.2.4), whose sequence repeats the
-/// two bridge endpoints and carries a zero-width slit.
+/// instead of the index-adjacency perimeter rule, for triangulations of
+/// something other than one simple cycle in index order, such as a region with
+/// holes (`TRIANGLE_FILL.md` §1.2.4).
 ///
 /// `is_boundary(a, b)` returns `true` for an undirected coord-index pair that
-/// must **never** rotate: the region's outer-loop edges, every hole-rim edge,
-/// and the bridge/slit edges. Beautify then only ever rotates a *genuine
-/// interior diagonal* between two adjacent fill triangles, and additionally
-/// refuses any rotation whose replacement diagonal would (a) collapse onto a
-/// repeated vertex (a zero-width slit edge — both endpoints share a position) or
-/// (b) coincide with a protected boundary edge. Together these keep a diagonal
-/// from ever being rotated into the slit or across the hole (§6).
+/// must never rotate: an outline edge or a hole's edge. A rotation is also
+/// refused when its replacement diagonal would join two vertices at one position
+/// or coincide with a boundary edge.
 pub fn beautify_polygon_protected(
     coords: &[Vec2],
     tris: &mut [[u32; 3]],
@@ -558,10 +553,8 @@ fn score_internal_edge_for_swap(
 
     // Candidate (post-rotation) diagonal connects the two opposite corners.
     // Refuse the swap outright when that diagonal would land on a protected
-    // boundary edge or collapse onto a repeated vertex (a zero-width slit edge
-    // of the bridged keyhole, §1.2.4) — either would rotate a diagonal into the
-    // slit / across the hole. A refused swap reports a non-negative cost so it
-    // never enters the heap.
+    // boundary edge or join two vertices at one position. A refused swap reports
+    // a non-negative cost so it never enters the heap.
     let candidate_a = half_edges[opposite_in_first_tri].origin;
     let candidate_b = half_edges[opposite_in_second_tri].origin;
     if is_boundary(candidate_a, candidate_b)

@@ -81,6 +81,7 @@ mod symmetrize;
 mod transform;
 mod translate;
 mod triangle_fill;
+mod triangle_fill_sweep;
 mod unsubdivide;
 mod weld_verts;
 mod wireframe;
