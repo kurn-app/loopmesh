@@ -501,57 +501,60 @@ impl LoopMesh {
         self.set_face_smooth(cap, smooth);
     }
 
-    /// Pull each cap corner's loop data from the existing face across its shared
-    /// edge, matched at the same vertex (§6.1). A corner whose edges all face open
-    /// space or another cap keeps its default loop data.
+    /// Fill `cap`'s corners with loop data side by side, from its first loop
+    /// ([`FACE_ATTRIBUTE_FILL.md`](../../../../bmesh-guides/operators/FACE_ATTRIBUTE_FILL.md)
+    /// §4.5). A side's donor is the face of the next loop on its radial cycle, or
+    /// none when that face is in `unresolved`; it supplies the side's two corners,
+    /// matched by vertex, unless an earlier side filled them. The incoming side
+    /// therefore wins every corner but the first, where the outgoing side does. A
+    /// corner with no donor on either side keeps the data it had.
     ///
-    /// Shared with [`LoopMesh::face_attribute_fill`]: passing the live set of
-    /// still-unresolved destinations as `cap_set` gives the per-corner,
-    /// non-transitive loop-data inheritance both operators share.
-    pub(crate) fn holes_fill_copy_loop_data(&mut self, cap: FaceKey, cap_set: &HashSet<FaceKey>) {
-        for cap_loop in self.face_loop_keys(cap) {
-            let vertex = self.loop_vertex(cap_loop);
-            let donor_face = self
-                .holes_fill_loop_donor(self.loop_edge(cap_loop), cap, cap_set)
-                .or_else(|| {
-                    self.holes_fill_loop_donor(
-                        self.loop_edge(self.loop_prev(cap_loop)),
-                        cap,
-                        cap_set,
-                    )
-                });
-            let Some(donor_face) = donor_face else {
-                continue;
-            };
-            if let Some(donor_loop) = self.holes_fill_face_loop_at(donor_face, vertex) {
-                self.loop_attribs
-                    .copy_into(cap_loop.as_usize(), donor_loop.as_usize());
+    /// Shared with [`LoopMesh::face_attribute_fill`], which passes the live set of
+    /// still-unresolved destinations: one resolved earlier is a donor like any
+    /// other face, so a value can pass from cap to cap around its vertex.
+    pub(crate) fn holes_fill_copy_loop_data(
+        &mut self,
+        cap: FaceKey,
+        unresolved: &HashSet<FaceKey>,
+    ) {
+        let first_side = self.face_first_loop(cap);
+        let mut first_side_donated = false;
+        let mut previous_side_donated = false;
+        let mut side = first_side;
+        loop {
+            let next_side = self.loop_next(side);
+            let across = self.loop_radial_next(side);
+            let donates = across != side && !unresolved.contains(&self.loop_face(across));
+            if donates {
+                if !previous_side_donated {
+                    self.holes_fill_copy_corner_from_side(side, across);
+                }
+                if next_side != first_side || !first_side_donated {
+                    self.holes_fill_copy_corner_from_side(next_side, across);
+                }
+            }
+            if side == first_side {
+                first_side_donated = donates;
+            }
+            previous_side_donated = donates;
+            side = next_side;
+            if side == first_side {
+                break;
             }
         }
     }
 
-    /// The existing (non-cap) face bordering `edge`, if any — the donor a cap
-    /// corner on `edge` inherits its loop data from.
-    fn holes_fill_loop_donor(
-        &self,
-        edge: EdgeKey,
-        cap: FaceKey,
-        cap_set: &HashSet<FaceKey>,
-    ) -> Option<FaceKey> {
-        if edge.is_null() {
-            return None;
-        }
-        self.edge_loop_keys(edge)
-            .into_iter()
-            .map(|radial| self.loop_face(radial))
-            .find(|&face| face != cap && !cap_set.contains(&face))
-    }
-
-    /// The loop of `face` whose corner sits at `vertex`.
-    fn holes_fill_face_loop_at(&self, face: FaceKey, vertex: VertexKey) -> Option<LoopKey> {
-        self.face_loop_keys(face)
-            .into_iter()
-            .find(|&l| self.loop_vertex(l) == vertex)
+    /// Copy to `corner` the loop data the donor holds at the same vertex, at
+    /// whichever end of the shared edge that is. `across` is the donor's loop on
+    /// that edge; a donor may visit the vertex elsewhere too, with other data.
+    fn holes_fill_copy_corner_from_side(&mut self, corner: LoopKey, across: LoopKey) {
+        let donor_corner = if self.loop_vertex(across) == self.loop_vertex(corner) {
+            across
+        } else {
+            self.loop_next(across)
+        };
+        self.loop_attribs
+            .copy_into(corner.as_usize(), donor_corner.as_usize());
     }
 }
 
@@ -563,6 +566,7 @@ mod tests {
     use glam::Vec3;
 
     use super::HolesFillParams;
+    use crate::loopmesh::test_support::{corner_id, distinct_corner_mesh, source_material};
     use crate::loopmesh::*;
 
     /// Build an `n`×`n` grid of unit quad cells in the z=0 plane with the centre
@@ -768,6 +772,75 @@ mod tests {
             );
         }
         mesh.validate_topology();
+    }
+
+    #[test]
+    fn pentagon_caps_inherit_in_reverse_build_order_corner_by_corner() {
+        // §6.1's worked example: a pentagonal hole split by wires 0-2 and 0-3 into
+        // caps A, B and C, which resolve C, B, A. The values are its table's.
+        let mut fixture = distinct_corner_mesh(
+            &[
+                [0.0, -2.0, 0.0],
+                [2.0, -1.0, 0.0],
+                [1.5, 1.0, 0.0],
+                [-1.5, 1.0, 0.0],
+                [-2.0, -1.0, 0.0],
+                [2.0, -3.0, 0.0],
+                [3.5, 0.5, 0.0],
+                [0.0, 3.0, 0.0],
+                [-3.5, 0.5, 0.0],
+                [-2.0, -3.0, 0.0],
+            ],
+            &[&[1, 0, 5], &[2, 1, 6], &[3, 2, 7], &[4, 3, 8], &[0, 4, 9]],
+            &[],
+        );
+        for wire in [[0, 2], [0, 3]] {
+            let ends = wire.map(|vertex| fixture.verts[vertex]);
+            fixture
+                .mesh
+                .create_edge(ends, EdgeCreateFlags::NO_DUPLICATE);
+        }
+        let net: Vec<EdgeKey> = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 0), (0, 2), (0, 3)]
+            .into_iter()
+            .map(|(from, to)| {
+                fixture
+                    .mesh
+                    .query_edge_exists(fixture.verts[from], fixture.verts[to])
+                    .expect("rim or wire edge")
+            })
+            .collect();
+
+        let result = fixture.mesh.holes_fill(&net, &HolesFillParams { sides: 0 });
+
+        let expected: [(&str, [usize; 3], i32, [i32; 3]); 3] = [
+            (
+                "A",
+                [1, 2, 0],
+                source_material(0),
+                [corner_id(1, 1), corner_id(1, 2), corner_id(4, 0)],
+            ),
+            (
+                "B",
+                [2, 3, 0],
+                source_material(2),
+                [corner_id(2, 2), corner_id(2, 3), corner_id(4, 0)],
+            ),
+            (
+                "C",
+                [3, 4, 0],
+                source_material(4),
+                [corner_id(3, 3), corner_id(3, 4), corner_id(4, 0)],
+            ),
+        ];
+        assert_eq!(result.faces().len(), expected.len());
+        for (&cap, (name, ring, material, corners)) in result.faces().iter().zip(expected) {
+            assert_eq!(
+                fixture.face_data(cap, &ring),
+                (material, corners.to_vec()),
+                "cap {name}"
+            );
+        }
+        fixture.mesh.validate_topology();
     }
 
     #[test]

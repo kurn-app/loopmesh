@@ -35,10 +35,13 @@ impl LoopMesh {
     /// capping a hole, exposed on its own.
     ///
     /// - `use_data` — copy the source's face-domain attributes (material index,
-    ///   face custom-data, the smooth flag) and per-corner loop data across the
-    ///   shared edge (§4.5). Face data is **transitive** (it reaches the centre
-    ///   of a thick region through already-resolved neighbours); per-corner loop
-    ///   data is **local** (interior corners of a thick region stay default).
+    ///   face custom-data, the smooth flag), and fill each corner's loop data from
+    ///   the faces across its two sides (§4.5). Both pass through destinations
+    ///   resolved earlier. Face data reaches every face the flood reaches; loop
+    ///   data only ever passes between corners at the same vertex, so where no
+    ///   surrounding face borders a destination across an edge at the vertex, no
+    ///   surround value arrives: newly built faces keep the default there, and
+    ///   destinations with data of their own can still take each other's.
     /// - `use_normals` — flip a destination wound *incoherently* with the source
     ///   it inherits from, so the two traverse their shared edge in opposite
     ///   senses (§4.4).
@@ -78,25 +81,18 @@ impl LoopMesh {
         // §3 — the working tag both marks the destination set and tracks
         // "still-unresolved": resolving a face clears its tag, simultaneously
         // recording it done and promoting it to a source for its neighbours.
-        let mut tagged: HashSet<FaceKey> = HashSet::with_capacity(faces.len());
-        for &face in faces {
-            tagged.insert(face);
-        }
-        let destination_count = tagged.len();
+        let mut destinations: Vec<FaceKey> = faces.to_vec();
+        destinations.sort_unstable_by_key(|face| face.as_usize());
+        destinations.dedup();
+        let mut tagged: HashSet<FaceKey> = destinations.iter().copied().collect();
 
         // §4.1 — seed the frontier with every loop of a destination face whose
         // shared edge has a source on the other side. A boundary/wire edge is
-        // never a frontier (no source across it). Seed in input-buffer order (not
-        // `tagged`'s hash order) so a destination bordering two differently-data'd
-        // sources resolves against a deterministic first source. `faces` may
-        // repeat; `seen` keeps a repeated face from re-seeding its loops.
+        // never a frontier (no source across it). The order decides which source a
+        // destination inherits from: storage order, not the caller's.
         let mut current_ring: Vec<LoopKey> = Vec::new();
         let mut next_ring: Vec<LoopKey> = Vec::new();
-        let mut seen: HashSet<FaceKey> = HashSet::with_capacity(faces.len());
-        for &face in faces {
-            if !seen.insert(face) {
-                continue;
-            }
+        for &face in &destinations {
             let start = self.face_first_loop(face);
             for face_loop in self.face_loop_iter(start) {
                 if self.face_attribute_fill_loop_touches_source(face_loop, &tagged) {
@@ -106,10 +102,11 @@ impl LoopMesh {
         }
 
         // §4.2 — two-ring breadth-first propagation. A destination face is
-        // resolved on the first ring at which any source becomes reachable.
+        // resolved on the first ring at which any source becomes reachable. Each
+        // ring is a stack: the loop pushed last is taken first.
         let mut resolved_count = 0usize;
         while !current_ring.is_empty() {
-            for &resolving_loop in &current_ring {
+            while let Some(resolving_loop) = current_ring.pop() {
                 let face = self.loop_face(resolving_loop);
                 // Reached from more than one direction, or already resolved.
                 if !tagged.contains(&face) {
@@ -122,16 +119,18 @@ impl LoopMesh {
                 // Step 2 — enqueue the next ring *before* any mutation (§4.6),
                 // reading the face's adjacency against its original orientation
                 // so a later flip cannot perturb which neighbours were scheduled.
-                let start = self.face_first_loop(face);
-                for other_loop in self.face_loop_iter(start) {
-                    if other_loop == resolving_loop {
-                        continue;
-                    }
-                    for radial in self.edge_radial_iter(self.loop_edge(other_loop)) {
-                        if radial != other_loop && tagged.contains(&self.loop_face(radial)) {
+                // Both walks start after the loop they leave out, which fixes the
+                // order the next ring is taken in.
+                let mut other_loop = self.loop_next(resolving_loop);
+                while other_loop != resolving_loop {
+                    let mut radial = self.loop_radial_next(other_loop);
+                    while radial != other_loop {
+                        if tagged.contains(&self.loop_face(radial)) {
                             next_ring.push(radial);
                         }
+                        radial = self.loop_radial_next(radial);
                     }
+                    other_loop = self.loop_next(other_loop);
                 }
 
                 // Step 3 — copy from the source across the resolving edge.
@@ -143,7 +142,6 @@ impl LoopMesh {
                     &tagged,
                 );
             }
-            current_ring.clear();
             std::mem::swap(&mut current_ring, &mut next_ring);
         }
 
@@ -159,7 +157,7 @@ impl LoopMesh {
 
         // §5 — every face still tagged was never reached: a failure. Reported in
         // input order, deduplicated, only when at least one destination failed.
-        if resolved_count < destination_count {
+        if resolved_count < destinations.len() {
             let mut reported: HashSet<FaceKey> = HashSet::new();
             for &face in faces {
                 if tagged.contains(&face) && reported.insert(face) {
@@ -185,9 +183,9 @@ impl LoopMesh {
 
     /// §4.3 / §4.4 / §4.5 — resolve `face`: walk the radial cycle of the
     /// resolving loop's edge past any still-tagged destinations to the first
-    /// source, then (when enabled) copy its face-domain + per-corner loop data
-    /// and make `face` coherently wound with it. The data copy precedes the
-    /// winding flip (§4.6).
+    /// source, then (when enabled) copy its face-domain data, fill `face`'s
+    /// corners side by side, and make `face` coherently wound with the source. The
+    /// data copy precedes the winding flip (§4.6).
     fn face_attribute_fill_resolve(
         &mut self,
         face: FaceKey,
@@ -207,11 +205,10 @@ impl LoopMesh {
 
         if use_data {
             // §4.5 — face-domain data is a straight per-face copy from the
-            // source (transitive: the source may be a resolved neighbour that
-            // already inherited the surround's record). Per-corner loop data is
-            // pulled locally from whichever unmarked face borders each corner —
-            // a resolved neighbour counts, but its own un-filled interior corners
-            // carry default, so a thick region's interior loop data stays default.
+            // source, which may be a destination resolved earlier. The corners
+            // are filled without reference to that source: each side has its own
+            // donor. A resolved destination donates on equal terms with the
+            // surround, whatever its corner holds, a default included.
             self.holes_fill_copy_face_attribs(source_face, face);
             if !self.loop_attribs().is_empty() {
                 self.holes_fill_copy_loop_data(face, tagged);
@@ -234,6 +231,12 @@ mod tests {
     use glam::Vec3;
 
     use super::*;
+    use crate::loopmesh::test_support::{
+        corner_id, distinct_corner_mesh, source_material, DistinctCornerMesh,
+    };
+
+    /// The value of a corner no source reached.
+    const DEFAULT_CORNER: i32 = 0;
 
     /// Register a Vec2 `uv` loop layer and return its key.
     fn register_uv(mesh: &mut LoopMesh) -> ElementAttributeKey {
@@ -434,11 +437,12 @@ mod tests {
     }
 
     #[test]
-    fn thick_region_face_data_transitive_loop_data_local() {
+    fn thick_region_face_data_reaches_center_corners_inside_stay_default() {
         // §4.2 / §4.5 — a 5×5 grid with the inner 3×3 block selected. The rim of
         // the block resolves first (it touches the decorated frame), then the
         // central face transitively. Face data (material) reaches the centre
-        // uniformly; the centre's interior loop corners stay at default.
+        // uniformly. No surround face borders a block face across an edge at any of
+        // the four vertices inside the block, so every corner there stays default.
         let (mut mesh, faces) = grid_faces(5);
         let uv = register_uv(&mut mesh);
         let at = |row: usize, col: usize| faces[row * 5 + col];
@@ -462,9 +466,9 @@ mod tests {
             assert!(mesh.is_face_smooth(face), "smooth floods to interior");
         }
 
-        // Loop data is local: the centre face has no decorated (source) neighbour
-        // at any corner — all four neighbours are block faces — so every corner of
-        // the centre stays at default UV.
+        // Loop data never leaves its vertex, and the centre's four vertices are the
+        // ones inside the block: its neighbours resolve first and donate, but hold
+        // only the default there.
         for center_loop in mesh.face_loop_keys(center) {
             let got = mesh
                 .loop_attribs()
@@ -485,6 +489,262 @@ mod tests {
             "rim face inherits UV on its frame-touching corners"
         );
         mesh.validate_topology();
+    }
+
+    /// Destination triangle `[0, 1, 2]` with one source across each side: source
+    /// 1 across `0-1`, source 2 across `1-2` and source 3 across `2-0`.
+    fn triangle_with_source_on_each_side() -> DistinctCornerMesh {
+        distinct_corner_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [3.0, 2.0, 0.0],
+                [-1.0, 2.0, 0.0],
+            ],
+            &[&[0, 1, 2], &[1, 0, 3], &[2, 1, 4], &[0, 2, 5]],
+            &[0],
+        )
+    }
+
+    #[test]
+    fn corner_between_two_donors_takes_incoming_side_except_the_first() {
+        // §4.5 — every corner has a donor on both sides. The outgoing side wins at
+        // the face's first corner, the incoming side at the others.
+        let mut fixture = triangle_with_source_on_each_side();
+        let face = fixture.faces[0];
+
+        fixture.mesh.face_attribute_fill(&[face], false, true);
+
+        let (_, corners) = fixture.face_data(face, &[0, 1, 2]);
+        assert_eq!(corners, [corner_id(1, 0), corner_id(1, 1), corner_id(2, 2)]);
+    }
+
+    #[test]
+    fn face_resolves_through_its_last_qualifying_side() {
+        // §4.1 — the first ring is a stack, so of the three sides that touch a
+        // source the last one resolves the face and picks its face data.
+        let mut fixture = triangle_with_source_on_each_side();
+        let face = fixture.faces[0];
+
+        fixture.mesh.face_attribute_fill(&[face], false, true);
+
+        assert_eq!(fixture.mesh.face_material_index(face), source_material(3));
+    }
+
+    #[test]
+    fn first_ring_is_seeded_in_storage_order() {
+        // §4.1 — two destinations share side 1-2 and each touches one source. The
+        // later one in storage resolves first whichever order the caller lists
+        // them in, so the shared side donates to face 0 only.
+        for listed in [[0, 1], [1, 0]] {
+            let mut fixture = distinct_corner_mesh(
+                &[
+                    [0.0, 0.0, 0.0],
+                    [2.0, 0.0, 0.0],
+                    [1.0, 2.0, 0.0],
+                    [3.0, 2.0, 0.0],
+                    [1.0, -1.0, 0.0],
+                    [4.0, 0.0, 0.0],
+                ],
+                &[&[0, 1, 2], &[2, 1, 3], &[1, 0, 4], &[3, 1, 5]],
+                &[0, 1],
+            );
+            let destinations = listed.map(|face| fixture.faces[face]);
+
+            fixture.mesh.face_attribute_fill(&destinations, false, true);
+
+            assert_eq!(
+                fixture.face_data(fixture.faces[0], &[0, 1, 2]),
+                (
+                    source_material(2),
+                    vec![corner_id(2, 0), corner_id(2, 1), DEFAULT_CORNER]
+                ),
+                "face 0, destinations listed as {listed:?}"
+            );
+            assert_eq!(
+                fixture.face_data(fixture.faces[1], &[2, 1, 3]),
+                (
+                    source_material(3),
+                    vec![DEFAULT_CORNER, corner_id(3, 1), corner_id(3, 3)]
+                ),
+                "face 1, destinations listed as {listed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_ring_starts_after_the_resolving_loop() {
+        // §4.2 — face 3 resolves first, then face 0 through its middle side 0-1.
+        // Face 0 pushes the neighbour across 1-3 (face 2), then the one across 3-0
+        // (face 1), which therefore resolves first, next to face 3, and passes the
+        // value at vertex 2 on to face 2. Starting at face 0's first loop swaps the
+        // two and leaves both corners at vertex 2 at default.
+        for listed in [[0, 1, 2, 3], [3, 2, 1, 0]] {
+            let mut fixture = distinct_corner_mesh(
+                &[
+                    [-1.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 2.0, 0.0],
+                    [0.0, 0.7, 0.0],
+                    [-2.0, 2.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [-1.0, 3.0, 0.0],
+                ],
+                &[
+                    &[3, 0, 1],
+                    &[0, 3, 2],
+                    &[3, 1, 2],
+                    &[0, 2, 4],
+                    &[1, 0, 5],
+                    &[4, 2, 6],
+                ],
+                &[0, 1, 2, 3],
+            );
+            let destinations = listed.map(|face| fixture.faces[face]);
+
+            fixture.mesh.face_attribute_fill(&destinations, false, true);
+
+            let expected: [(&[usize], i32, [i32; 3]); 4] = [
+                (
+                    &[3, 0, 1],
+                    source_material(4),
+                    [DEFAULT_CORNER, corner_id(4, 0), corner_id(4, 1)],
+                ),
+                (
+                    &[0, 3, 2],
+                    source_material(4),
+                    [corner_id(4, 0), DEFAULT_CORNER, corner_id(5, 2)],
+                ),
+                (
+                    &[3, 1, 2],
+                    source_material(4),
+                    [DEFAULT_CORNER, corner_id(4, 1), corner_id(5, 2)],
+                ),
+                (
+                    &[0, 2, 4],
+                    source_material(5),
+                    [DEFAULT_CORNER, corner_id(5, 2), corner_id(5, 4)],
+                ),
+            ];
+            for (face, (ring, material, corners)) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    fixture.face_data(fixture.faces[face], ring),
+                    (material, corners.to_vec()),
+                    "face {face}, destinations listed as {listed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn next_ring_walks_each_edge_from_the_resolved_face() {
+        // §4.2 — faces 0, 1 and 2 share edge 0-1. Face 0 resolves first and pushes
+        // face 1, then face 2; face 2 resolves first and is the next loop after
+        // face 1's own, so it donates to it. Walking the edge from its radial entry
+        // would push them the other way round and leave face 1 at default.
+        let mut fixture = distinct_corner_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.5, 1.0, 0.0],
+                [0.5, 0.0, 1.0],
+                [0.5, -1.0, 0.0],
+                [1.5, 1.0, 0.0],
+                [-0.5, 1.0, 0.0],
+            ],
+            &[&[0, 1, 2], &[0, 1, 3], &[0, 1, 4], &[2, 1, 5], &[0, 2, 6]],
+            &[0, 1, 2],
+        );
+        let destinations = [fixture.faces[0], fixture.faces[1], fixture.faces[2]];
+
+        fixture.mesh.face_attribute_fill(&destinations, false, true);
+
+        let (at_0, at_1) = (corner_id(4, 0), corner_id(3, 1));
+        assert_eq!(
+            fixture.face_data(fixture.faces[1], &[0, 1, 3]),
+            (source_material(4), vec![at_0, at_1, DEFAULT_CORNER])
+        );
+        assert_eq!(
+            fixture.face_data(fixture.faces[2], &[0, 1, 4]),
+            (source_material(4), vec![at_0, at_1, DEFAULT_CORNER])
+        );
+        assert_eq!(
+            fixture.face_data(fixture.faces[0], &[0, 1, 2]),
+            (source_material(4), vec![at_0, at_1, corner_id(3, 2)])
+        );
+    }
+
+    #[test]
+    fn only_the_next_loop_on_the_side_donates_corners() {
+        // §4.3 / §4.5 — a source between two destinations on one edge. The last
+        // destination resolves first; the next loop after its own belongs to the
+        // other, still marked, one. Its face data comes from the source further
+        // round, its corners from nowhere.
+        let mut fixture = distinct_corner_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.5, 1.0, 0.0],
+                [0.5, 0.0, 1.0],
+                [0.5, -1.0, 0.0],
+            ],
+            &[&[0, 1, 2], &[0, 1, 3], &[0, 1, 4]],
+            &[0, 2],
+        );
+        let destinations = [fixture.faces[0], fixture.faces[2]];
+
+        fixture.mesh.face_attribute_fill(&destinations, false, true);
+
+        assert_eq!(
+            fixture.face_data(fixture.faces[2], &[0, 1, 4]),
+            (source_material(1), vec![DEFAULT_CORNER; 3])
+        );
+        assert_eq!(
+            fixture.face_data(fixture.faces[0], &[0, 1, 2]),
+            (
+                source_material(1),
+                vec![corner_id(1, 0), corner_id(1, 1), DEFAULT_CORNER]
+            )
+        );
+    }
+
+    #[test]
+    fn donor_visiting_a_vertex_twice_gives_its_loop_on_the_shared_edge() {
+        // §4.5 — source `[0, 1, 2, 0, 3, 4]` pinches at vertex 0, where its first
+        // and fourth loops sit. Both destinations border it next to the fourth: one
+        // across `0 → 3`, which that loop starts, one across `2 → 0`, which it ends.
+        let mut fixture = distinct_corner_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [-2.0, -1.0, 0.0],
+                [-2.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, -1.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [-1.0, 2.0, 0.0],
+            ],
+            &[&[0, 1, 2, 0, 3, 4], &[3, 0, 5], &[0, 2, 6]],
+            &[1, 2],
+        );
+        let source_loops = fixture.mesh.face_loop_keys(fixture.faces[0]);
+        assert_eq!(source_loops.len(), 6);
+        for (position, source_loop) in source_loops.into_iter().enumerate() {
+            fixture.mesh.loop_attribs_mut().set_i32(
+                fixture.corner_layer,
+                source_loop.as_usize(),
+                position as i32 + 1,
+            );
+        }
+        let destinations = [fixture.faces[1], fixture.faces[2]];
+
+        fixture.mesh.face_attribute_fill(&destinations, false, true);
+
+        let (_, across_outgoing) = fixture.face_data(fixture.faces[1], &[3, 0, 5]);
+        assert_eq!(across_outgoing, [5, 4, DEFAULT_CORNER]);
+        let (_, across_incoming) = fixture.face_data(fixture.faces[2], &[0, 2, 6]);
+        assert_eq!(across_incoming, [4, 3, DEFAULT_CORNER]);
     }
 
     #[test]

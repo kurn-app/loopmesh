@@ -254,8 +254,8 @@ impl LoopMesh {
     /// centroid (§10.2) — a rotational order, not a hull — then build one n-gon
     /// over the sorted ring, its boundary edges no-duplicate and its winding
     /// picked by the §10.3 radial-entry vote, stamp the caller's material /
-    /// smooth, and pull each corner's loop data from any existing face across a
-    /// shared edge — the caller's stamp survives.
+    /// smooth, and pull each corner's loop data from the faces across its two
+    /// sides (`FACE_ATTRIBUTE_FILL.md` §4.5) — the caller's stamp survives.
     fn contextual_create_vert_cloud_ngon(
         &mut self,
         verts: &[VertexKey],
@@ -446,6 +446,7 @@ mod tests {
     use glam::Vec3;
 
     use super::ContextualCreateParams;
+    use crate::loopmesh::test_support::{corner_id, distinct_corner_mesh};
     use crate::loopmesh::*;
 
     /// Build `n` verts on a circle of `radius` in the z=0 plane, returning them
@@ -964,6 +965,58 @@ mod tests {
         mesh.face_create_verts(&[v[1], v[4], below], FaceCreateFlags::NO_DUPLICATE);
         let cycle = cloud_cap(&mut mesh, [v[1], v[2], v[4], v[5]]);
         assert_eq!(cycle, vec![v[5], v[4], v[1], v[2]], "sorted cycle");
+    }
+
+    #[test]
+    fn attached_cloud_corner_takes_incoming_side_donor() {
+        // §10 step 3 — the tied-vote cap `5, 4, 1, 2` has the triangle across side
+        // `4 → 1` and the quad across `1 → 2`. Vertex 1 is not its first corner, so
+        // the incoming side's triangle supplies it. Vertex 5 has no donor.
+        const QUAD: usize = 0;
+        const TRIANGLE: usize = 1;
+        const CALLER_MATERIAL: i32 = 7;
+        let mut fixture = distinct_corner_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.3, -0.2, 0.0],
+                [2.0, 1.4, 0.0],
+                [1.5, -1.0, 0.0],
+            ],
+            &[&[0, 1, 2, 3], &[1, 4, 6]],
+            &[],
+        );
+        let geom = [1, 2, 4, 5].map(|vertex: usize| GeomKey::from(fixture.verts[vertex]));
+
+        let out = fixture.mesh.contextual_create(
+            &geom,
+            ContextualCreateParams {
+                mat_nr: CALLER_MATERIAL,
+                use_smooth: false,
+            },
+        );
+
+        let cap = out.faces()[0];
+        let cap_verts = [5, 4, 1, 2];
+        assert_eq!(
+            face_vertex_cycle(&fixture.mesh, cap),
+            cap_verts.map(|vertex| fixture.verts[vertex])
+        );
+        assert_eq!(
+            fixture.face_data(cap, &cap_verts),
+            (
+                CALLER_MATERIAL,
+                vec![
+                    0,
+                    corner_id(TRIANGLE, 4),
+                    corner_id(TRIANGLE, 1),
+                    corner_id(QUAD, 2)
+                ]
+            )
+        );
+        fixture.mesh.validate_topology();
     }
 
     #[test]

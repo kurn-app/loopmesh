@@ -74,3 +74,88 @@ pub(crate) fn assert_face_normals_refreshed(mesh: &LoopMesh) {
         );
     }
 }
+
+/// The value [`distinct_corner_mesh`] gives source face `face`'s corner at
+/// vertex `vertex`.
+pub(crate) fn corner_id(face: usize, vertex: usize) -> i32 {
+    100 * (face as i32 + 1) + vertex as i32
+}
+
+/// The material [`distinct_corner_mesh`] gives source face `face`.
+pub(crate) fn source_material(face: usize) -> i32 {
+    face as i32 + 1
+}
+
+/// A mesh whose sources can be told apart: every face outside `destinations`
+/// has its own material and a distinct integer loop value on each corner, so a
+/// copied value names the corner it came from. Destinations keep the defaults.
+pub(crate) struct DistinctCornerMesh {
+    pub(crate) mesh: LoopMesh,
+    pub(crate) verts: Vec<VertexKey>,
+    pub(crate) faces: Vec<FaceKey>,
+    pub(crate) corner_layer: ElementAttributeKey,
+}
+
+pub(crate) fn distinct_corner_mesh(
+    positions: &[[f32; 3]],
+    face_verts: &[&[usize]],
+    destinations: &[usize],
+) -> DistinctCornerMesh {
+    let mut mesh = LoopMesh::new();
+    let corner_layer = mesh
+        .register_loop_attribute(ElementAttributeDesc::numeric(
+            AttributeKey::custom("corner_id"),
+            AttrType::I32,
+        ))
+        .expect("corner layer registers");
+    let verts: Vec<VertexKey> = positions
+        .iter()
+        .map(|&position| mesh.create_vertex(Vec3::from(position)))
+        .collect();
+    let mut faces = Vec::with_capacity(face_verts.len());
+    for (index, ring) in face_verts.iter().enumerate() {
+        let ring_keys: Vec<VertexKey> = ring.iter().map(|&vertex| verts[vertex]).collect();
+        let face = mesh.face_create_verts(&ring_keys, FaceCreateFlags::NO_DUPLICATE);
+        faces.push(face);
+        if destinations.contains(&index) {
+            continue;
+        }
+        mesh.set_face_material_index(face, source_material(index));
+        for (face_loop, &vertex) in mesh.face_loop_keys(face).into_iter().zip(ring.iter()) {
+            mesh.loop_attribs_mut().set_i32(
+                corner_layer,
+                face_loop.as_usize(),
+                corner_id(index, vertex),
+            );
+        }
+    }
+    DistinctCornerMesh {
+        mesh,
+        verts,
+        faces,
+        corner_layer,
+    }
+}
+
+impl DistinctCornerMesh {
+    /// `face`'s material and its corner values at `ring`'s vertices, in the
+    /// order `ring` lists them. `ring` must name all of `face`'s vertices.
+    pub(crate) fn face_data(&self, face: FaceKey, ring: &[usize]) -> (i32, Vec<i32>) {
+        let face_loops = self.mesh.face_loop_keys(face);
+        assert_eq!(face_loops.len(), ring.len(), "the ring names every corner");
+        let values = ring
+            .iter()
+            .map(|&vertex| {
+                let corner = face_loops
+                    .iter()
+                    .find(|&&face_loop| self.mesh.loop_vertex(face_loop) == self.verts[vertex])
+                    .expect("the face has a corner at the vertex");
+                self.mesh
+                    .loop_attribs()
+                    .get_i32(self.corner_layer, corner.as_usize())
+                    .expect("corner value read-back")
+            })
+            .collect();
+        (self.mesh.face_material_index(face), values)
+    }
+}
