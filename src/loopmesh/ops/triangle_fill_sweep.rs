@@ -10,12 +10,22 @@
 //! Which triangles come out can hang on the last bit of an `f32`, so each
 //! expression rounds as the guide's does.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use glam::Vec2;
 
 /// A net with this many edges at one vertex is not filled (§1.2.2).
 const EDGE_COUNT_LIMIT: u32 = 252;
+
+/// The limit of the snap's tests (§1.2.2): on each axis between a loose end and a
+/// vertex, inclusive, and on the distance that [`touches_side`] measures,
+/// exclusive.
+const SNAP_DISTANCE: f32 = 3.0e-5;
+
+/// Stands in for the count of a vertex that the trim removed. One that a snap
+/// left with no edge has a count of 0 and stays in its component.
+const REMOVED: u32 = u32::MAX;
 
 /// A vector whose squared length is not above this has no direction (§1.2.4).
 const MIN_LENGTH_SQUARED: f32 = 1.0e-35;
@@ -40,8 +50,8 @@ pub(super) struct NetFill {
 /// Fill the regions bounded by `edges`, whose pairs must each name two different
 /// vertices.
 ///
-/// `positions` lists the vertices in visit order (§3.1). Components are numbered
-/// and vertices at one position are taken in that order.
+/// `positions` lists the vertices in visit order (§3.1), each an end of some edge.
+/// Components are numbered and vertices at one position are taken in that order.
 pub(super) fn fill_net(positions: &[Vec2], edges: &[[u32; 2]]) -> NetFill {
     debug_assert!(edges.iter().all(|[first, second]| first != second));
 
@@ -57,13 +67,16 @@ pub(super) fn fill_net(positions: &[Vec2], edges: &[[u32; 2]]) -> NetFill {
     for &[first, second] in edges {
         groups.join(first, second);
     }
-    let edge_survives = trim_dangling_chains(edges, &mut edge_counts);
+    let edges = snap_loose_ends(positions, edges, &mut edge_counts, &mut groups);
+    let edge_survives = trim_dangling_chains(&edges, &mut edge_counts);
     join_overlapping_components(positions, &edge_counts, &mut groups);
 
+    // An edge that a snap joined to itself bounds nothing, but still counts twice
+    // at its vertex.
     let surviving_edges = edges
         .iter()
         .zip(&edge_survives)
-        .filter_map(|(&edge, &survives)| survives.then_some(edge));
+        .filter_map(|(&edge, &survives)| (survives && edge[0] != edge[1]).then_some(edge));
     Sweep::new(positions, &edge_counts, &mut groups, surviving_edges).run()
 }
 
@@ -99,8 +112,79 @@ impl VertexGroups {
     }
 }
 
+/// Join each loose end to the first edge of its own component that it touches
+/// (§1.2.2). Returns the edge list, which is copied only if there is a loose end.
+fn snap_loose_ends<'net>(
+    positions: &[Vec2],
+    edges: &'net [[u32; 2]],
+    edge_counts: &mut [u32],
+    components: &mut VertexGroups,
+) -> Cow<'net, [[u32; 2]]> {
+    let mut edges = Cow::Borrowed(edges);
+    for loose_end in 0..positions.len() as u32 {
+        // Read here and not up front, as an earlier snap may have raised it.
+        if edge_counts[loose_end as usize] != 1 {
+            continue;
+        }
+        let edges = edges.to_mut();
+        let own_edge = edges
+            .iter()
+            .position(|ends| ends.contains(&loose_end))
+            .expect("a vertex with a count of 1 ends an edge");
+        // Kept even if nothing snaps: a later loose end measures its distance from
+        // the first end.
+        if edges[own_edge][0] == loose_end {
+            edges[own_edge].reverse();
+        }
+
+        let position = positions[loose_end as usize];
+        let component = components.name_of(loose_end);
+        for edge in 0..edges.len() {
+            let [first, second] = edges[edge];
+            if edge == own_edge || components.name_of(first) != component {
+                continue;
+            }
+            let near_corner = [first, second]
+                .into_iter()
+                .find(|&corner| position.abs_diff_eq(positions[corner as usize], SNAP_DISTANCE));
+            if let Some(corner) = near_corner {
+                edges[own_edge][1] = corner;
+                edge_counts[corner as usize] += 1;
+                edge_counts[loose_end as usize] = 0;
+                break;
+            }
+            if touches_side(
+                position,
+                positions[first as usize],
+                positions[second as usize],
+            ) {
+                edges[edge] = [loose_end, second];
+                edges.push([first, loose_end]);
+                edge_counts[loose_end as usize] = 3;
+                break;
+            }
+        }
+    }
+    edges
+}
+
+/// Whether a loose end at `point`, which is near neither end of a side, touches it
+/// between them. The distance is that of `first` from the line through `second` and
+/// `point`, so it depends on the way round the side is stored (§1.2.2).
+fn touches_side(point: Vec2, first: Vec2, second: Vec2) -> bool {
+    if point.cmplt(first.min(second)).any() || point.cmpgt(first.max(second)).any() {
+        return false;
+    }
+    // Not zero, or `point` would be near `second`.
+    let along = point - second;
+    let to_first = first - second;
+    let nearest = second + along * (along.dot(to_first) / along.dot(along));
+    (nearest - first).length_squared() < SNAP_DISTANCE * SNAP_DISTANCE
+}
+
 /// Remove every edge that no cycle needs, end by end (§1.2.2). Returns which
-/// edges survive and leaves `edge_counts` counting only those.
+/// edges survive and leaves `edge_counts` counting only those, with [`REMOVED`]
+/// for each vertex that went with its last edge.
 fn trim_dangling_chains(edges: &[[u32; 2]], edge_counts: &mut [u32]) -> Vec<bool> {
     // The XOR of a vertex's edges is the edge itself once only one is left, which
     // saves an adjacency list.
@@ -123,9 +207,12 @@ fn trim_dangling_chains(edges: &[[u32; 2]], edge_counts: &mut [u32]) -> Vec<bool
                 first
             } as usize;
             survives[edge as usize] = false;
-            edge_counts[leaf] = 0;
+            edge_counts[leaf] = REMOVED;
             edge_counts[next] -= 1;
             edges_at[next] ^= edge;
+            if edge_counts[next] == 0 {
+                edge_counts[next] = REMOVED;
+            }
             leaf = next;
         }
     }
@@ -149,7 +236,7 @@ fn join_overlapping_components(
     let mut box_of_component = vec![u32::MAX; positions.len()];
     let mut boxes: Vec<ComponentBox> = Vec::new();
     for (vertex, &position) in positions.iter().enumerate() {
-        if edge_counts[vertex] == 0 {
+        if edge_counts[vertex] == REMOVED {
             continue;
         }
         let component = components.name_of(vertex as u32);
@@ -232,7 +319,7 @@ impl Sweep {
             vertex: u32,
         }
         let mut ranking: Vec<RankedVertex> = (0..positions.len())
-            .filter(|&vertex| edge_counts[vertex] > 0)
+            .filter(|&vertex| edge_counts[vertex] != REMOVED)
             .map(|vertex| RankedVertex {
                 region: region_of.name_of(vertex as u32),
                 // Adding zero turns -0.0 into 0.0, which `total_cmp` would
@@ -642,5 +729,203 @@ mod tests {
             "the sweep stops at twice the vertex count, one triangle left out"
         );
         assert_eq!(fill.regions, [0..fill.triangles.len()]);
+    }
+
+    // The nets below have loose ends, which snap as §1.2.2 says.
+
+    const SQUARE: [(f32, f32); 4] = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+    const SQUARE_SIDES: [[u32; 2]; 4] = [[0, 1], [1, 2], [2, 3], [3, 0]];
+
+    /// Fill `outline` with more vertices and edges after its own.
+    fn fill_outline_with(
+        (outline, sides): ([(f32, f32); 4], [[u32; 2]; 4]),
+        vertices: &[(f32, f32)],
+        edges: &[[u32; 2]],
+    ) -> NetFill {
+        let positions: Vec<Vec2> = outline
+            .iter()
+            .chain(vertices)
+            .map(|&position| Vec2::from(position))
+            .collect();
+        fill_net(&positions, &[&sides, edges].concat())
+    }
+
+    #[test]
+    fn a_loose_end_splits_the_side_it_touches() {
+        let square = (SQUARE, SQUARE_SIDES);
+        let fill = fill_outline_with(square, &[(4.0, 1.0)], &[[0, 4]]);
+        assert_eq!(fill.triangles, [[0, 3, 2], [0, 2, 4], [0, 4, 1]]);
+
+        // The second end is on the chord that the first one makes.
+        let fill = fill_outline_with(square, &[(4.0, 2.0), (2.0, 1.0)], &[[0, 4], [3, 5]]);
+        assert_eq!(
+            fill.triangles,
+            [[0, 3, 5], [5, 3, 2], [5, 2, 4], [5, 4, 1], [0, 5, 1]]
+        );
+    }
+
+    #[test]
+    fn a_vertex_that_was_snapped_to_is_no_longer_loose() {
+        let fill = fill_outline_with(
+            (SQUARE, SQUARE_SIDES),
+            &[(-1.0e-5, 1.0), (0.0, 1.0)],
+            &[[3, 4], [2, 5]],
+        );
+        assert_eq!(fill.triangles, [[0, 3, 5], [5, 3, 2], [5, 2, 1], [0, 5, 1]]);
+    }
+
+    #[test]
+    fn a_loose_end_is_measured_from_the_first_end_of_a_side() {
+        let outline = [(0.0, 0.0), (4.0, 0.0), (6.0, 4.0), (0.0, 4.0)];
+        let split = vec![[0, 3, 2], [0, 2, 4], [0, 4, 1]];
+        let trimmed = vec![[0, 3, 2], [0, 2, 1]];
+        for (side, loose_end, expected) in [
+            ([1, 2], (4.499982, 1.000009), &split),
+            ([2, 1], (4.499982, 1.000009), &trimmed),
+            ([1, 2], (5.499982, 3.000009), &trimmed),
+            ([2, 1], (5.499982, 3.000009), &split),
+        ] {
+            let sides = [[0, 1], side, [2, 3], [3, 0]];
+            let fill = fill_outline_with((outline, sides), &[loose_end], &[[0, 4]]);
+            assert_eq!(&fill.triangles, expected, "{loose_end:?} on {side:?}");
+        }
+    }
+
+    #[test]
+    fn an_edge_stays_turned_round_when_its_loose_end_does_not_snap() {
+        // Vertex 5 is near enough to the edge from 0 to 4, but not from 4 to 0.
+        let fill = fill_outline_with(
+            (SQUARE, SQUARE_SIDES),
+            &[(2.0, 2.0), (0.500014, 0.499986)],
+            &[[4, 0], [1, 5]],
+        );
+        assert_eq!(fill.triangles, [[0, 3, 2], [0, 2, 5], [5, 2, 1], [0, 5, 1]]);
+    }
+
+    #[test]
+    fn a_snapped_vertex_widens_its_component_box_and_a_trimmed_one_does_not() {
+        let fill_beside_ring = |ring_bottom: f32, trimmed: Option<(f32, f32)>| {
+            let mut vertices = vec![
+                (4.0, 4.00001),
+                (3.0, ring_bottom),
+                (9.0, ring_bottom),
+                (9.0, ring_bottom + 6.0),
+                (3.0, ring_bottom + 6.0),
+                (5.0, ring_bottom + 2.0),
+                (7.0, ring_bottom + 2.0),
+                (6.0, ring_bottom + 4.0),
+            ];
+            let mut edges = vec![
+                [0, 4],
+                [5, 6],
+                [6, 7],
+                [7, 8],
+                [8, 5],
+                [9, 10],
+                [10, 11],
+                [11, 9],
+            ];
+            if let Some(position) = trimmed {
+                vertices.push(position);
+                edges.push([2, 12]);
+            }
+            fill_outline_with((SQUARE, SQUARE_SIDES), &vertices, &edges)
+        };
+
+        // The snapped vertex 4 alone reaches the ring, so the chord's junctions
+        // are in the ring's region and its hole is filled.
+        let fill = fill_beside_ring(4.00001, None);
+        assert_eq!(
+            fill.triangles,
+            [
+                [5, 8, 11],
+                [11, 8, 7],
+                [11, 7, 6],
+                [5, 11, 9],
+                [9, 11, 10],
+                [10, 11, 6],
+                [5, 9, 10],
+                [5, 10, 6],
+                [0, 3, 2],
+                [0, 2, 1],
+            ]
+        );
+        assert_eq!(fill.regions, [0..10]);
+
+        let fill = fill_beside_ring(4.5, Some((4.0, 5.0)));
+        assert_eq!(
+            fill.triangles,
+            [
+                [0, 3, 2],
+                [0, 2, 1],
+                [5, 8, 11],
+                [11, 8, 7],
+                [11, 7, 6],
+                [5, 11, 9],
+                [10, 11, 6],
+                [5, 9, 10],
+                [5, 10, 6],
+            ]
+        );
+        assert_eq!(fill.regions, [0..2, 2..9]);
+    }
+
+    #[test]
+    fn a_loose_edge_can_snap_onto_its_own_other_end() {
+        // The edge from 0 to 7 then joins 0 to itself. It is in no fan, but it
+        // still counts at 0, and that junction has the hole filled.
+        let fill = fill_outline_with(
+            (
+                [(0.0, 0.0), (6.0, 0.0), (6.0, 6.0), (0.0, 6.0)],
+                SQUARE_SIDES,
+            ),
+            &[(2.0, 2.0), (4.0, 2.0), (3.0, 4.0), (1.0e-5, 1.0e-5)],
+            &[[4, 5], [5, 6], [6, 4], [0, 7]],
+        );
+        assert_eq!(
+            fill.triangles,
+            [
+                [0, 3, 6],
+                [6, 3, 2],
+                [6, 2, 1],
+                [0, 6, 4],
+                [4, 6, 5],
+                [5, 6, 1],
+                [0, 4, 5],
+                [0, 5, 1],
+            ]
+        );
+    }
+
+    #[test]
+    fn loose_ends_in_a_malformed_net_do_not_panic() {
+        // Vertices 1 and 5 share a position, so the side between them has no
+        // length.
+        let positions = [
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (4.0, 4.0),
+            (0.0, 4.0),
+            (4.0, 1.0),
+            (4.0, 0.0),
+            (4.0, 0.0),
+        ]
+        .map(Vec2::from);
+        let edges = [[0, 1], [1, 5], [5, 2], [2, 3], [3, 0], [0, 4], [3, 6]];
+        fill_net(&positions, &edges);
+
+        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for vertex in 0..positions.len() {
+                for position in [
+                    Vec2::new(bad, positions[vertex].y),
+                    Vec2::new(positions[vertex].x, bad),
+                    Vec2::splat(bad),
+                ] {
+                    let mut positions = positions;
+                    positions[vertex] = position;
+                    fill_net(&positions, &edges);
+                }
+            }
+        }
     }
 }

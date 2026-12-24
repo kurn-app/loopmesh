@@ -121,14 +121,15 @@ impl LoopMesh {
     ///
     /// - The fill plane and its facing come from `params.normal`, or from the
     ///   input edges when that is absent or zero (§3).
-    /// - Dangling chains are trimmed, and connected components whose bounding
-    ///   boxes in the plane share a point are filled together (§1.2). The snap of
-    ///   §1.2.2 is not done: a loose end that touches an edge of its own component
-    ///   is trimmed like any other.
+    /// - A loose end that touches an edge of its own connected component in the
+    ///   plane is joined to it for the fill, which leaves the mesh's own edges as
+    ///   they are (§1.2.2). Dangling chains are then trimmed, and components whose
+    ///   bounding boxes in the plane share a point are filled together (§1.2.3).
     /// - Each such region is swept from top to bottom into triangles (§1.2.4). A
     ///   loop inside another is a hole and stays empty, and so does the gap
-    ///   between loops side by side. If a vertex of the region has three or more
-    ///   input edges, its holes are usually filled as well.
+    ///   between loops side by side. If a vertex of the region still has
+    ///   three or more edges after the joining and trimming, its holes are usually
+    ///   filled as well.
     /// - The faces already on the input edges vote once on the winding of the
     ///   whole call, unless the normal was supplied (§4).
     /// - `params.use_beauty` and `params.use_dissolve` refine the fill (§6, §7).
@@ -141,9 +142,9 @@ impl LoopMesh {
     /// in storage order, which differs from that when the mesh has free slots or
     /// the fill uses an edge or face that was already there (§5).
     ///
-    /// Nothing is filled when the edges bound no region, or when one vertex has
-    /// 252 or more input edges (§1.2.2). An edge that `edges` names more than once
-    /// counts once.
+    /// Nothing is filled when the edges bound no region even with their loose ends
+    /// joined, or when one vertex has 252 or more input edges (§1.2.2). An edge
+    /// that `edges` names more than once counts once.
     pub fn triangle_fill(
         &mut self,
         edges: &[EdgeKey],
