@@ -26,7 +26,8 @@ const LEVEL_SLOPE: f32 = 1.0e10;
 /// Ends a fan's linked list.
 const NO_EDGE: u32 = u32::MAX;
 
-/// The triangles of a filled net, in the order the sweep emitted them.
+/// The triangles of a filled net, in the order the sweep emitted them. One that
+/// names a vertex twice is left out, as no valid face has its corners.
 #[derive(Default)]
 pub(super) struct NetFill {
     /// Indices of the caller's vertices, as left end, apex and right end:
@@ -315,8 +316,9 @@ impl Sweep {
     }
 
     fn sweep_region(&mut self, region: &Region) {
-        // Some crossing nets would never finish without this stop.
-        let triangle_limit = self.triangles.len() + 2 * region.ranks.len();
+        // Some crossing nets would never finish without this stop. It counts the
+        // triangles left out too.
+        let mut triangles_to_limit = 2 * region.ranks.len();
 
         for rank in region.ranks.clone() {
             let fan = rank as u32;
@@ -332,7 +334,7 @@ impl Sweep {
             }
 
             while let Some((left, right)) = self.leftmost_pair(fan) {
-                if self.triangles.len() == triangle_limit {
+                if triangles_to_limit == 0 {
                     return;
                 }
                 let FanEdge {
@@ -345,9 +347,8 @@ impl Sweep {
                     is_input: right_is_input,
                     ..
                 } = self.edges[right as usize];
-                // Possible only where vertices share a position. No face can
-                // name a vertex twice.
-                if left_end == apex || right_end == apex || left_end == right_end {
+                // Possible only where vertices share a position.
+                if left_end == apex || right_end == apex {
                     break;
                 }
 
@@ -355,7 +356,12 @@ impl Sweep {
                 if let Some(inside) = self.splice_vertex(corners, region.ranks.end) {
                     self.splice_after(left, apex, inside);
                 } else {
-                    self.triangles.push(corners);
+                    triangles_to_limit -= 1;
+                    // With one vertex at both ends, the sweep goes on as if the
+                    // triangle had been emitted, or later ones would differ.
+                    if left_end != right_end {
+                        self.triangles.push(corners);
+                    }
                     self.retire(fan, NO_EDGE, left);
                     self.held[left_end as usize] = false;
                     if region.is_plain && right_is_input {
@@ -472,7 +478,8 @@ impl Sweep {
     }
 
     /// Give a new triangle its closing side. In a plain region an edge that is
-    /// already there has now served both its sides, so it goes.
+    /// already there has now served both its sides, so it goes. Where both ends are
+    /// one vertex, its count changes by two.
     fn close(&mut self, left_end: u32, right_end: u32, region_is_plain: bool) {
         if self.add_edge(left_end, right_end, false) {
             self.edge_counts[left_end as usize] += 1;
@@ -500,9 +507,10 @@ impl Sweep {
         }
     }
 
-    /// Go through a fan once, from the left, and drop each edge with an end that
-    /// no other edge uses. A drop can leave a later edge with such an end, which
-    /// then goes too, or an earlier one, which waits for the next call.
+    /// Go through a fan once, from the left, and drop each edge that has an end with
+    /// a count of 1. A drop can leave a later edge with such an end, which then goes
+    /// too, or an earlier one, which waits for the next call. An edge from a vertex to
+    /// itself counts twice there, so it is never dropped.
     fn drop_leaves(&mut self, fan: u32) {
         let mut previous = NO_EDGE;
         let mut current = self.fan_heads[fan as usize];
@@ -577,5 +585,62 @@ fn unit_or_zero(vector: Vec2) -> Vec2 {
         vector * (1.0 / length_squared.sqrt())
     } else {
         Vec2::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Both nets give the sweep a candidate with one vertex at both ends (§1.2.4).
+    // Every net known to do so has three vertices at one position.
+
+    #[test]
+    fn a_fan_goes_on_past_a_candidate_with_one_vertex_at_both_ends() {
+        let positions = [
+            (1.0, 0.0),
+            (0.0, 1.0),
+            (0.0, 2.0),
+            (0.0, 2.0),
+            (0.0, 2.0),
+            (0.0, 0.0),
+        ]
+        .map(Vec2::from);
+        let edges = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [0, 3]];
+        let fill = fill_net(&positions, &edges);
+        assert_eq!(fill.triangles, [[1, 2, 3], [4, 3, 1], [1, 3, 0]]);
+        assert_eq!(fill.regions, [0..3]);
+    }
+
+    #[test]
+    fn a_triangle_left_out_counts_towards_the_limit() {
+        let positions = [
+            (0.0, 4.0),
+            (0.0, 2.0),
+            (0.0, 5.0),
+            (0.0, 5.0),
+            (0.0, 5.0),
+            (0.0, 0.0),
+            (0.0, 1.0),
+        ]
+        .map(Vec2::from);
+        let edges = [
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 4],
+            [4, 5],
+            [5, 6],
+            [0, 6],
+            [0, 5],
+        ];
+        let fill = fill_net(&positions, &edges);
+        assert!(fill.triangles.iter().all(|[left, _, right]| left != right));
+        assert_eq!(
+            fill.triangles.len(),
+            2 * positions.len() - 1,
+            "the sweep stops at twice the vertex count, one triangle left out"
+        );
+        assert_eq!(fill.regions, [0..fill.triangles.len()]);
     }
 }
