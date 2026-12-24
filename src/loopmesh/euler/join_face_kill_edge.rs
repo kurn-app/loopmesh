@@ -42,6 +42,28 @@ impl LoopMesh {
         f2: FaceKey,
         edge: EdgeKey,
     ) -> Option<[LoopKey; 2]> {
+        let [l_f1, l_f2] = self.euler_join_doomed_loops_any_winding(f1, f2, edge)?;
+
+        // The two loops must walk the shared edge in opposite directions:
+        // l_f1.vertex != l_f2.vertex (one starts at v1->v2 while the other
+        // starts at v2->v1).
+        if self.loops.get(l_f1).vertex == self.loops.get(l_f2).vertex {
+            return None;
+        }
+
+        Some([l_f1, l_f2])
+    }
+
+    /// [`Self::euler_join_doomed_loops`] without the winding precondition. If
+    /// both returned loops start at the same vertex, the caller must reverse one
+    /// face before the surgery. That face's doomed loop is then the one that
+    /// followed the returned loop before the reversal.
+    pub(crate) fn euler_join_doomed_loops_any_winding(
+        &self,
+        f1: FaceKey,
+        f2: FaceKey,
+        edge: EdgeKey,
+    ) -> Option<[LoopKey; 2]> {
         if f1 == f2 {
             return None;
         }
@@ -52,13 +74,6 @@ impl LoopMesh {
         // Radial cycle of the shared edge must contain exactly the two loops on f1 and f2.
         let radial_len = self.edge_radial_iter(edge).count();
         if radial_len != 2 {
-            return None;
-        }
-
-        // The two loops must walk the shared edge in opposite directions:
-        // l_f1.vertex != l_f2.vertex (one starts at v1->v2 while the other
-        // starts at v2->v1).
-        if self.loops.get(l_f1).vertex == self.loops.get(l_f2).vertex {
             return None;
         }
 
@@ -95,8 +110,9 @@ impl LoopMesh {
     }
 
     /// The surgery half of [`Self::euler_join_face_kill_edge`], which cannot
-    /// refuse. `doomed_loops` comes from [`Self::euler_join_doomed_loops`] on
-    /// the same arguments, with no change to either face or to `edge` since.
+    /// refuse. `doomed_loops` are the loops of `f1` and `f2` on `edge` at the
+    /// time of the call, running in opposite directions, on a pair that
+    /// [`Self::euler_join_doomed_loops_any_winding`] accepted.
     pub(crate) fn euler_join_at_loops(
         &mut self,
         f1: FaceKey,
@@ -109,6 +125,7 @@ impl LoopMesh {
         debug_assert_eq!(self.loops.get(l_f2).face, f2);
         debug_assert_eq!(self.loops.get(l_f1).edge, edge);
         debug_assert_eq!(self.loops.get(l_f2).edge, edge);
+        debug_assert_ne!(self.loops.get(l_f1).vertex, self.loops.get(l_f2).vertex);
 
         // ---- Splice the face cycles. ----
         let l_f1_prev = self.loops.get(l_f1).face_loop_links.prev;

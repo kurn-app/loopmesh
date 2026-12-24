@@ -6,13 +6,16 @@ impl LoopMesh {
     /// corners is created first, then the two faces sharing the edge are joined
     /// and their union is split along it.
     ///
-    /// `ccw` controls which pair of corners becomes the new diagonal: the new
-    /// edge joins the corner reached by stepping **forward** around *each* of the
-    /// two faces from the shared edge (`ccw=true`), or **backward** around each
-    /// (`ccw=false`). Both faces are stepped the same way, so the pair is a
-    /// property of the faces' winding and does not depend on which radial loop
-    /// the walk happened to yield first. On two triangles the two directions
-    /// coincide — a triangle pair has only one other diagonal.
+    /// `ccw` controls which pair of corners becomes the new diagonal. The face on
+    /// the edge's radial entry is stepped **forward** from the shared edge
+    /// (`ccw=true`) or **backward** (`ccw=false`), and the other face gives its
+    /// corner beside the edge's other end. On two faces that wind consistently
+    /// that is the same step around both, so the pair does not depend on which
+    /// face holds the entry. On two triangles the two directions coincide — a
+    /// triangle pair has only one other diagonal.
+    ///
+    /// Two faces that wind against each other across the edge rotate too, and
+    /// the two results wind against each other across the new edge.
     ///
     /// The new edge takes every attribute layer of the old one and every element
     /// flag except selection: it is always created unselected. Its key is never
@@ -20,9 +23,10 @@ impl LoopMesh {
     ///
     /// Returns the new edge, or `None` with the mesh unchanged if the rotation is
     /// refused: an edge without exactly two loops on two different faces, faces
-    /// that offer no two distinct corners to connect, an edge already joining
-    /// those corners, or a pair of faces that [`Self::faces_join_pair`] does not
-    /// join.
+    /// that continue from one end of the edge to the same corner or offer no two
+    /// distinct corners to connect, an edge already joining those corners, or a
+    /// pair of faces that [`Self::faces_join_pair`] would not join for a reason
+    /// other than their winding.
     pub fn edge_rotate(&mut self, edge: EdgeKey, ccw: bool) -> Option<EdgeKey> {
         // Precondition: exactly two loops on the radial cycle.
         let radial: Vec<LoopKey> = self.edge_radial_iter(edge).collect();
@@ -37,7 +41,7 @@ impl LoopMesh {
             return None;
         }
 
-        let (corner_a, corner_b) = self.rotate_corner_pair(edge, l_a, l_b, ccw)?;
+        let (corner_a, corner_b) = self.rotate_corner_pair(l_a, l_b, ccw)?;
 
         // Refuse if the diagonal already exists (would create a duplicate edge).
         if self.query_edge_exists(corner_a, corner_b).is_some() {
@@ -70,8 +74,10 @@ impl LoopMesh {
         let first_flags = self.faces.get(donor).eflags;
         let second_flags = self.faces.get(absorbed).eflags;
         // The join's refusals are the last ones left, so they are settled here,
-        // before the new edge exists.
-        let doomed_loops = self.euler_join_doomed_loops(donor, absorbed, edge)?;
+        // before the new edge exists and before either face is reversed.
+        let [donor_loop, absorbed_loop] =
+            self.euler_join_doomed_loops_any_winding(donor, absorbed, edge)?;
+        let opposite_wound = self.loop_vertex(donor_loop) == self.loop_vertex(absorbed_loop);
 
         // The new edge comes first, while `edge` is alive to be copied (§9, "The
         // new edge's data").
@@ -82,7 +88,17 @@ impl LoopMesh {
         copied_flags.remove(ElementFlags::SELECTED);
         self.edges.get_mut(new_edge).eflags = copied_flags;
 
-        let merged = self.faces_join_pair_at_loops(donor, absorbed, edge, doomed_loops);
+        // §9, "Opposite-wound inputs": the absorbed face is reversed so that the
+        // union winds as `J`. Its next loop then takes the place on `edge` (§8.6).
+        let absorbed_loop = if opposite_wound {
+            let arriving_loop = self.loop_next(absorbed_loop);
+            self.euler_loop_reverse(absorbed);
+            arriving_loop
+        } else {
+            absorbed_loop
+        };
+        let merged =
+            self.faces_join_pair_at_loops(donor, absorbed, edge, [donor_loop, absorbed_loop]);
         // Neighbouring corners of the union would already be joined by an edge,
         // which was refused above, and the reuse lookup can only find `new_edge`.
         let (new_face, split_edge) = self
@@ -91,47 +107,76 @@ impl LoopMesh {
         debug_assert_eq!(split_edge, new_edge);
         self.faces.get_mut(new_face).eflags = first_flags;
         self.faces.get_mut(merged).eflags = second_flags;
+
+        if opposite_wound {
+            // The kept half ends wound as the absorbed face was, so the copy of
+            // `J`'s normal it stores is negated.
+            self.euler_loop_reverse(merged);
+            let flipped_normal = -self.faces.get(merged).normal;
+            self.faces.get_mut(merged).normal = flipped_normal;
+            if ccw {
+                // The entry is the loop before the stored head, so stepping the
+                // head on by one moves the entry on to the edge's other loop.
+                if let Some(head) = self.edges.get(new_edge).radial_link {
+                    self.edges.get_mut(new_edge).radial_link = Some(self.loop_radial_next(head));
+                }
+            }
+        }
         Some(new_edge)
     }
 
     /// The corner each of the edge's two radial loops contributes to the new
-    /// diagonal. From a loop on the shared edge, stepping *forward* around its
-    /// face lands on the corner just past the edge (the loop two steps on);
-    /// stepping *backward* lands on the corner just before it (the previous
-    /// loop). Applied identically to both loops, so swapping the two loops only
-    /// swaps the returned pair — never the diagonal it names.
+    /// diagonal, the entry loop's first (§9, "Direction"), or `None` if the two
+    /// faces fail the shape test of §9's "Refusals".
+    ///
+    /// The entry face's corner is the one just past the edge for a *forward*
+    /// step (`ccw`) and the one just before it for a *backward* one. The other
+    /// face's is its corner beside the edge's other end: the same step when the
+    /// two faces wind consistently, the opposite one when they do not.
     fn rotate_corner_pair(
         &self,
-        edge: EdgeKey,
-        l_a: LoopKey,
-        l_b: LoopKey,
+        entry_loop: LoopKey,
+        other_loop: LoopKey,
         ccw: bool,
     ) -> Option<(VertexKey, VertexKey)> {
-        let [v1, v2] = self.edges.get(edge).vertices;
-        let corner_of = |l: LoopKey| -> Option<VertexKey> {
-            let links = self.loops.get(l).face_loop_links;
-            let corner_loop = if ccw {
-                self.loops.get(links.next).face_loop_links.next
-            } else {
-                links.prev
-            };
-            let corner = self.loops.get(corner_loop).vertex;
-            // A face with fewer than three corners has no off-edge corner to
-            // rotate onto.
-            (corner != v1 && corner != v2).then_some(corner)
+        // The corners just before and just past the edge on one face, or `None`
+        // for a face with fewer than three corners, which has none off the edge.
+        let corners_beside = |edge_loop: LoopKey| -> Option<(VertexKey, VertexKey)> {
+            let end_loop = self.loop_next(edge_loop);
+            let past_loop = self.loop_next(end_loop);
+            (past_loop != edge_loop).then(|| {
+                (
+                    self.loop_vertex(self.loop_prev(edge_loop)),
+                    self.loop_vertex(past_loop),
+                )
+            })
         };
-        let corner_a = corner_of(l_a)?;
-        let corner_b = corner_of(l_b)?;
-        if corner_a == corner_b {
+        // The entry loop runs from the edge's start to its end.
+        let (entry_at_start, entry_at_end) = corners_beside(entry_loop)?;
+        let (other_before, other_past) = corners_beside(other_loop)?;
+        let opposite_wound = self.loop_vertex(entry_loop) == self.loop_vertex(other_loop);
+        let (other_at_start, other_at_end) = if opposite_wound {
+            (other_before, other_past)
+        } else {
+            (other_past, other_before)
+        };
+
+        if entry_at_start == other_at_start || entry_at_end == other_at_end {
             return None;
         }
-        Some((corner_a, corner_b))
+        let (entry_corner, other_corner) = if ccw {
+            (entry_at_end, other_at_start)
+        } else {
+            (entry_at_start, other_at_end)
+        };
+        (entry_corner != other_corner).then_some((entry_corner, other_corner))
     }
 
     /// Compute the corner pair the rotation of `edge` (with direction `ccw`)
     /// would connect — the endpoints of the "other diagonal" of the union
-    /// quad. Returns `None` if the edge is not 2-manifold or the geometry does
-    /// not yield a well-defined diagonal. This is the read-only counterpart of
+    /// quad, the corner of the face on the radial entry first. Returns `None` if
+    /// the edge is not 2-manifold or its faces do not yield a well-defined
+    /// diagonal, whichever way they wind. This is the read-only counterpart of
     /// the corner selection inside [`Self::edge_rotate`], exposed so the
     /// rotate-edges operator can run its eligibility guards without committing
     /// the surgery.
@@ -149,7 +194,7 @@ impl LoopMesh {
         if self.loops.get(l_a).face == self.loops.get(l_b).face {
             return None;
         }
-        self.rotate_corner_pair(edge, l_a, l_b, ccw)
+        self.rotate_corner_pair(l_a, l_b, ccw)
     }
 }
 
@@ -213,8 +258,8 @@ mod tests {
 
     /// RADIAL_EDGE_STRUCTURE.md §9 / ROTATE_EDGES.md §1: the direction flag steps
     /// *forward* (ccw) or *backward* (cw) around **each** adjacent face from the shared
-    /// edge. Both faces are stepped the same way, so the corner pair is a property of
-    /// the faces' winding — not of which loop the radial walk yielded first. Building
+    /// edge. Two faces that wind consistently are stepped the same way, so the corner
+    /// pair does not depend on which loop the radial walk yielded first. Building
     /// the two quads in either order re-seats the shared edge's radial entry onto the
     /// other face's loop; the rotation must still land on the same diagonal.
     #[test]
@@ -475,15 +520,233 @@ mod tests {
         );
     }
 
-    /// Every refusal returns `None` with the edge count, the disk cycles and
-    /// the clean edge index as they were, whichever step refuses.
+    /// One output face of an opposite-wound rotation. `corner_sources` holds
+    /// each corner's layer value, `10 * face + vertex` over the input faces.
+    #[derive(Debug, PartialEq)]
+    struct RotatedHalf {
+        corners: Vec<usize>,
+        corner_sources: Vec<i32>,
+        flags: ElementFlags,
+        normal: Vec3,
+        material: i32,
+    }
+
+    /// §9's *Opposite-wound inputs* table: `t0 = [0, 1, 2]` then
+    /// `t1 = [0, 3, 2]` on `e = {0, 2}`, so both loops on `e` start at 2 and
+    /// `t1` holds the entry. Vertex 3 is lifted, so the two stored normals are
+    /// not parallel and neither half's is its own geometric one.
+    ///
+    /// Faces `X` and `Y` join `t0` on `{1, 2}`, a side of the kept half either
+    /// way. The join seats the union there as the entry, after `Y`, and the kept
+    /// half's reversal must hold that place in the cycle (§8.6): detaching and
+    /// re-appending its loop would read kept, `Y`, `X`.
     #[test]
-    fn refused_rotation_leaves_the_edges_untouched() {
+    fn opposite_wound_pair_follows_the_table_for_both_directions() {
+        let mut expected = Vec::new();
+        let observed = [false, true].map(|ccw| {
+            let mut mesh = LoopMesh::new();
+            let verts = [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.5),
+            ]
+            .map(|position| mesh.create_vertex(position));
+            let [t0, t1] = [[0, 1, 2], [0, 3, 2]].map(|corners| {
+                mesh.face_create_verts(&corners.map(|v| verts[v]), FaceCreateFlags::NONE)
+            });
+            let [face_x, face_y] = [1.0, 2.0].map(|height| {
+                let apex = mesh.create_vertex(Vec3::new(2.0, 0.5, height));
+                mesh.face_create_verts(&[verts[1], verts[2], apex], FaceCreateFlags::NONE)
+            });
+            let side = mesh.query_edge_exists(verts[1], verts[2]).unwrap();
+            assert_eq!(mesh.edge_face_keys(side), [face_y, t0, face_x]);
+            mesh.calc_face_normals();
+            mesh.set_face_smooth(t0, true);
+            mesh.set_face_hidden(t1, true);
+            mesh.set_face_material_index(t0, 3);
+            mesh.set_face_material_index(t1, 4);
+            let source = mesh
+                .register_loop_attribute(ElementAttributeDesc::numeric(
+                    AttributeKey::custom("source"),
+                    AttrType::I32,
+                ))
+                .unwrap();
+            let vertex_index = |vertex: VertexKey| verts.iter().position(|&v| v == vertex).unwrap();
+            for (face_index, face) in [t0, t1].into_iter().enumerate() {
+                for corner in mesh.face_loop_keys(face) {
+                    let value =
+                        10 * face_index as i32 + vertex_index(mesh.loop_vertex(corner)) as i32;
+                    mesh.loop_attribs_mut()
+                        .set_i32(source, corner.as_usize(), value);
+                }
+            }
+            let shared = mesh.query_edge_exists(verts[0], verts[2]).unwrap();
+            assert_eq!(mesh.loop_face(mesh.edge_radial_entry(shared).unwrap()), t1);
+            let [n0, n1] = [t0, t1].map(|face| mesh.face_normal(face));
+            assert!(n0.cross(n1).length() > 0.2, "the pair is folded");
+            let [flags_0, flags_1] = [t0, t1].map(|face| mesh.face_flags(face));
+
+            // The kept half, the new half, whether the kept one holds the new
+            // diagonal's radial entry, and the radial walk of `{1, 2}`.
+            expected.push(Some(if ccw {
+                (
+                    RotatedHalf {
+                        corners: vec![1, 3, 2],
+                        corner_sources: vec![1, 13, 12],
+                        flags: flags_1,
+                        normal: -n0,
+                        material: 3,
+                    },
+                    RotatedHalf {
+                        corners: vec![0, 1, 3],
+                        corner_sources: vec![0, 1, 13],
+                        flags: flags_0,
+                        normal: n0,
+                        material: 3,
+                    },
+                    true,
+                    vec!["kept", "X", "Y"],
+                )
+            } else {
+                (
+                    RotatedHalf {
+                        corners: vec![3, 1, 2],
+                        corner_sources: vec![13, 1, 2],
+                        flags: flags_0,
+                        normal: -n1,
+                        material: 4,
+                    },
+                    RotatedHalf {
+                        corners: vec![0, 3, 1],
+                        corner_sources: vec![10, 13, 1],
+                        flags: flags_1,
+                        normal: n1,
+                        material: 4,
+                    },
+                    false,
+                    vec!["kept", "X", "Y"],
+                )
+            }));
+
+            let rotated = mesh.edge_rotate(shared, ccw);
+            mesh.validate_topology();
+            rotated.map(|new_edge| {
+                let kept = if ccw { t0 } else { t1 };
+                let faces = mesh.edge_face_keys(new_edge);
+                assert_eq!(faces.len(), 2);
+                let new_half = faces.into_iter().find(|&face| face != kept).unwrap();
+                let describe = |face: FaceKey| {
+                    let loops = mesh.face_loop_keys(face);
+                    RotatedHalf {
+                        corners: loops
+                            .iter()
+                            .map(|&corner| vertex_index(mesh.loop_vertex(corner)))
+                            .collect(),
+                        corner_sources: loops
+                            .iter()
+                            .map(|&corner| {
+                                mesh.loop_attribs()
+                                    .get_i32(source, corner.as_usize())
+                                    .unwrap()
+                            })
+                            .collect(),
+                        flags: mesh.face_flags(face),
+                        normal: mesh.face_normal(face),
+                        material: mesh.face_material_index(face),
+                    }
+                };
+                let entry_face = mesh.loop_face(mesh.edge_radial_entry(new_edge).unwrap());
+                let side_walk: Vec<&str> = mesh
+                    .edge_face_keys(side)
+                    .iter()
+                    .map(|&face| match face {
+                        _ if face == kept => "kept",
+                        _ if face == face_x => "X",
+                        _ if face == face_y => "Y",
+                        _ => "other",
+                    })
+                    .collect();
+                (
+                    describe(kept),
+                    describe(new_half),
+                    entry_face == kept,
+                    side_walk,
+                )
+            })
+        });
+        assert_eq!(
+            observed.as_slice(),
+            expected,
+            "(kept half, new half, kept half holds the entry, walk of 1-2), ccw false then true"
+        );
+    }
+
+    /// §9, *Direction*: the new diagonal's ends sit beside different ends of
+    /// the edge however the faces wind. Quads `[0, 1, 2, 3]` and
+    /// `[1, 2, 5, 4]` both run 1 → 2, and the second holds the entry. The
+    /// preview names the entry face's corner first; the edge is stored from
+    /// `J`'s corner, the entry face's only for a backward step.
+    #[test]
+    fn opposite_wound_quads_connect_corners_beside_different_ends() {
+        let observed = [false, true].map(|ccw| {
+            let mut mesh = LoopMesh::new();
+            let verts = [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(2.0, 1.0, 0.0),
+            ]
+            .map(|position| mesh.create_vertex(position));
+            for corners in [[0, 1, 2, 3], [1, 2, 5, 4]] {
+                mesh.face_create_verts(&corners.map(|v| verts[v]), FaceCreateFlags::NONE);
+            }
+            let shared = mesh.query_edge_exists(verts[1], verts[2]).unwrap();
+            let vertex_index = |vertex: VertexKey| verts.iter().position(|&v| v == vertex).unwrap();
+            let preview = mesh
+                .edge_rotate_diagonal(shared, ccw)
+                .map(|(entry, other)| [entry, other].map(vertex_index));
+            let rotated = mesh.edge_rotate(shared, ccw);
+            mesh.validate_topology();
+            let stored = rotated.map(|new_edge| mesh.edge_vertices(new_edge).map(vertex_index));
+            (preview, stored)
+        });
+        assert_eq!(
+            observed,
+            [(Some([4, 3]), Some([4, 3])), (Some([5, 0]), Some([0, 5])),],
+            "(preview, stored endpoints), ccw false then true"
+        );
+    }
+
+    /// Every refusal returns `None` with the edge count, the disk cycles, the
+    /// faces' windings and the clean edge and loop indices as they were,
+    /// whichever step refuses.
+    #[test]
+    fn refused_rotation_leaves_the_mesh_untouched() {
         // Each row: the faces, and an extra wire edge if there is one. The
         // edge to rotate is always 0–1.
-        let rows: [(&str, &[&[usize]], Option<[usize; 2]>); 5] = [
+        let rows: [(&str, &[&[usize]], Option<[usize; 2]>); 7] = [
             ("boundary edge", &[&[0, 1, 2]], None),
-            ("opposite-wound pair", &[&[0, 1, 2], &[0, 1, 3]], None),
+            (
+                "opposite-wound pair, diagonal already joined",
+                &[&[0, 1, 2], &[0, 1, 3]],
+                Some([2, 3]),
+            ),
+            // Both faces of the next two rows continue from 0 to 3, so they
+            // share that edge too. Each has a direction whose corners no edge
+            // joins.
+            (
+                "faces on the same next corner",
+                &[&[0, 1, 2, 3], &[1, 0, 3, 4, 5]],
+                None,
+            ),
+            (
+                "opposite-wound faces on the same next corner",
+                &[&[0, 1, 2, 3], &[0, 1, 5, 4, 3]],
+                None,
+            ),
             (
                 "diagonal already joined",
                 &[&[0, 1, 2], &[1, 0, 3]],
@@ -511,29 +774,37 @@ mod tests {
                         mesh.create_vertex(Vec3::new(angle.cos(), angle.sin(), 0.0))
                     })
                     .collect();
-                for corners in faces {
-                    let corners: Vec<VertexKey> =
-                        corners.iter().map(|&corner| verts[corner]).collect();
-                    mesh.face_create_verts(&corners, FaceCreateFlags::NONE);
-                }
+                let face_keys: Vec<FaceKey> = faces
+                    .iter()
+                    .map(|corners| {
+                        let corners: Vec<VertexKey> =
+                            corners.iter().map(|&corner| verts[corner]).collect();
+                        mesh.face_create_verts(&corners, FaceCreateFlags::NONE)
+                    })
+                    .collect();
                 if let Some([start, end]) = wire {
                     mesh.create_edge([verts[start], verts[end]], EdgeCreateFlags::NONE);
                 }
                 let shared = mesh.query_edge_exists(verts[0], verts[1]).unwrap();
                 mesh.all_indices_ensure();
-                let edges_and_disks = |mesh: &LoopMesh| {
+                let topology = |mesh: &LoopMesh| {
                     let disks: Vec<Vec<EdgeKey>> = verts
                         .iter()
                         .map(|&vertex| mesh.iter_disk_edges(vertex).collect())
                         .collect();
-                    (mesh.edge_count(), disks)
+                    let windings: Vec<Vec<VertexKey>> = face_keys
+                        .iter()
+                        .map(|&face| mesh.face_vert_keys(face).to_vec())
+                        .collect();
+                    (mesh.edge_count(), disks, windings)
                 };
-                let before = edges_and_disks(&mesh);
+                let before = topology(&mesh);
 
                 assert_eq!(mesh.edge_rotate(shared, ccw), None, "{name}, ccw={ccw}");
-                assert_eq!(edges_and_disks(&mesh), before, "{name}, ccw={ccw}");
-                assert!(!mesh.is_edges_index_dirty(), "{name}, ccw={ccw}");
                 assert_eq!(mesh.face_count(), faces.len(), "{name}, ccw={ccw}");
+                assert_eq!(topology(&mesh), before, "{name}, ccw={ccw}");
+                assert!(!mesh.is_edges_index_dirty(), "{name}, ccw={ccw}");
+                assert!(!mesh.is_loops_index_dirty(), "{name}, ccw={ccw}");
                 mesh.validate_topology();
             }
         }

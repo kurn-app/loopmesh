@@ -66,9 +66,8 @@ impl LoopMesh {
         Some(self.faces_join_pair_at_loops(donor, absorbed, edge, doomed_loops))
     }
 
-    /// [`Self::faces_join_pair`] once its refusals are settled: `doomed_loops`
-    /// comes from [`Self::euler_join_doomed_loops`] on the same arguments, with
-    /// no change to either face or to `edge` since.
+    /// [`Self::faces_join_pair`] once its refusals are settled. `doomed_loops`
+    /// is as for [`Self::euler_join_at_loops`].
     pub(crate) fn faces_join_pair_at_loops(
         &mut self,
         donor: FaceKey,
