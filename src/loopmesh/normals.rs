@@ -3,15 +3,26 @@ use super::*;
 impl LoopMesh {
     /// Normalise to unit length, or return the all-zero vector when the
     /// input is (near-)zero or contains a NaN. The test is on the squared
-    /// length against a threshold far below float epsilon, so any face with
-    /// measurable area normalises normally; only a genuinely degenerate
-    /// (zero-area) face takes the zero branch.
+    /// length against a threshold far below float epsilon, so only a genuinely
+    /// degenerate (zero-area) face takes the zero branch. A face so large that its
+    /// squared length overflows also gets the zero vector, from the division: see
+    /// [`Self::normalize_or_zero_with_length`].
     pub(crate) fn normalize_or_zero(v: Vec3) -> Vec3 {
+        LoopMesh::normalize_or_zero_with_length(v).0
+    }
+
+    /// [`Self::normalize_or_zero`] with the length it divided by, which is `0` when
+    /// it took the zero branch. A vector whose squared length overflows also
+    /// normalises to zero, but its length is infinite: only the length tells the
+    /// two apart.
+    #[inline]
+    pub(crate) fn normalize_or_zero_with_length(v: Vec3) -> (Vec3, f32) {
         let len_sq = v.dot(v);
         if len_sq > 1.0e-35 {
-            v / len_sq.sqrt()
+            let length = len_sq.sqrt();
+            (v / length, length)
         } else {
-            Vec3::ZERO
+            (Vec3::ZERO, 0.0)
         }
     }
 

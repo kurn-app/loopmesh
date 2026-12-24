@@ -44,14 +44,22 @@ const NEVER_ROTATE: f32 = f32::MAX;
 /// prefers the diagonal that folds the pair *flatter*; the cost is therefore
 /// `angle_after − angle_before`, negative when the candidate is the flatter
 /// choice. Computed on the true 3D triangle normals — there is no axis-dominant
-/// 2D projection here (unlike the AREA kernel). A zero-area candidate triangle
-/// scores [`NEVER_ROTATE`], so a rotation *into* a sliver is never enqueued (§3
-/// gate 5). A zero-area current triangle is scored like any other, by the angle
-/// [`dihedral_between`] reads for a zero normal.
+/// 2D projection here (unlike the AREA kernel).
+///
+/// A candidate triangle whose raw normal is NaN or too short to normalise scores
+/// [`NEVER_ROTATE`], so a rotation *into* a sliver is never enqueued (§3 gate 5).
+/// One too large to normalise is not rejected, although its normal is zero as
+/// well. It is scored by the angle [`dihedral_between`] reads for a zero normal,
+/// as is a current triangle of either kind.
+///
+/// A raw normal with an infinite component normalises to NaN and makes the cost
+/// NaN. That is not below zero, so the descent leaves the edge alone.
 fn beautify_quad_cost_angle(v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> f32 {
-    let candidate_normal_a = LoopMesh::calc_tri_normal([v1, v2, v3]);
-    let candidate_normal_b = LoopMesh::calc_tri_normal([v1, v3, v0]);
-    if candidate_normal_a == Vec3::ZERO || candidate_normal_b == Vec3::ZERO {
+    let normal_and_length =
+        |corners| LoopMesh::normalize_or_zero_with_length(LoopMesh::calc_tri_cross(corners));
+    let (candidate_normal_a, length_a) = normal_and_length([v1, v2, v3]);
+    let (candidate_normal_b, length_b) = normal_and_length([v1, v3, v0]);
+    if length_a == 0.0 || length_b == 0.0 {
         return NEVER_ROTATE;
     }
     let angle_after = dihedral_between(candidate_normal_a, candidate_normal_b);
@@ -64,7 +72,7 @@ fn beautify_quad_cost_angle(v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> f32 {
 }
 
 /// The dihedral angle (radians, in `[0, π]`) between two triangle normals, each
-/// of unit length or zero (§4.1).
+/// of unit length or zero (§4.1), or NaN if either normal is.
 ///
 /// Measured from the chord between them rather than the arccosine of their dot
 /// product, which cannot resolve a shallow fold and reads one where two equal
@@ -1050,6 +1058,83 @@ mod tests {
         let [p0, p1, p2, p3] = corners;
         assert_ne!(LoopMesh::calc_tri_cross([p1, p2, p3]), Vec3::ZERO);
         assert_eq!(beautify_quad_cost_angle(p0, p1, p2, p3), NEVER_ROTATE);
+    }
+
+    const ANGLE: BeautifyFillOptions = BeautifyFillOptions {
+        use_restrict_tag: false,
+        method: BeautifyMethod::Angle,
+    };
+
+    /// Build the quad `corners` as two triangles split on `{0,2}`.
+    fn split_quad(mesh: &mut LoopMesh, corners: [Vec3; 4]) -> ([FaceKey; 2], EdgeKey) {
+        let [v0, v1, v2, v3] = corners.map(|position| mesh.create_vertex(position));
+        let faces = [tri(mesh, [v0, v1, v2]), tri(mesh, [v0, v2, v3])];
+        (faces, edge_between(mesh, v0, v2))
+    }
+
+    /// Two triangles folded by about 58°, 30° across the other diagonal. The raw
+    /// normals of the current pair are `√14` and `2` long, those of the candidate
+    /// pair `√6` and `√8`.
+    const FOLDED_PAIR: [Vec3; 4] = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 1.0),
+        Vec3::new(4.0, 1.0, 0.0),
+        Vec3::new(2.0, 1.0, 0.0),
+    ];
+
+    /// §4.1 — a candidate whose normal overflows is scored with a zero normal, not
+    /// rejected. At 2.8e9 only the triangle of length `2` still normalises, so the
+    /// current fold reads 60° and the candidate fold 0. At 4e9 none does, and
+    /// both folds read 0.
+    #[test]
+    fn angle_metric_rotates_into_an_overflowed_triangle() {
+        let outcomes = [1.0, 2.8e9, 4.0e9].map(|scale| {
+            let corners = FOLDED_PAIR.map(|corner| corner * scale);
+            let [p0, p1, p2, p3] = corners;
+            let cost = beautify_quad_cost_angle(p0, p1, p2, p3);
+
+            let mut mesh = LoopMesh::new();
+            let (faces, diagonal) = split_quad(&mut mesh, corners);
+            let rotations = mesh.beautify_fill(&faces, &[diagonal], ANGLE).len();
+            (scale, cost.to_degrees().round(), rotations)
+        });
+        assert_eq!(
+            outcomes,
+            [(1.0, -28.0, 1), (2.8e9, -60.0, 1), (4.0e9, 0.0, 0)]
+        );
+    }
+
+    /// §4.1 — a NaN normal normalises to length 0, so its candidate is rejected.
+    /// Only the first of the two candidates is NaN here.
+    #[test]
+    fn angle_cost_rejects_a_nan_candidate() {
+        let [p0, p1, p2, p3] = [(1.0, 3.0), (0.0, 0.0), (1.0, 1.0), (2.0, 3.0)]
+            .map(|(y, z)| Vec3::new(0.0, y, z) * 1.0e20);
+        assert!(LoopMesh::calc_tri_cross([p1, p2, p3]).is_nan());
+        assert!(!LoopMesh::calc_tri_cross([p1, p3, p0]).is_nan());
+        assert_eq!(beautify_quad_cost_angle(p0, p1, p2, p3), NEVER_ROTATE);
+    }
+
+    /// §5.1 — a normal with an infinite component normalises to NaN, and so does
+    /// the cost. Such an edge never enters the worklist, and the edges scored after
+    /// it still rotate.
+    #[test]
+    fn nan_cost_stays_out_of_the_worklist() {
+        let square = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0) * 1.0e20);
+        let [p0, p1, p2, p3] = square;
+        assert!(beautify_quad_cost_angle(p0, p1, p2, p3).is_nan());
+
+        let mut mesh = LoopMesh::new();
+        let (square_faces, square_diagonal) = split_quad(&mut mesh, square);
+        let (pair_faces, pair_diagonal) = split_quad(&mut mesh, FOLDED_PAIR);
+        let faces = [square_faces, pair_faces].concat();
+        let out = mesh.beautify_fill(&faces, &[square_diagonal, pair_diagonal], ANGLE);
+
+        assert_eq!(out.len(), 1);
+        let rotated = *out.edges().next().unwrap();
+        let ends = mesh.edge_vertices(rotated).map(|v| mesh.vertex_position(v));
+        assert!(ends.contains(&FOLDED_PAIR[1]) && ends.contains(&FOLDED_PAIR[3]));
     }
 
     /// §5.2 — a diagonal may return once to the state it started in, because no

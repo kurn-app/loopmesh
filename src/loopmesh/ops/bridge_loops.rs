@@ -586,11 +586,10 @@ impl LoopMesh {
         } else {
             bridge_newell_normal(&positions)
         };
-        let mut normal = Self::normalize_or_zero(sum);
+        let (mut normal, length) = Self::normalize_or_zero_with_length(sum);
         // Tests the length and not `normal`: a sum too long to square also
         // normalises to zero, and that zero must stand.
-        let length = sum.length();
-        if length < 1.0e-10 || length.is_nan() {
+        if length < 1.0e-10 {
             normal.z = 1.0;
         }
         normal
