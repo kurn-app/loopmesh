@@ -23,7 +23,7 @@ pub enum QuadMethod {
     LongEdge,
     /// Pick whichever diagonal does not produce a flipped triangle; if
     /// both diagonals are valid, pick the one that scores better under
-    /// the §8.2 area-over-perimeter rule (§6.3).
+    /// the §8.2 area-over-perimeter rule; if both flip, cut 0–2 (§6.3).
     Beauty,
 }
 
@@ -120,12 +120,12 @@ impl LoopMesh {
                     let p2 = self.vertex_position(verts[2]);
                     let p3 = self.vertex_position(verts[3]);
                     let flip = triangulate::is_quad_flip(p0, p1, p2, p3);
-                    if (flip & 1) != 0 {
-                        // 0-2 flips → must use 1-3.
-                        true
-                    } else if (flip & 2) != 0 {
-                        // 1-3 flips → must use 0-2.
+                    if (flip & 2) != 0 {
+                        // 1-3 flips → use 0-2, even when 0-2 flips as well.
                         false
+                    } else if (flip & 1) != 0 {
+                        // Only 0-2 flips → must use 1-3.
+                        true
                     } else {
                         // Neither flips: §6.3 tie-break keeps 0-2 only on
                         // strictly positive cost, so ties (cost == 0) and
@@ -555,5 +555,51 @@ mod tests {
             }
         }
         mesh.validate_topology();
+    }
+
+    /// Split the quad `corners`, taken from corner `start` on, with BEAUTY, and
+    /// return whether each diagonal (0–2, 1–3 of the face as started) exists.
+    fn beauty_split_diagonals(corners: [Vec3; 4], start: usize) -> (bool, bool) {
+        let mut mesh = LoopMesh::new();
+        let rotated: Vec<Vec3> = (0..4).map(|step| corners[(start + step) % 4]).collect();
+        let face = create_face_from_verts(&mut mesh, &rotated);
+        let verts = mesh.face_vert_keys(face);
+        mesh.face_triangulate(face, QuadMethod::Beauty, NgonMethod::EarClip);
+        assert_eq!(mesh.face_count(), 2);
+        (
+            mesh.query_edge_exists(verts[0], verts[2]).is_some(),
+            mesh.query_edge_exists(verts[1], verts[3]).is_some(),
+        )
+    }
+
+    /// §6.3 — a bent quad whose two diagonals both flip splits on 0–2, counted
+    /// from the face's own first corner.
+    #[test]
+    fn quad_beauty_both_diagonals_flip_splits_on_first_diagonal() {
+        let corners = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 1.0),
+        ];
+        let splits = [0, 1, 2, 3].map(|start| beauty_split_diagonals(corners, start));
+        assert_eq!(splits, [(true, false); 4]);
+    }
+
+    /// §6.3 — when only one diagonal flips, the other one is taken: the concave
+    /// corner of a flat dart is always an end of the split.
+    #[test]
+    fn quad_beauty_single_flip_takes_the_other_diagonal() {
+        let dart = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, -1.0, 0.0),
+            Vec3::new(0.0, 3.0, 0.0),
+            Vec3::new(-2.0, -1.0, 0.0),
+        ];
+        let splits = [0, 1, 2, 3].map(|start| beauty_split_diagonals(dart, start));
+        assert_eq!(
+            splits,
+            [(true, false), (false, true), (true, false), (false, true)]
+        );
     }
 }

@@ -75,7 +75,7 @@ fn ortho_basis_perp(n: Vec3) -> (Vec3, Vec3) {
 /// - Bit 1 set when the same holds for diagonal `v1-v3`.
 ///
 /// BEAUTY picks whichever diagonal does *not* flip; if both are valid
-/// it falls through to a cost-based tie-break.
+/// it falls through to a cost-based tie-break; if both flip, 0–2.
 pub fn is_quad_flip(v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> u32 {
     // The two triangles formed by a diagonal have same-side normals iff
     // the cross products of their two "free" pairs of consecutive edges
