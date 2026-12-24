@@ -59,7 +59,8 @@ pub struct BridgeLoopsResult {
 }
 
 /// A discovered edge loop: its ordered vertex sequence, whether it is a closed
-/// ring, and the mean of its vertex positions (§3).
+/// ring, and its length-weighted centre (§3.3). The centre is computed once, at
+/// discovery; the alignment flips and rotates `verts` in place (§4.3).
 struct EdgeLoop {
     verts: Vec<VertexKey>,
     closed: bool,
@@ -84,9 +85,11 @@ impl LoopMesh {
     /// - **§3.1 validation** — fewer than two loops, an odd loop count under
     ///   `use_pairs`, or unequal loop lengths under `use_merge` each cancel the
     ///   operator (no-op, `ok = false`).
-    /// - **§4 grouping** — with more than two loops the loops are ordered by
-    ///   centre proximity, then paired either as a chain (`(0,1),(1,2),…`, plus
-    ///   the closing `(n−1,0)` band under `use_cyclic`) or as disjoint pairs
+    /// - **§4 grouping** — with more than two loops the list is reordered from
+    ///   the loop farthest from the mean centre, appending the nearest loop each
+    ///   time; `use_pairs` also weighs how the loops face each other (§4.3). The
+    ///   loops are then paired either as a chain (`(0,1),(1,2),…`, plus the
+    ///   closing `(n−1,0)` band under `use_cyclic`) or as disjoint pairs
     ///   (`(0,1),(2,3),…`) under `use_pairs`.
     /// - **§5 alignment** — for each pair B is matched to A (the longer loop):
     ///   open loops have their direction reconciled (§5.1) and their winding
@@ -94,7 +97,8 @@ impl LoopMesh {
     ///   votes the band's facing against bordering faces (§5.3); the shorter
     ///   loop is padded to the longer's length with repeated verts (§5.5);
     ///   closed loops are then rotated to the lowest-distance offset (§5.4)
-    ///   plus `twist_offset` (§5.6).
+    ///   plus `twist_offset` (§5.6). A loop keeps its flips and rotations for its
+    ///   next pair, except the rotations of a padded copy (§4.3).
     /// - **§6 band build** — the aligned sequences are walked in lockstep,
     ///   emitting a quad per step (a triangle where a padded vert repeats),
     ///   reusing an already-existing face and skipping degenerate steps. A band
@@ -147,35 +151,41 @@ impl LoopMesh {
             }
         }
 
-        // §4 — order loops by centre proximity when there are more than two,
-        // then form the pair list per the grouping mode.
+        // §4.3 — two loops stay in discovery order.
         if loops.len() > 2 {
-            self.bridge_order_loops(&mut loops);
+            self.bridge_order_loops(&mut loops, params.use_pairs);
         }
         let pair_indices = bridge_pairings(loops.len(), params.use_pairs, use_cyclic);
 
         let mut faces_out: Vec<FaceKey> = Vec::new();
         let mut marked_edges: HashSet<EdgeKey> = HashSet::new();
 
-        for (ia, ib) in pair_indices {
-            // Split the borrow: align needs &self for geometry, so pull the
-            // two loops out, work on owned copies, and write nothing back to
-            // the discovery list (each loop may pair more than once and must
-            // stay in its original orientation for the next pair — §5.5).
-            let mut loop_a = clone_loop(&loops[ia]);
-            let mut loop_b = clone_loop(&loops[ib]);
+        for (first, second) in pair_indices {
+            // §5 — A is the longer loop. Only the roles swap: the list order
+            // holds for the pairs to come.
+            let (index_a, index_b) = if loops[first].len() < loops[second].len() {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let [loop_a, loop_b] = loops
+                .get_disjoint_mut([index_a, index_b])
+                .expect("a pair names two different loops");
 
-            let padded =
-                self.bridge_align_pair(&mut loop_a, &mut loop_b, params, !params.use_merge);
+            // §4.3 — the alignment works on the listed loops, so its flips and
+            // rotations carry over to their next pair. A padded B is a copy.
+            let padded_b = self.bridge_align_pair(loop_a, loop_b, params, !params.use_merge);
+            let padded = padded_b.is_some();
+            let (loop_a, loop_b) = (&*loop_a, padded_b.as_ref().unwrap_or(loop_b));
 
             if params.use_merge {
-                self.bridge_merge_pair(&loop_a, &loop_b, params.merge_factor);
+                self.bridge_merge_pair(loop_a, loop_b, params.merge_factor);
             } else {
-                let mut band_faces = self.bridge_build_band(&loop_a, &loop_b);
+                let mut band_faces = self.bridge_build_band(loop_a, loop_b);
                 if padded {
-                    self.bridge_refine_band(&loop_a, &loop_b, &mut band_faces);
+                    self.bridge_refine_band(loop_a, loop_b, &mut band_faces);
                 }
-                self.bridge_mark_band_edges(&loop_a, &loop_b, &band_faces, &mut marked_edges);
+                self.bridge_mark_band_edges(loop_a, loop_b, &band_faces, &mut marked_edges);
                 faces_out.extend(band_faces);
             }
         }
@@ -292,70 +302,94 @@ impl LoopMesh {
         out
     }
 
+    /// §3.3 — the mean of the verts, each weighted by the lengths of its two
+    /// segments on the cyclic list (an open loop's closing segment included), or
+    /// the origin when no segment has a length.
     fn bridge_centre(&self, verts: &[VertexKey]) -> Vec3 {
-        if verts.is_empty() {
+        let (Some(&head), Some(&tail)) = (verts.first(), verts.last()) else {
             return Vec3::ZERO;
+        };
+        let mut position = self.vertex_position(head);
+        let mut length_before = position.distance(self.vertex_position(tail));
+        let mut weighted_sum = Vec3::ZERO;
+        let mut total_weight = 0.0_f32;
+        for index in 0..verts.len() {
+            let next_position = self.vertex_position(verts[(index + 1) % verts.len()]);
+            let length_after = position.distance(next_position);
+            let weight = length_before + length_after;
+            weighted_sum += position * weight;
+            total_weight += weight;
+            position = next_position;
+            length_before = length_after;
         }
-        let sum: Vec3 = verts
-            .iter()
-            .fold(Vec3::ZERO, |acc, &v| acc + self.vertex_position(v));
-        sum / verts.len() as f32
+        if total_weight == 0.0 {
+            Vec3::ZERO
+        } else {
+            weighted_sum / total_weight
+        }
     }
 
-    /// §4 — order the loops so that consecutive entries are spatially adjacent,
-    /// using a nearest-centre greedy walk. This gives the operator its
-    /// order-independence: the result depends on the loop set's geometry, not
-    /// the input order of the edges.
-    fn bridge_order_loops(&self, loops: &mut Vec<EdgeLoop>) {
-        let count = loops.len();
-        let mut order: Vec<usize> = Vec::with_capacity(count);
-        let mut used = vec![false; count];
-        order.push(0);
-        used[0] = true;
-        for _ in 1..count {
-            let last = *order.last().unwrap();
-            let from = loops[last].centre;
-            let mut best = None;
-            let mut best_dist = f32::INFINITY;
-            for candidate in 0..count {
-                if used[candidate] {
-                    continue;
-                }
-                let dist = (loops[candidate].centre - from).length_squared();
-                if dist < best_dist {
-                    best_dist = dist;
-                    best = Some(candidate);
-                }
-            }
-            let next = best.unwrap();
-            used[next] = true;
-            order.push(next);
-        }
+    /// §4.3 — rebuild the list greedily: first the loop whose centre is farthest
+    /// from the mean of the centres, then each time the remaining loop that
+    /// scores lowest against the one appended last. Ties go to the loop
+    /// discovered earlier.
+    fn bridge_order_loops(&self, loops: &mut Vec<EdgeLoop>, use_pairs: bool) {
+        let centre_sum: Vec3 = loops.iter().map(|edge_loop| edge_loop.centre).sum();
+        let mean_centre = centre_sum / loops.len() as f32;
+        let first = earliest_lowest(
+            loops
+                .iter()
+                .map(|edge_loop| -edge_loop.centre.distance_squared(mean_centre)),
+        );
 
-        let mut reordered: Vec<EdgeLoop> = Vec::with_capacity(count);
-        // `order` is a permutation; drain the originals into their new slots.
-        let mut taken: Vec<Option<EdgeLoop>> = loops.drain(..).map(Some).collect();
-        for index in order {
-            reordered.push(taken[index].take().unwrap());
+        // Only the pair score reads the normals. They follow the closed-path rule
+        // whatever the loop, over the discovery order: no pair has flipped one yet.
+        let mut remaining: Vec<(EdgeLoop, Vec3)> = loops
+            .drain(..)
+            .map(|edge_loop| {
+                let normal = if use_pairs {
+                    self.bridge_loop_normal(&edge_loop, false, Vec3::ZERO)
+                } else {
+                    Vec3::ZERO
+                };
+                (edge_loop, normal)
+            })
+            .collect();
+
+        // `remove` keeps the rest in discovery order, which the tie rule needs.
+        let (mut last, mut last_normal) = remaining.remove(first);
+        while !remaining.is_empty() {
+            let next = earliest_lowest(remaining.iter().map(|(candidate, normal)| {
+                let between = candidate.centre - last.centre;
+                if use_pairs {
+                    bridge_pair_score(between, last_normal, *normal)
+                } else {
+                    between.length_squared()
+                }
+            }));
+            let (next_loop, next_normal) = remaining.remove(next);
+            loops.push(std::mem::replace(&mut last, next_loop));
+            last_normal = next_normal;
         }
-        *loops = reordered;
+        loops.push(last);
     }
 
     /// §5 — match loop B to loop A so step `i` of A corresponds to step `i` of
-    /// B. `loop_a` is forced to be the longer side up front so the §5.5 padding
-    /// always pads B. `build_mode` enables the build-only winding vote (§5.3).
-    /// Returns whether B was padded, that is, whether the lengths differed.
+    /// B. The caller passes the longer loop as A. `build_mode` enables the
+    /// build-only facing steps (§5.3).
+    ///
+    /// Flips act on both loops in place. The rotation and the twist act on
+    /// `loop_b` in place when the lengths agree. Otherwise B is padded (§5.5):
+    /// they act on the padded copy, which is returned and takes B's part in the
+    /// band.
     fn bridge_align_pair(
         &self,
         loop_a: &mut EdgeLoop,
         loop_b: &mut EdgeLoop,
         params: BridgeLoopsParams,
         build_mode: bool,
-    ) -> bool {
-        // §5 — A is the longer loop.
-        if loop_b.len() > loop_a.len() {
-            std::mem::swap(loop_a, loop_b);
-        }
+    ) -> Option<EdgeLoop> {
+        debug_assert!(loop_a.len() >= loop_b.len(), "A is the longer loop");
 
         let between = loop_a.centre - loop_b.centre;
 
@@ -367,21 +401,19 @@ impl LoopMesh {
 
         self.bridge_reconcile_winding(loop_a, loop_b, between, !closed, build_mode);
 
-        // §5.5 — pad B up to A's length with repeated verts. The rotation and
-        // the twist below act on the padded list.
-        let padded = loop_a.len() > loop_b.len();
-        if padded {
-            bridge_pad_loop(loop_b, loop_a.len());
-        }
+        // §5.5 — pad B up to A's length with repeated verts.
+        let mut padded_b =
+            (loop_a.len() > loop_b.len()).then(|| bridge_pad_loop(loop_b, loop_a.len()));
 
         if closed {
+            let walked_b = padded_b.as_mut().unwrap_or(loop_b);
             // §5.4 — rotate B to the lowest-distance offset against A.
-            self.bridge_rotate_lowest_distance(loop_a, loop_b);
+            self.bridge_rotate_lowest_distance(loop_a, walked_b);
             // §5.6 — apply the deliberate twist after the lowest-distance pick.
-            bridge_apply_twist(loop_b, params.twist_offset);
+            bridge_apply_twist(walked_b, params.twist_offset);
         }
 
-        padded
+        padded_b
     }
 
     /// §5.1 — for open loops, flip B if the two chains were discovered running
@@ -396,19 +428,18 @@ impl LoopMesh {
         let dir_a = self.bridge_end_to_end(loop_a);
         let dir_b = self.bridge_end_to_end(loop_b);
 
-        let axis = between.normalize_or_zero();
-        let proj_a = dir_a - axis * dir_a.dot(axis);
-        let proj_b = dir_b - axis * dir_b.dot(axis);
+        // The part of each direction across the axis, negated and scaled alike. In
+        // this form a loop exactly along a slanted axis gives an exact zero.
+        let across_a = dir_a.cross(between).cross(between);
+        let across_b = dir_b.cross(between).cross(between);
 
-        // Degenerate fallback (§5.1): a loop whose end-to-end direction is
-        // parallel to the between-loops axis projects to nothing, so compare
-        // the unprojected directions instead.
-        let (cmp_a, cmp_b) =
-            if proj_a.length_squared() < 1.0e-12 || proj_b.length_squared() < 1.0e-12 {
-                (dir_a, dir_b)
-            } else {
-                (proj_a, proj_b)
-            };
+        // A direction with nothing across the axis leaves only the unprojected
+        // ones to compare. The test has no tolerance.
+        let (cmp_a, cmp_b) = if across_a == Vec3::ZERO || across_b == Vec3::ZERO {
+            (dir_a, dir_b)
+        } else {
+            (across_a, across_b)
+        };
 
         if cmp_a.dot(cmp_b) < 0.0 {
             loop_b.verts.reverse();
@@ -434,7 +465,7 @@ impl LoopMesh {
     ) {
         const FACING_EPS: f32 = 1.0e-5;
 
-        let axis = between.normalize_or_zero();
+        let axis = Self::normalize_or_zero(between);
         let mut normal_a = self.bridge_loop_normal(loop_a, open_path, axis);
         let mut normal_b = self.bridge_loop_normal(loop_b, open_path, axis);
 
@@ -501,11 +532,14 @@ impl LoopMesh {
         }
     }
 
-    /// §5.2 — the loop's unit normal. On the closed path it is the Newell
-    /// normal of the ring in its current order; on the open path it is built
-    /// from the between-loops axis, summing the axis with each segment's
-    /// component removed (tail-to-head segment included), so it is
-    /// independent of the walk direction.
+    /// §5.2 — the loop's normal. On the closed path it is the Newell normal of
+    /// the ring in its current order; on the open path it is built from the
+    /// between-loops axis, summing the axis with each segment's component
+    /// removed (tail-to-head segment included), so it is independent of the walk
+    /// direction.
+    ///
+    /// It is a unit vector unless the sum is shorter than `1e-10`: then `z` is
+    /// set to 1 after normalising, and `x` and `y` stay as they are.
     fn bridge_loop_normal(&self, edge_loop: &EdgeLoop, open_path: bool, axis: Vec3) -> Vec3 {
         let positions: SmallVec<[Vec3; 16]> = edge_loop
             .verts
@@ -517,11 +551,11 @@ impl LoopMesh {
         } else {
             bridge_newell_normal(&positions)
         };
-        if sum.length() < 1.0e-10 {
-            Vec3::Z
-        } else {
-            sum.normalize()
+        let mut normal = Self::normalize_or_zero(sum);
+        if normal == Vec3::ZERO || sum.length() < 1.0e-10 {
+            normal.z = 1.0;
         }
+        normal
     }
 
     /// §5.3 — signed tally of how the existing boundary faces on a loop's edges
@@ -885,12 +919,25 @@ fn bridge_pairings(count: usize, use_pairs: bool, use_cyclic: bool) -> Vec<(usiz
     }
 }
 
-fn clone_loop(src: &EdgeLoop) -> EdgeLoop {
-    EdgeLoop {
-        verts: src.verts.clone(),
-        closed: src.closed,
-        centre: src.centre,
+/// The index of the lowest score, the earliest on a tie.
+fn earliest_lowest(scores: impl Iterator<Item = f32>) -> usize {
+    let mut lowest = (0, f32::INFINITY);
+    for (index, score) in scores.enumerate() {
+        if score < lowest.1 {
+            lowest = (index, score);
+        }
     }
+    lowest.0
+}
+
+/// §4.3 — the pair-mode score of two loops whose centres lie `between` apart: the
+/// distance, scaled down the closer both normals lie to the line between the
+/// centres. Not clamped: §5.2's fallback normal can be longer than a unit
+/// vector, and the score then goes negative.
+fn bridge_pair_score(between: Vec3, normal_last: Vec3, normal_candidate: Vec3) -> f32 {
+    let line = LoopMesh::normalize_or_zero(between);
+    let off_line = |normal: Vec3| 1.0 - line.dot(normal).abs();
+    between.length() * (off_line(normal_last) + off_line(normal_candidate))
 }
 
 /// §5.6 — re-shift the rung correspondence of the (closed) loop B after the
@@ -915,18 +962,17 @@ fn bridge_apply_twist(loop_b: &mut EdgeLoop, twist: i32) {
     }
 }
 
-/// §5.5 — expand B to `target` verts by repeating verts, so the extra steps of
-/// the band collapse into triangles. Each repeat sits next to its original.
+/// §5.5 — a copy of B expanded to `target` verts by repeating verts, so the
+/// extra steps of the band collapse into triangles. Each repeat sits next to its
+/// original. `target` is longer than B.
 ///
 /// Stage 1 repeats every entry while twice the length still falls short of
 /// `target`. With `s` entries then and `d` missing, stage 2 repeats the entries
 /// at `ceil((2k + 1) · s / 2d) - 1` for `k` in `0..d`; `d <= s`, so these are
 /// distinct and ascending.
-fn bridge_pad_loop(loop_b: &mut EdgeLoop, target: usize) {
+fn bridge_pad_loop(loop_b: &EdgeLoop, target: usize) -> EdgeLoop {
     let count = loop_b.len();
-    if count == 0 || count >= target {
-        return;
-    }
+    debug_assert!(0 < count && count < target);
     let mut copies = 1;
     while 2 * count * copies < target {
         copies *= 2;
@@ -946,7 +992,11 @@ fn bridge_pad_loop(loop_b: &mut EdgeLoop, target: usize) {
         }
     }
     debug_assert_eq!(padded.len(), target);
-    loop_b.verts = padded;
+    EdgeLoop {
+        verts: padded,
+        closed: loop_b.closed,
+        centre: loop_b.centre,
+    }
 }
 
 fn has_duplicate_vert(verts: &[VertexKey]) -> bool {
@@ -1709,6 +1759,110 @@ mod tests {
         assert_eq!(a_corners_checked, 6);
     }
 
+    /// §3.3 — the segments 3 and 4 and the closing 5 of a right angle weight its
+    /// corners 8, 7 and 9, and a loop without length is centred on the origin.
+    #[test]
+    fn centre_weights_verts_by_neighbouring_segments() {
+        let mut mesh = LoopMesh::new();
+        let mut centre_of = |positions: &[Vec3]| {
+            let verts: Vec<VertexKey> = positions.iter().map(|&p| mesh.create_vertex(p)).collect();
+            mesh.bridge_centre(&verts)
+        };
+        let right_angle = centre_of(&[
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(3.0, 4.0, 0.0),
+        ]);
+        let point = centre_of(&[Vec3::ONE, Vec3::ONE]);
+        assert_eq!((right_angle, point), (Vec3::new(2.0, 1.5, 0.0), Vec3::ZERO));
+    }
+
+    /// Order one loop per `(positions, centre)` and return the discovery indices
+    /// in list order. Only the normals read the positions.
+    fn loop_order(loops: &[(&[Vec3], Vec3)], use_pairs: bool) -> Vec<usize> {
+        let mut mesh = LoopMesh::new();
+        let mut listed: Vec<super::EdgeLoop> = loops
+            .iter()
+            .map(|&(positions, centre)| super::EdgeLoop {
+                verts: positions.iter().map(|&p| mesh.create_vertex(p)).collect(),
+                closed: true,
+                centre,
+            })
+            .collect();
+        let heads: Vec<VertexKey> = listed.iter().map(|edge_loop| edge_loop.verts[0]).collect();
+        mesh.bridge_order_loops(&mut listed, use_pairs);
+        listed
+            .iter()
+            .map(|edge_loop| vertex_index(&heads, edge_loop.verts[0]))
+            .collect()
+    }
+
+    /// §4.3 — the pair score is not clamped. The sliver takes §5.2's fallback
+    /// normal `(1, 0, 1)`, so seen from the first loop it scores below zero and
+    /// beats the triangles listed before and after it, which score exactly zero.
+    #[test]
+    fn negative_pair_score_beats_zero() {
+        let triangle = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let sliver = [Vec3::new(0.0, 2.0_f32.powi(-35), 2.0), Vec3::Z, Vec3::ZERO];
+        let above = Vec3::new(0.0, 0.0, 4.0);
+        let aside = Vec3::new(3.0, 0.0, 4.0);
+
+        let score = super::bridge_pair_score(aside, Vec3::Z, Vec3::new(1.0, 0.0, 1.0));
+        let order = loop_order(
+            &[
+                (&triangle, Vec3::ZERO),
+                (&triangle, above),
+                (&sliver, aside),
+                (&triangle, above),
+            ],
+            true,
+        );
+        assert_eq!((score < 0.0, order[..2].to_vec()), (true, vec![0, 2]));
+    }
+
+    /// §4.3 — two loops equally far from the one appended last keep their
+    /// discovery order.
+    #[test]
+    fn append_tie_goes_to_the_earlier_loop() {
+        let centres = [Vec3::new(0.0, 0.0, 3.0), Vec3::X, Vec3::NEG_X];
+        let loops = centres.map(|centre| (&[Vec3::ZERO][..], centre));
+        assert_eq!(loop_order(&loops, false), [0, 1, 2]);
+    }
+
+    /// §4.3 — an alignment that pads B leaves the flip on B's own list and keeps
+    /// the rotation on the padded copy. A runs counter-clockwise from 0° above a
+    /// clockwise B, whose flipped list starts at 180°.
+    #[test]
+    fn padded_loop_keeps_its_flip_but_not_its_rotation() {
+        let mut mesh = LoopMesh::new();
+        let mut ring_at = |height: f32, degrees: &[f32]| {
+            let positions: Vec<Vec3> = degrees
+                .iter()
+                .map(|angle| {
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    Vec3::new(cos, sin, height)
+                })
+                .collect();
+            super::EdgeLoop {
+                verts: closed_ring(&mut mesh, &positions).0,
+                closed: true,
+                centre: Vec3::new(0.0, 0.0, height),
+            }
+        };
+        let mut loop_a = ring_at(1.0, &[0.0, 60.0, 120.0, 180.0, 240.0, 300.0]);
+        let mut loop_b = ring_at(0.0, &[90.0, 0.0, 270.0, 180.0]);
+        let a_list = loop_a.verts.clone();
+        let mut b_flipped = loop_b.verts.clone();
+        b_flipped.reverse();
+
+        let padded = mesh
+            .bridge_align_pair(&mut loop_a, &mut loop_b, BridgeLoopsParams::default(), true)
+            .expect("B is shorter");
+
+        assert_ne!(padded.verts[0], b_flipped[0], "the copy is rotated");
+        assert_eq!((loop_a.verts, loop_b.verts), (a_list, b_flipped));
+    }
+
     /// The z-stacked, index-aligned ring pair used by the twist tests. The two
     /// rings share x,y so §5.4 lines them up index-to-index (offset 0) and the
     /// direction/winding passes do not reverse B — giving the identity baseline.
@@ -1860,13 +2014,13 @@ mod tests {
     #[test]
     fn padding_places_repeats_as_tabulated() {
         let padded = |count: usize, target: usize| -> Vec<u32> {
-            let mut edge_loop = super::EdgeLoop {
+            let edge_loop = super::EdgeLoop {
                 verts: (0..count as u32).map(VertexKey).collect(),
                 closed: false,
                 centre: Vec3::ZERO,
             };
-            super::bridge_pad_loop(&mut edge_loop, target);
-            edge_loop.verts.iter().map(|vertex| vertex.0).collect()
+            let padded = super::bridge_pad_loop(&edge_loop, target);
+            padded.verts.iter().map(|vertex| vertex.0).collect()
         };
         assert_eq!(padded(2, 3), [0, 0, 1]);
         assert_eq!(padded(3, 4), [0, 1, 1, 2]);
