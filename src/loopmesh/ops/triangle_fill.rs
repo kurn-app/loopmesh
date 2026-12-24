@@ -179,14 +179,21 @@ fn loop_box(
     bbox
 }
 
-/// A supplied `normal` whose squared length is not above this, NaN included,
-/// is treated as absent, and the fill normal is derived instead. That is wider
-/// than §3.2 step 4, which treats only an exactly-zero `normal` as absent.
-const MIN_SUPPLIED_NORMAL_LEN_SQ: f32 = 1e-12;
+/// §3.2 step 4: a fill normal, supplied or derived, whose squared length is not
+/// above this, NaN included, is replaced by +Z.
+const MIN_FILL_NORMAL_LEN_SQ: f32 = 1e-35;
 
-/// §3.2 step 4: a summed normal whose squared length is not above this, NaN
-/// included, is replaced by +Z.
-const MIN_DERIVED_NORMAL_LEN_SQ: f32 = 1e-35;
+/// The zero guard of §3.2 step 4, for a supplied vector and a derived sum
+/// alike.
+fn normalize_or_plus_z(vector: Vec3) -> Vec3 {
+    let length_squared = vector.length_squared();
+    // Tested with `>` so that a NaN length falls to +Z as well.
+    if length_squared > MIN_FILL_NORMAL_LEN_SQ {
+        vector / length_squared.sqrt()
+    } else {
+        Vec3::Z
+    }
+}
 
 /// The input edges met so far at one vertex while the corners of §3.1 are
 /// gathered.
@@ -244,9 +251,16 @@ pub struct TriangleFillParams {
     /// When set, dissolve the fill's new interior edges into larger n-gons
     /// after the fill (§7).
     pub use_dissolve: bool,
-    /// Projection-plane normal (§1/§3). `None` (the default) derives a fill
-    /// normal from the input geometry (§3); a supplied non-zero value is used
-    /// directly as the projection plane and skips the §4 winding vote.
+    /// Projection-plane normal, which is also the side the fill faces (§1/§3).
+    /// It need not be unit length.
+    ///
+    /// `None` (the default) and an exactly zero vector (every component `0.0`
+    /// or `-0.0`) both derive the normal from the input geometry (§3), and the
+    /// §4 winding vote may then flip the fill. Any other vector counts as
+    /// supplied and skips the vote, however small it is. A supplied vector is
+    /// normalised when its squared length, computed in `f32`, is above `1e-35`;
+    /// a shorter one, or one with a NaN component, is replaced by +Z (§3.2
+    /// step 4).
     pub normal: Option<Vec3>,
 }
 
@@ -287,8 +301,9 @@ impl LoopMesh {
     /// discipline (§5), and — when `params.use_dissolve` is set — the new
     /// interior edges are JFKE-joined back into n-gons (§7).
     ///
-    /// A supplied non-zero `params.normal` is used directly as the projection
-    /// plane and skips the §4 winding vote; the fill orients to that normal.
+    /// A `params.normal` that is not exactly zero skips the §4 winding vote, and
+    /// the fill faces it, or +Z when it is too short to normalise or NaN;
+    /// [`TriangleFillParams::normal`] has the details.
     ///
     /// **Scope:** a single simple closed loop rides the fast path
     /// ([`Self::triangle_fill_order_single_loop`] → ear-clip). An edge set
@@ -331,7 +346,9 @@ impl LoopMesh {
         // every input edge, so disjoint regions share a projection and a
         // default facing.
         let (fill_normal, normal_was_derived) = match params.normal {
-            Some(n) if n.length_squared() > MIN_SUPPLIED_NORMAL_LEN_SQ => (n.normalize(), false),
+            // Compared by component: the squared length of a tiny non-zero
+            // vector underflows to zero.
+            Some(supplied) if supplied != Vec3::ZERO => (normalize_or_plus_z(supplied), false),
             _ => (self.triangle_fill_derive_normal(edges), true),
         };
 
@@ -937,14 +954,7 @@ impl LoopMesh {
     /// normals of §3.1, summed as §3.2 lays out and normalised under step 4's
     /// guard. `+n` is the side the fill faces before any §4 vote (§3.3).
     fn triangle_fill_derive_normal(&self, edges: &[EdgeKey]) -> Vec3 {
-        let normal_sum = self.triangle_fill_corner_normal_sum(edges);
-        let length_squared = normal_sum.length_squared();
-        // Tested with `>` so that a NaN length falls to +Z as well.
-        if length_squared > MIN_DERIVED_NORMAL_LEN_SQ {
-            normal_sum / length_squared.sqrt()
-        } else {
-            Vec3::Z
-        }
+        normalize_or_plus_z(self.triangle_fill_corner_normal_sum(edges))
     }
 
     /// The vector §3.2 steps 1 to 3 arrive at, before step 4 normalises it.
@@ -1401,12 +1411,12 @@ mod tests {
 
     #[test]
     fn explicit_normal_supplied_projects_and_winds_consistently() {
-        // A supplied non-zero normal is authoritative (§3/§4): it is used
-        // directly as the projection plane, the §4 winding vote is skipped, and
-        // §3 fixes the default orientation so the fill *faces the supplied
-        // normal* (wound CCW seen from +normal). Every fill face's normal must
-        // therefore agree with the supplied normal (positive dot), and the fill
-        // must be consistently wound.
+        // A supplied normal is authoritative (§3/§4): this one is long enough to
+        // normalise, so it sets the projection plane, the §4 winding vote is
+        // skipped, and §3 fixes the default orientation so the fill *faces the
+        // supplied normal* (wound CCW seen from +normal). Every fill face's
+        // normal must therefore agree with the supplied normal (positive dot),
+        // and the fill must be consistently wound.
         let dots = ring_fill_face_dots(5, Vec3::new(0.0, 0.3, 1.0));
         assert!(
             dots.iter().all(|d| *d > 0.0),
@@ -2382,7 +2392,8 @@ mod tests {
         );
     }
 
-    /// Fill `buffer` under a supplied normal, returning the fill's triangles.
+    /// Fill `buffer` with `normal` as the parameter, returning the fill's
+    /// triangles.
     fn supplied_normal_fill(
         mesh: &mut LoopMesh,
         buffer: &[EdgeKey],
@@ -2697,5 +2708,56 @@ mod tests {
         let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, false);
         assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
         assert_eq!(fill_facing(&mesh, &faces, Vec3::Z), Facing::Along);
+    }
+
+    #[test]
+    fn only_an_exactly_zero_normal_is_derived() {
+        // §3.2 step 4: any non-zero component, NaN included, makes a normal
+        // supplied, so the §4 vote is skipped and the 1e-35 floor alone picks
+        // between the vector's direction and +Z. The side quads of an open
+        // unit tube run 0 → 1 along the bottom rim and 5 → 4 along the top
+        // one, so the vote always turns a bottom cap to −Z and a top cap to
+        // +Z. Each of the first four rows expects the opposite facing.
+        let (bottom_rim, top_rim) = (0, 4);
+        let rows = [
+            // The squared length underflows to zero, though the vector is not
+            // zero.
+            (bottom_rim, Vec3::new(0.0, 0.0, -1e-23), Facing::Along),
+            // Squared length 1e-34, just above the floor.
+            (top_rim, Vec3::new(0.0, 0.0, -1e-17), Facing::Against),
+            // Squared length 1e-36, below the floor.
+            (bottom_rim, Vec3::new(0.0, 0.0, -1e-18), Facing::Along),
+            (bottom_rim, Vec3::new(f32::NAN, 0.0, 0.0), Facing::Along),
+            // Exactly zero whatever the sign: derived, and the vote runs.
+            (bottom_rim, Vec3::new(-0.0, 0.0, 0.0), Facing::Against),
+        ];
+        let observed = rows.map(|(rim_start, normal, _)| {
+            let bottom = rectangle_corners(1.0);
+            let mut mesh = LoopMesh::new();
+            let verts: Vec<VertexKey> = bottom
+                .iter()
+                .copied()
+                .chain(bottom.map(|corner| corner + Vec3::Z))
+                .map(|position| mesh.create_vertex(position))
+                .collect();
+            for [start, end] in QUAD_RING {
+                mesh.face_create_verts(
+                    &[verts[start], verts[end], verts[end + 4], verts[start + 4]],
+                    FaceCreateFlags::NO_DUPLICATE,
+                );
+            }
+            let rim = QUAD_RING.map(|[start, end]| {
+                mesh.query_edge_exists(verts[rim_start + start], verts[rim_start + end])
+                    .expect("a side quad runs along every rim edge")
+            });
+            let faces = supplied_normal_fill(&mut mesh, &rim, normal, false);
+            assert_eq!(faces.len(), 2, "a quad fills with two triangles");
+            fill_facing(&mesh, &faces, Vec3::Z)
+        });
+        assert_eq!(
+            observed,
+            rows.map(|(_, _, facing)| facing),
+            "facing relative to +Z: underflowing, above the floor, below it, NaN, negative zero"
+        );
     }
 }
