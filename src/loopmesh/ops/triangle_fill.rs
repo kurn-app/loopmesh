@@ -1,11 +1,9 @@
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 
 use glam::{Vec2, Vec3};
 
 use crate::loopmesh::*;
-use crate::triangulate::{
-    self, axis_dominant_basis, axis_dominant_basis_negated, beautify_polygon, ear_clip,
-};
+use crate::triangulate::{self, axis_dominant_basis, beautify_polygon, ear_clip};
 
 /// Order a vertex-key pair so the two orientations of an undirected edge hash to
 /// the same key — used to build the §6 beautify boundary-protection set.
@@ -169,10 +167,50 @@ fn loop_box(
     bbox
 }
 
-/// Squared-length floor below which a normal (derived corner normal, accumulated
-/// fill normal, or supplied `normal`) is treated as zero. Guards the projection
-/// basis and the supplied-vs-derived choice against a degenerate-length vector.
-const MIN_NORMAL_LEN_SQ: f32 = 1e-12;
+/// A supplied `normal` whose squared length is not above this, NaN included,
+/// is treated as absent, and the fill normal is derived instead. That is wider
+/// than §3.2 step 4, which treats only an exactly-zero `normal` as absent.
+const MIN_SUPPLIED_NORMAL_LEN_SQ: f32 = 1e-12;
+
+/// §3.2 step 4: a summed normal whose squared length is not above this, NaN
+/// included, is replaced by +Z.
+const MIN_DERIVED_NORMAL_LEN_SQ: f32 = 1e-35;
+
+/// The input edges met so far at one vertex while the corners of §3.1 are
+/// gathered.
+struct InputEdgesAtVertex {
+    /// Distinct input edges at the vertex, saturating at three: a corner asks
+    /// only whether there are exactly two.
+    edge_count: u8,
+    /// The first two of them in buffer order, each with its far end.
+    first_two: [(EdgeKey, VertexKey); 2],
+}
+
+impl InputEdgesAtVertex {
+    fn with_first(edge: EdgeKey, far_end: VertexKey) -> Self {
+        Self {
+            edge_count: 1,
+            first_two: [(edge, far_end); 2],
+        }
+    }
+
+    /// Count `edge` unless the buffer has named it before: a corner counts
+    /// members of the input set, not buffer entries.
+    fn record(&mut self, edge: EdgeKey, far_end: VertexKey) {
+        let already_counted = self
+            .first_two
+            .iter()
+            .take(self.edge_count as usize)
+            .any(|&(counted_edge, _)| counted_edge == edge);
+        if already_counted {
+            return;
+        }
+        if let Some(slot) = self.first_two.get_mut(self.edge_count as usize) {
+            *slot = (edge, far_end);
+        }
+        self.edge_count = (self.edge_count + 1).min(3);
+    }
+}
 
 /// Parameters for [`LoopMesh::triangle_fill`], mirroring the operator's BMOP
 /// slot knobs.
@@ -287,10 +325,11 @@ impl LoopMesh {
         let mut protected_edges: std::collections::HashSet<EdgeKey> =
             std::collections::HashSet::new();
 
-        // §3 — one fill normal for the whole call, derived from every input
-        // edge, so disjoint regions share a projection and a default winding.
+        // §3 — one fill normal for the whole call, supplied or derived from
+        // every input edge, so disjoint regions share a projection and a
+        // default facing.
         let (fill_normal, normal_was_derived) = match params.normal {
-            Some(n) if n.length_squared() > MIN_NORMAL_LEN_SQ => (n.normalize(), false),
+            Some(n) if n.length_squared() > MIN_SUPPLIED_NORMAL_LEN_SQ => (n.normalize(), false),
             _ => (self.triangle_fill_derive_normal(edges), true),
         };
 
@@ -371,18 +410,10 @@ impl LoopMesh {
             return;
         }
 
-        // §3 — a supplied normal sets the projection plane *and* the default
-        // orientation: the fill must face `+normal` (wound CCW seen from
-        // `+normal`). The `+n` frame's third axis is `+n`, so a CCW projected
-        // loop materialises facing `+n`. The derived-normal path uses the `-n`
-        // frame (its CW projection is what the §4 winding vote and the
-        // ear-clip kernel expect) — a free loop has no inherent front and the
-        // vote corrects orientation against any boundary faces.
-        let (axis_u, axis_w) = if normal_was_derived {
-            axis_dominant_basis_negated(fill_normal)
-        } else {
-            axis_dominant_basis(fill_normal)
-        };
+        // §3.3 — the frame's third axis is the fill normal, supplied or derived
+        // (`axis_u × axis_w = fill_normal`), so a triangle wound
+        // counter-clockwise in the projection faces `+fill_normal`.
+        let (axis_u, axis_w) = axis_dominant_basis(fill_normal);
         let project = |mesh: &LoopMesh, v: VertexKey| {
             let p = mesh.vertex_position(v);
             Vec2::new(axis_u.dot(p), axis_w.dot(p))
@@ -760,7 +791,7 @@ impl LoopMesh {
     ) -> Vec<Vec<Vec<VertexKey>>> {
         let component_count = component_loops.len();
 
-        let (axis_u, axis_w) = axis_dominant_basis_negated(fill_normal);
+        let (axis_u, axis_w) = axis_dominant_basis(fill_normal);
         let project = |mesh: &LoopMesh, v: VertexKey| {
             let p = mesh.vertex_position(v);
             Vec2::new(axis_u.dot(p), axis_w.dot(p))
@@ -879,82 +910,105 @@ impl LoopMesh {
         Some(ordered)
     }
 
-    /// Derive a robust fill normal from the corner turns of the input edge net
-    /// (§3), visiting vertices in the order they first appear as input edge
-    /// endpoints.
+    /// Derive the fill normal `n` of §3 from the input edges: the corner
+    /// normals of §3.1, summed as §3.2 lays out and normalised under step 4's
+    /// guard. `+n` is the side the fill faces before any §4 vote (§3.3).
     fn triangle_fill_derive_normal(&self, edges: &[EdgeKey]) -> Vec3 {
-        // Per vertex: how many input edges touch it, and the far ends of the
-        // first two (in input order).
-        let mut vertex_order: Vec<VertexKey> = Vec::with_capacity(edges.len());
-        let mut incidence: HashMap<VertexKey, (u32, [VertexKey; 2])> =
+        let normal_sum = self.triangle_fill_corner_normal_sum(edges);
+        let length_squared = normal_sum.length_squared();
+        // Tested with `>` so that a NaN length falls to +Z as well.
+        if length_squared > MIN_DERIVED_NORMAL_LEN_SQ {
+            normal_sum / length_squared.sqrt()
+        } else {
+            Vec3::Z
+        }
+    }
+
+    /// The vector §3.2 steps 1 to 3 arrive at, before step 4 normalises it.
+    fn triangle_fill_corner_normal_sum(&self, edges: &[EdgeKey]) -> Vec3 {
+        // §3.1 visit order: vertices as the buffer first names them, each edge
+        // giving its first stored endpoint and then its second.
+        let mut visit_order: Vec<VertexKey> = Vec::with_capacity(edges.len());
+        let mut input_edges_at: HashMap<VertexKey, InputEdgesAtVertex> =
             HashMap::with_capacity(edges.len());
         for &edge in edges {
-            let [v0, v1] = self.edge_vert_keys(edge);
-            if v0 == v1 {
+            let [first_endpoint, second_endpoint] = self.edge_vert_keys(edge);
+            if first_endpoint == second_endpoint {
                 continue;
             }
-            for (here, far) in [(v0, v1), (v1, v0)] {
-                let entry = incidence.entry(here).or_insert_with(|| {
-                    vertex_order.push(here);
-                    (0, [far; 2])
-                });
-                if entry.0 < 2 {
-                    entry.1[entry.0 as usize] = far;
+            for (vertex, far_end) in [
+                (first_endpoint, second_endpoint),
+                (second_endpoint, first_endpoint),
+            ] {
+                match input_edges_at.entry(vertex) {
+                    Entry::Vacant(unseen) => {
+                        visit_order.push(vertex);
+                        unseen.insert(InputEdgesAtVertex::with_first(edge, far_end));
+                    }
+                    Entry::Occupied(mut seen) => seen.get_mut().record(edge, far_end),
                 }
-                entry.0 += 1;
             }
         }
 
-        // §3 step 1-2: at each two-edge vertex, the cross product of the two
-        // outgoing edge directions, signed as longer × shorter so the result
-        // does not depend on which edge is read first. Equal lengths cross the
-        // later input edge's direction with the earlier one's.
-        let mut corner_normals: Vec<(f32, Vec3)> = Vec::with_capacity(vertex_order.len());
-        for &here in &vertex_order {
-            let (count, [first_far, second_far]) = incidence[&here];
-            if count != 2 {
+        // §3.1: a corner is a vertex where exactly two input edges meet,
+        // counted before any dangling chain is trimmed.
+        let mut corners: Vec<(f32, Vec3)> = Vec::with_capacity(visit_order.len());
+        for &vertex in &visit_order {
+            let input_edges = &input_edges_at[&vertex];
+            if input_edges.edge_count != 2 {
                 continue;
             }
-            let here_position = self.vertex_position(here);
-            let first_direction = self.vertex_position(first_far) - here_position;
-            let second_direction = self.vertex_position(second_far) - here_position;
-            let corner = if first_direction.length_squared() <= second_direction.length_squared() {
-                second_direction.cross(first_direction)
+            // Order the pair by the vertex's disk cycle, not by the buffer: an
+            // exact length tie below takes its sign from that order.
+            let [(buffer_first_edge, buffer_first_far), (buffer_second_edge, buffer_second_far)] =
+                input_edges.first_two;
+            let first_in_disk = self
+                .iter_disk_edges(vertex)
+                .find(|&edge| edge == buffer_first_edge || edge == buffer_second_edge);
+            let (first_far, second_far) = if first_in_disk == Some(buffer_second_edge) {
+                (buffer_second_far, buffer_first_far)
             } else {
-                first_direction.cross(second_direction)
+                (buffer_first_far, buffer_second_far)
             };
-            corner_normals.push((corner.length_squared(), corner));
+            let position = self.vertex_position(vertex);
+            let first_direction = self.vertex_position(first_far) - position;
+            let second_direction = self.vertex_position(second_far) - position;
+            // Shorter × longer. A tie fails the comparison and keeps disk order.
+            let corner_normal =
+                if first_direction.length_squared() > second_direction.length_squared() {
+                    second_direction.cross(first_direction)
+                } else {
+                    first_direction.cross(second_direction)
+                };
+            corners.push((corner_normal.length_squared(), corner_normal));
         }
 
-        // §3 step 3: seed from the squarest corner, align the rest. The sort is
-        // stable, so equal magnitudes keep input-vertex order.
-        corner_normals.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut accumulated = Vec3::ZERO;
-        for (magnitude, corner) in &corner_normals {
-            if *magnitude <= MIN_NORMAL_LEN_SQ {
-                continue;
-            }
-            let oriented = if accumulated.dot(*corner) < 0.0 {
-                -*corner
+        // §3.2 step 3: stored vertex normals stand in only for a net with no
+        // corner at all. Corners that all have zero magnitude keep a zero sum.
+        if corners.is_empty() {
+            return visit_order
+                .iter()
+                .map(|&vertex| self.vertex_normal(vertex))
+                .sum();
+        }
+
+        // §3.2 steps 1 and 2: the seed is the corner of largest magnitude, the
+        // first visited among equals (the sort is stable). The sum starts on
+        // the seed and the walk then adds every corner, the seed included, so
+        // the seed is counted twice.
+        corners.sort_by(|(left_magnitude, _), (right_magnitude, _)| {
+            right_magnitude.total_cmp(left_magnitude)
+        });
+        let (_, seed_normal) = corners[0];
+        let mut normal_sum = seed_normal;
+        for &(_, corner_normal) in &corners {
+            normal_sum += if normal_sum.dot(corner_normal) < 0.0 {
+                -corner_normal
             } else {
-                *corner
+                corner_normal
             };
-            accumulated += oriented;
         }
-
-        // §3 step 4: no two-edge corner contributed — average stored normals.
-        if accumulated.length_squared() <= MIN_NORMAL_LEN_SQ {
-            for &v in &vertex_order {
-                accumulated += self.vertex_normal(v);
-            }
-        }
-
-        // §3 step 5: final degenerate guard → +Z.
-        if accumulated.length_squared() <= MIN_NORMAL_LEN_SQ {
-            Vec3::Z
-        } else {
-            accumulated.normalize()
-        }
+        normal_sum
     }
 
     /// §4 winding vote: returns true if the whole fill should be flipped to
@@ -1471,11 +1525,11 @@ mod tests {
 
     #[test]
     fn derived_winding_is_deterministic_and_shared_across_regions() {
-        // §3: the derived normal comes from the input edges alone, so refilling
-        // the same input on fresh meshes must wind identically every time (no
-        // hash-order dependence), and every region of one call shares it. An
-        // axis-aligned square has exactly equal edge lengths at every corner,
-        // the case where the walk order used to decide the sign.
+        // §3: the derived normal is a function of the mesh and the input
+        // buffer, never of hash order, so refilling the same input on fresh
+        // meshes must wind identically every time, and every region of one
+        // call shares it. An axis-aligned square has exactly equal edge
+        // lengths at every corner, where the sign rests on §3.1's tie rule.
         let square = |mesh: &mut LoopMesh, offset: f32| -> Vec<EdgeKey> {
             let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
             let verts: Vec<VertexKey> = corners
@@ -1931,5 +1985,363 @@ mod tests {
         let result = mesh.triangle_fill(&[e0, e1, e2], &TriangleFillParams::default());
         assert!(result.is_empty(), "open chain bounds no region");
         assert_eq!(mesh.face_count(), 0);
+    }
+
+    /// How the faces of a fill sit against a direction.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Facing {
+        /// Every face runs counter-clockwise seen from the direction's tip.
+        Along,
+        /// Every face runs clockwise seen from the direction's tip.
+        Against,
+        /// No face at all, faces on both sides, or a face edge-on to it.
+        Mixed,
+    }
+
+    /// Twice the area vector of `face`, which points to the side its corners
+    /// run counter-clockwise from.
+    fn face_area_vector(mesh: &LoopMesh, face: FaceKey) -> Vec3 {
+        let corners = mesh.face_vert_keys(face);
+        let origin = mesh.vertex_position(corners[0]);
+        corners[1..]
+            .windows(2)
+            .map(|pair| {
+                (mesh.vertex_position(pair[0]) - origin)
+                    .cross(mesh.vertex_position(pair[1]) - origin)
+            })
+            .sum()
+    }
+
+    fn fill_facing(mesh: &LoopMesh, faces: &[FaceKey], direction: Vec3) -> Facing {
+        let dots: Vec<f32> = faces
+            .iter()
+            .map(|&face| face_area_vector(mesh, face).dot(direction))
+            .collect();
+        if !dots.is_empty() && dots.iter().all(|&dot| dot > 0.0) {
+            Facing::Along
+        } else if !dots.is_empty() && dots.iter().all(|&dot| dot < 0.0) {
+            Facing::Against
+        } else {
+            Facing::Mixed
+        }
+    }
+
+    /// A wire mesh with one vertex per position and one edge per endpoint
+    /// pair, created in the order listed and stored with its endpoints as
+    /// listed.
+    fn wire_mesh(
+        positions: &[Vec3],
+        edge_endpoints: &[[usize; 2]],
+    ) -> (LoopMesh, Vec<VertexKey>, Vec<EdgeKey>) {
+        let mut mesh = LoopMesh::new();
+        let verts: Vec<VertexKey> = positions
+            .iter()
+            .map(|&position| mesh.create_vertex(position))
+            .collect();
+        let edges = edge_endpoints
+            .iter()
+            .map(|&[first, second]| {
+                mesh.create_edge([verts[first], verts[second]], EdgeCreateFlags::NO_DUPLICATE)
+            })
+            .collect();
+        (mesh, verts, edges)
+    }
+
+    /// Fill `buffer` with a derived normal and no post-pass, returning the
+    /// fill's triangles.
+    fn derived_raw_fill(mesh: &mut LoopMesh, buffer: &[EdgeKey]) -> Vec<FaceKey> {
+        let result = mesh.triangle_fill(buffer, &TriangleFillParams::default());
+        mesh.validate_topology();
+        result.faces().to_vec()
+    }
+
+    /// Corners of the axis-aligned `width` × 1 rectangle in the plane z = 0,
+    /// from the origin and counter-clockwise seen from +Z.
+    fn rectangle_corners(width: f32) -> [Vec3; 4] {
+        [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(width, 0.0, 0.0),
+            Vec3::new(width, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ]
+    }
+
+    /// The four edges of a quad ring, each stored from a corner to the next.
+    const QUAD_RING: [[usize; 2]; 4] = [[0, 1], [1, 2], [2, 3], [3, 0]];
+
+    /// A square ring in the plane z = `height` whose four vertices each carry
+    /// a straight chain of `chain_length` more input edges, running outward
+    /// in that plane. Vertices 0..4 are the ring, and the buffer lists the
+    /// ring's edges and then the chains, nearest link first. The leaf trim
+    /// (§1.2.2) strips the chains, so the fill is the ring's two triangles.
+    ///
+    /// Every vertex stores a normal whose z has the sign of `height`:
+    /// (0, 0, ±1) on the ring and (1.5, 0, ±1) along the chains.
+    fn ring_with_dangling_chains(
+        height: f32,
+        chain_length: usize,
+    ) -> (LoopMesh, Vec<VertexKey>, Vec<EdgeKey>) {
+        let ring = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let mut positions = Vec::new();
+        let mut edge_endpoints = Vec::new();
+        for link in 0..=chain_length {
+            for (corner, &(x, y)) in ring.iter().enumerate() {
+                let reach = (link + 1) as f32;
+                positions.push(Vec3::new(x * reach, y * reach, height));
+                edge_endpoints.push(if link == 0 {
+                    [corner, (corner + 1) % 4]
+                } else {
+                    [4 * (link - 1) + corner, 4 * link + corner]
+                });
+            }
+        }
+        let (mut mesh, verts, edges) = wire_mesh(&positions, &edge_endpoints);
+        for (index, &vertex) in verts.iter().enumerate() {
+            let tilt = if index < 4 { 0.0 } else { 1.5 };
+            mesh.set_vertex_normal(vertex, Vec3::new(tilt, 0.0, height.signum()));
+        }
+        (mesh, verts, edges)
+    }
+
+    #[test]
+    fn tied_corner_edges_are_crossed_in_disk_order() {
+        // §3.1: the unit square's corners tie on magnitude, so the seed is
+        // vertex 0, the first the buffer names, and its two edges tie on
+        // length. Its corner normal is then (first − v) × (second − v) in the
+        // order vertex 0's disk cycle reaches the two edges, which is the
+        // order they were attached in, whatever the buffer leads with.
+        let square = rectangle_corners(1.0);
+        // Each presentation: the edges in creation order, then the buffer as
+        // indices into that list.
+        let presentations: [([[usize; 2]; 4], [usize; 4]); 3] = [
+            // (0,1) attached first and leading the buffer: (1 − 0) × (3 − 0) = +Z.
+            ([[0, 1], [1, 2], [2, 3], [0, 3]], [0, 1, 2, 3]),
+            // The same mesh, (0,3) leading the buffer: still vertex 0, still +Z.
+            ([[0, 1], [1, 2], [2, 3], [0, 3]], [3, 0, 1, 2]),
+            // (0,3) attached first, the first buffer again: (3 − 0) × (1 − 0) = −Z.
+            ([[0, 3], [0, 1], [1, 2], [2, 3]], [1, 2, 3, 0]),
+        ];
+        let facings = presentations.map(|(created, buffer_order)| {
+            let (mut mesh, _, edges) = wire_mesh(&square, &created);
+            let faces = derived_raw_fill(&mut mesh, &buffer_order.map(|index| edges[index]));
+            assert_eq!(faces.len(), 2, "a quad fills with two triangles");
+            fill_facing(&mesh, &faces, Vec3::Z)
+        });
+        assert_eq!(
+            facings,
+            [Facing::Along, Facing::Along, Facing::Against],
+            "each presentation's facing relative to +Z"
+        );
+    }
+
+    #[test]
+    fn seed_corner_is_counted_twice() {
+        // §3.2 step 2 on a ring in no plane whose corner magnitudes and edge
+        // lengths are all distinct, so only the seed's weight is in play. The
+        // running sum that starts on the seed's corner normal (vertex 1) and
+        // then adds it again ends on one side of the ring's area vector; the
+        // same walk started from zero ends on the other, because the third
+        // corner then aligns the opposite way. Every coordinate is dyadic, so
+        // both sums are exact.
+        let ring = [
+            Vec3::new(0.25, 2.0, -1.25),
+            Vec3::new(-1.0, 0.5, -0.75),
+            Vec3::new(-0.5, -0.5, 1.5),
+            Vec3::new(0.5, -1.0, 0.75),
+            Vec3::new(1.0, 0.0, -1.0),
+        ];
+        let seed_counted_twice = Vec3::new(4.875, -9.375, -7.875);
+        let seed_counted_once = Vec3::new(10.25, 3.0625, 5.375);
+        let area_vector: Vec3 = (0..5).map(|i| ring[i].cross(ring[(i + 1) % 5])).sum();
+        assert!(
+            area_vector.dot(seed_counted_twice) < 0.0 && area_vector.dot(seed_counted_once) > 0.0,
+            "the two weights must fill the ring opposite ways"
+        );
+
+        let (mut mesh, _, edges) = wire_mesh(&ring, &[[0, 1], [1, 2], [2, 3], [3, 4], [4, 0]]);
+        let derived = mesh.triangle_fill_derive_normal(&edges);
+        let faces = derived_raw_fill(&mut mesh, &edges);
+        assert_eq!(faces.len(), 3, "a pentagon fills with three triangles");
+        assert_eq!(
+            fill_facing(&mesh, &faces, seed_counted_twice),
+            Facing::Along,
+            "the fill faces the sum that counts the seed twice"
+        );
+        let expected = seed_counted_twice / seed_counted_twice.length();
+        assert!(
+            derived.abs_diff_eq(expected, 1e-6),
+            "derived {derived}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn small_corners_decide_the_normal_whatever_the_stored_normals() {
+        // §3.2: the 2 × 1 rectangle scaled by 2⁻¹² has corner magnitudes of
+        // 2⁻⁴⁶ (about 1.4e-14) and a summed normal of squared length about
+        // 3.6e-13, both far above step 4's 1e-35. Its corners therefore decide
+        // the normal exactly as at full size: −Z from the buffer that leads
+        // with (0,1) (seed vertex 0) and +Z from the one that leads with (1,2)
+        // (seed vertex 1). Stored vertex normals belong to a net with no
+        // corner at all (step 3), so neither sign of them may steer a fill.
+        let scale = 1.0 / 4096.0;
+        let rectangle = rectangle_corners(2.0).map(|corner| corner * scale + Vec3::Z);
+        let mut facings = Vec::new();
+        for buffer_order in [[0, 1, 2, 3], [1, 2, 3, 0]] {
+            for stored_normal in [Vec3::Z, Vec3::NEG_Z] {
+                let (mut mesh, verts, edges) = wire_mesh(&rectangle, &QUAD_RING);
+                for &vertex in &verts {
+                    mesh.set_vertex_normal(vertex, stored_normal);
+                }
+                let faces = derived_raw_fill(&mut mesh, &buffer_order.map(|index| edges[index]));
+                assert_eq!(faces.len(), 2, "a quad fills with two triangles");
+                facings.push(fill_facing(&mesh, &faces, Vec3::Z));
+            }
+        }
+        assert_eq!(
+            facings,
+            [
+                Facing::Against,
+                Facing::Against,
+                Facing::Along,
+                Facing::Along
+            ],
+            "facing relative to +Z: each buffer under stored normals of +Z, then −Z"
+        );
+    }
+
+    #[test]
+    fn without_corners_the_fill_faces_the_stored_normal_sum() {
+        // §3.2 step 3: three input edges meet at every ring vertex and one at
+        // every tip, so no vertex is a corner and the normal is the sum of the
+        // stored normals of every visited vertex, tips included. That sum is
+        // oblique to the ring: (6, 0, 8) at z = 2 and (6, 0, −8) at z = −2.
+        // §3.3: the fill faces it, so it turns over between the two heights.
+        let mut facings = Vec::new();
+        let mut derived_normals = Vec::new();
+        let mut expected_normals = Vec::new();
+        for height in [2.0f32, -2.0] {
+            let (mut mesh, _, edges) = ring_with_dangling_chains(height, 1);
+            let expected = Vec3::new(0.6, 0.0, 0.8 * height.signum());
+            derived_normals.push(mesh.triangle_fill_derive_normal(&edges));
+            let faces = derived_raw_fill(&mut mesh, &edges);
+            assert_eq!(faces.len(), 2, "the trimmed ring fills with two triangles");
+            facings.push(fill_facing(&mesh, &faces, expected));
+            expected_normals.push(expected);
+        }
+        assert_eq!(
+            facings,
+            [Facing::Along, Facing::Along],
+            "facing relative to the stored-normal sum, at z = 2 then z = −2"
+        );
+        for (derived, expected) in derived_normals.iter().zip(&expected_normals) {
+            assert!(
+                derived.abs_diff_eq(*expected, 1e-6),
+                "derived {derived}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_magnitude_corners_give_plus_z_and_leave_stored_normals_unread() {
+        // §3.1 counts input edges before the trim, so the middle vertex of
+        // each two-edge chain is a corner, and a straight one: its magnitude
+        // is exactly zero. The corner list is then not empty, so the stored
+        // normals of §3.2 step 3 stay unread although they sum to
+        // (12, 0, ±12); the sum stays zero and step 4 gives +Z at both heights.
+        let mut facings = Vec::new();
+        let mut derived_normals = Vec::new();
+        for height in [2.0f32, -2.0] {
+            let (mut mesh, _, edges) = ring_with_dangling_chains(height, 2);
+            derived_normals.push(mesh.triangle_fill_derive_normal(&edges));
+            let faces = derived_raw_fill(&mut mesh, &edges);
+            assert_eq!(faces.len(), 2, "the trimmed ring fills with two triangles");
+            facings.push(fill_facing(&mesh, &faces, Vec3::Z));
+        }
+        assert_eq!(
+            facings,
+            [Facing::Along, Facing::Along],
+            "facing relative to +Z, at z = 2 then z = −2"
+        );
+        assert_eq!(derived_normals, [Vec3::Z, Vec3::Z]);
+    }
+
+    #[test]
+    fn nan_in_the_summed_normal_falls_to_plus_z() {
+        // §3.2 step 4: a NaN squared length fails the guard's comparison, so a
+        // net whose corner normals carry a NaN derives +Z, as a zero sum does.
+        let mut square = rectangle_corners(1.0);
+        square[2].y = f32::NAN;
+        let (mesh, _, edges) = wire_mesh(&square, &QUAD_RING);
+        assert_eq!(mesh.triangle_fill_derive_normal(&edges), Vec3::Z);
+    }
+
+    #[test]
+    fn derived_normal_is_the_side_the_fill_faces() {
+        // §3.3: the derived normal is the side the fill faces, so the n-gon
+        // `use_dissolve` leaves runs counter-clockwise seen from its tip. The
+        // first two rows are that section's worked examples, which share a
+        // vertex order and an edge order and still fill opposite ways. The
+        // last two move the rectangle's seed from vertex 0 to vertex 1, by
+        // rotating the buffer and by storing the first edge as (1,0) (§3.1's
+        // visit order), and the shorter × longer corner normal turns with it.
+        let in_order = [0, 1, 2, 3];
+        let rotated = [1, 2, 3, 0];
+        let first_edge_reversed = [[1, 0], [1, 2], [2, 3], [3, 0]];
+        // Each row: width, edges as stored, buffer order, then the expected
+        // normal and outline.
+        let rows = [
+            (1.0, QUAD_RING, in_order, Vec3::Z, [0, 1, 2, 3]),
+            (2.0, QUAD_RING, in_order, Vec3::NEG_Z, [0, 3, 2, 1]),
+            (2.0, QUAD_RING, rotated, Vec3::Z, [0, 1, 2, 3]),
+            (2.0, first_edge_reversed, in_order, Vec3::Z, [0, 1, 2, 3]),
+        ];
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for (width, stored_edges, buffer_order, expected_normal, expected_outline) in rows {
+            let (mut mesh, verts, edges) = wire_mesh(&rectangle_corners(width), &stored_edges);
+            let buffer = buffer_order.map(|index| edges[index]);
+            let derived = mesh.triangle_fill_derive_normal(&buffer);
+            let result = mesh.triangle_fill(
+                &buffer,
+                &TriangleFillParams {
+                    use_beauty: false,
+                    use_dissolve: true,
+                    normal: None,
+                },
+            );
+            assert_eq!(
+                result.faces().len(),
+                1,
+                "a convex loop dissolves to one n-gon"
+            );
+            let mut outline: Vec<usize> = mesh
+                .face_vert_keys(result.faces()[0])
+                .iter()
+                .map(|corner| verts.iter().position(|vertex| vertex == corner).unwrap())
+                .collect();
+            let start = outline.iter().position(|&index| index == 0).unwrap();
+            outline.rotate_left(start);
+            observed.push((derived, outline));
+            expected.push((expected_normal, expected_outline.to_vec()));
+        }
+        assert_eq!(observed, expected);
+    }
+
+    #[test]
+    fn repeated_buffer_edge_counts_once_at_its_endpoints() {
+        // §3.1 counts the edges of the input *set* that meet at a vertex, so a
+        // buffer naming edge (3,0) twice leaves vertices 3 and 0 the corners
+        // they were. Counted per buffer entry they would each reach three and
+        // drop out, moving the seed from vertex 0 to vertex 1, whose corner
+        // normal has the opposite sign.
+        let (mesh, _, edges) = wire_mesh(&rectangle_corners(2.0), &QUAD_RING);
+        let repeated = [edges[0], edges[1], edges[2], edges[3], edges[3]];
+        assert_eq!(
+            [
+                mesh.triangle_fill_derive_normal(&edges),
+                mesh.triangle_fill_derive_normal(&repeated)
+            ],
+            [Vec3::NEG_Z, Vec3::NEG_Z]
+        );
     }
 }
