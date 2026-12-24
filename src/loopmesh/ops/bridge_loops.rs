@@ -571,8 +571,10 @@ impl LoopMesh {
     /// removed (tail-to-head segment included), so it is independent of the walk
     /// direction.
     ///
-    /// It is a unit vector unless the sum is shorter than `1e-10`: then `z` is
-    /// set to 1 after normalising, and `x` and `y` stay as they are.
+    /// It is a unit vector for any ordinary sum. If the sum has a NaN component or
+    /// is shorter than `1e-10`, `z` is set to 1 after normalising, and `x` and `y`
+    /// stay as they are. If its squared length overflows, each finite component
+    /// becomes zero and an infinite one NaN.
     fn bridge_loop_normal(&self, edge_loop: &EdgeLoop, open_path: bool, axis: Vec3) -> Vec3 {
         let positions: SmallVec<[Vec3; 16]> = edge_loop
             .verts
@@ -585,7 +587,10 @@ impl LoopMesh {
             bridge_newell_normal(&positions)
         };
         let mut normal = Self::normalize_or_zero(sum);
-        if normal == Vec3::ZERO || sum.length() < 1.0e-10 {
+        // Tests the length and not `normal`: a sum too long to square also
+        // normalises to zero, and that zero must stand.
+        let length = sum.length();
+        if length < 1.0e-10 || length.is_nan() {
             normal.z = 1.0;
         }
         normal
@@ -1817,6 +1822,66 @@ mod tests {
         ]);
         let point = centre_of(&[Vec3::ONE, Vec3::ONE]);
         assert_eq!((right_angle, point), (Vec3::new(2.0, 1.5, 0.0), Vec3::ZERO));
+    }
+
+    /// The §5.2 normal of a loop through `positions`: built from `axis` on the open
+    /// path, or the Newell normal when there is none.
+    fn loop_normal(positions: &[Vec3], axis: Option<Vec3>) -> Vec3 {
+        let mut mesh = LoopMesh::new();
+        let edge_loop = super::EdgeLoop {
+            verts: positions.iter().map(|&p| mesh.create_vertex(p)).collect(),
+            closed: axis.is_none(),
+            centre: Vec3::ZERO,
+        };
+        mesh.bridge_loop_normal(&edge_loop, axis.is_some(), axis.unwrap_or(Vec3::ZERO))
+    }
+
+    /// §5.2 — a size, and the normal of a loop whose sum is `(2 * size², 0, 0)`.
+    /// Only a sum too short to normalise, or nearly so, gets `z = 1`: one whose
+    /// squared length overflows also normalises to zero, and stays zero.
+    const NORMAL_BY_SIZE: [(f32, Vec3); 6] = [
+        (0.0, Vec3::Z),
+        (1.0e-9, Vec3::Z),
+        (1.0e-6, Vec3::new(1.0, 0.0, 1.0)),
+        (1.0, Vec3::X),
+        (1.0e9, Vec3::X),
+        (4.0e9, Vec3::ZERO),
+    ];
+
+    #[test]
+    fn closed_loop_normal_by_length_of_its_sum() {
+        let square = |size: f32, height: f32| {
+            [
+                Vec3::new(0.0, 0.0, height),
+                Vec3::new(0.0, size, height),
+                Vec3::new(0.0, size, height + size),
+                Vec3::new(0.0, 0.0, height + size),
+            ]
+        };
+        let normals = NORMAL_BY_SIZE.map(|(size, _)| (size, loop_normal(&square(size, 0.0), None)));
+        assert_eq!(normals, NORMAL_BY_SIZE);
+
+        // Its terms overflow with both signs, so the sum is NaN.
+        assert_eq!(loop_normal(&square(1.0e20, 1.0e20), None), Vec3::Z);
+    }
+
+    #[test]
+    fn open_loop_normal_by_length_of_its_sum() {
+        let chain = |size: f32| [Vec3::ZERO, Vec3::new(0.0, size, 0.0)];
+        let normals =
+            NORMAL_BY_SIZE.map(|(size, _)| (size, loop_normal(&chain(size), Some(Vec3::X))));
+        assert_eq!(normals, NORMAL_BY_SIZE);
+
+        // Its two slopes overflow with opposite signs, so the sum is NaN.
+        let peak = [
+            Vec3::ZERO,
+            Vec3::new(1.0e20, 1.0e20, 0.0),
+            Vec3::new(2.0e20, 0.0, 0.0),
+        ];
+        assert_eq!(loop_normal(&peak, Some(Vec3::X)), Vec3::Z);
+
+        // Centres too far apart, or coincident, leave no axis to build from.
+        assert_eq!(loop_normal(&chain(4.0e9), Some(Vec3::ZERO)), Vec3::Z);
     }
 
     /// Order one loop per `(positions, centre)` and return the discovery indices
