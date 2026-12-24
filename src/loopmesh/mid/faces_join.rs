@@ -62,9 +62,23 @@ impl LoopMesh {
         absorbed: FaceKey,
         edge: EdgeKey,
     ) -> Option<FaceKey> {
-        let union = self.euler_join_face_kill_edge(donor, absorbed, edge)?;
+        let doomed_loops = self.euler_join_doomed_loops(donor, absorbed, edge)?;
+        Some(self.faces_join_pair_at_loops(donor, absorbed, edge, doomed_loops))
+    }
+
+    /// [`Self::faces_join_pair`] once its refusals are settled: `doomed_loops`
+    /// comes from [`Self::euler_join_doomed_loops`] on the same arguments, with
+    /// no change to either face or to `edge` since.
+    pub(crate) fn faces_join_pair_at_loops(
+        &mut self,
+        donor: FaceKey,
+        absorbed: FaceKey,
+        edge: EdgeKey,
+        doomed_loops: [LoopKey; 2],
+    ) -> FaceKey {
+        let union = self.euler_join_at_loops(donor, absorbed, edge, doomed_loops);
         self.face_seat_perimeter_as_constructed(union);
-        Some(union)
+        union
     }
 
     /// Bring `face`'s radial cycles to the state a *constructed* union leaves

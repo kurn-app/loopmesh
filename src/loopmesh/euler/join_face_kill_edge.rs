@@ -28,6 +28,20 @@ impl LoopMesh {
         f2: FaceKey,
         edge: EdgeKey,
     ) -> Option<FaceKey> {
+        let doomed_loops = self.euler_join_doomed_loops(f1, f2, edge)?;
+        Some(self.euler_join_at_loops(f1, f2, edge, doomed_loops))
+    }
+
+    /// The precondition half of [`Self::euler_join_face_kill_edge`], for a
+    /// caller that must settle every refusal before it changes the mesh.
+    /// Returns the loops of `f1` and `f2` on `edge`, or `None` if the join
+    /// would refuse. Modifies nothing.
+    pub(crate) fn euler_join_doomed_loops(
+        &self,
+        f1: FaceKey,
+        f2: FaceKey,
+        edge: EdgeKey,
+    ) -> Option<[LoopKey; 2]> {
         if f1 == f2 {
             return None;
         }
@@ -77,6 +91,25 @@ impl LoopMesh {
             return None;
         }
 
+        Some([l_f1, l_f2])
+    }
+
+    /// The surgery half of [`Self::euler_join_face_kill_edge`], which cannot
+    /// refuse. `doomed_loops` comes from [`Self::euler_join_doomed_loops`] on
+    /// the same arguments, with no change to either face or to `edge` since.
+    pub(crate) fn euler_join_at_loops(
+        &mut self,
+        f1: FaceKey,
+        f2: FaceKey,
+        edge: EdgeKey,
+        doomed_loops: [LoopKey; 2],
+    ) -> FaceKey {
+        let [l_f1, l_f2] = doomed_loops;
+        debug_assert_eq!(self.loops.get(l_f1).face, f1);
+        debug_assert_eq!(self.loops.get(l_f2).face, f2);
+        debug_assert_eq!(self.loops.get(l_f1).edge, edge);
+        debug_assert_eq!(self.loops.get(l_f2).edge, edge);
+
         // ---- Splice the face cycles. ----
         let l_f1_prev = self.loops.get(l_f1).face_loop_links.prev;
         let l_f1_next = self.loops.get(l_f1).face_loop_links.next;
@@ -121,7 +154,7 @@ impl LoopMesh {
         // Free f2's slab entry. (f2's loops have already been re-pointed to f1.)
         self.remove_face_slab_entry(f2);
 
-        Some(f1)
+        f1
     }
 }
 

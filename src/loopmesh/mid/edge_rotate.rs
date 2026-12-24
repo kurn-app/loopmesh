@@ -2,8 +2,9 @@ use crate::loopmesh::*;
 
 impl LoopMesh {
     /// Rotates an interior edge. The edge must be 2-manifold (exactly two
-    /// loops on its radial cycle). The two faces sharing the edge are joined,
-    /// then split along the new diagonal connecting the "opposite" corners.
+    /// loops on its radial cycle). The new diagonal connecting the "opposite"
+    /// corners is created first, then the two faces sharing the edge are joined
+    /// and their union is split along it.
     ///
     /// `ccw` controls which pair of corners becomes the new diagonal: the new
     /// edge joins the corner reached by stepping **forward** around *each* of the
@@ -13,8 +14,15 @@ impl LoopMesh {
     /// the walk happened to yield first. On two triangles the two directions
     /// coincide — a triangle pair has only one other diagonal.
     ///
-    /// Returns the new edge, or `None` if the precondition fails (non-manifold
-    /// edge, or the new diagonal already exists between the two corners).
+    /// The new edge takes every attribute layer of the old one and every element
+    /// flag except selection: it is always created unselected. Its key is never
+    /// the old edge's, which is dead on return.
+    ///
+    /// Returns the new edge, or `None` with the mesh unchanged if the rotation is
+    /// refused: an edge without exactly two loops on two different faces, faces
+    /// that offer no two distinct corners to connect, an edge already joining
+    /// those corners, or a pair of faces that [`Self::faces_join_pair`] does not
+    /// join.
     pub fn edge_rotate(&mut self, edge: EdgeKey, ccw: bool) -> Option<EdgeKey> {
         // Precondition: exactly two loops on the radial cycle.
         let radial: Vec<LoopKey> = self.edge_radial_iter(edge).collect();
@@ -36,7 +44,7 @@ impl LoopMesh {
             return None;
         }
 
-        // Join then split. The join is the *composed* one
+        // The join is the *composed* one
         // (`RADIAL_EDGE_STRUCTURE.md` §9's "Face join"), not the raw Euler
         // primitive: the merged face is a construction, so the surviving
         // perimeter edges take its loop as their radial entry. Substituting the
@@ -61,8 +69,26 @@ impl LoopMesh {
         // other face's on the half that keeps the union's handle.
         let first_flags = self.faces.get(donor).eflags;
         let second_flags = self.faces.get(absorbed).eflags;
-        let merged = self.faces_join_pair(donor, absorbed, edge)?;
-        let (new_face, new_edge) = self.face_split(merged, split_from, split_to)?;
+        // The join's refusals are the last ones left, so they are settled here,
+        // before the new edge exists.
+        let doomed_loops = self.euler_join_doomed_loops(donor, absorbed, edge)?;
+
+        // The new edge comes first, while `edge` is alive to be copied (§9, "The
+        // new edge's data").
+        let new_edge = self.create_edge([split_from, split_to], EdgeCreateFlags::NONE);
+        self.edge_attribs
+            .copy_into(new_edge.as_usize(), edge.as_usize());
+        let mut copied_flags = self.edges.get(edge).eflags;
+        copied_flags.remove(ElementFlags::SELECTED);
+        self.edges.get_mut(new_edge).eflags = copied_flags;
+
+        let merged = self.faces_join_pair_at_loops(donor, absorbed, edge, doomed_loops);
+        // Neighbouring corners of the union would already be joined by an edge,
+        // which was refused above, and the reuse lookup can only find `new_edge`.
+        let (new_face, split_edge) = self
+            .face_split_reusing(merged, split_from, split_to, true)
+            .expect("the new diagonal's corners are not neighbours on the union");
+        debug_assert_eq!(split_edge, new_edge);
         self.faces.get_mut(new_face).eflags = first_flags;
         self.faces.get_mut(merged).eflags = second_flags;
         Some(new_edge)
@@ -356,6 +382,160 @@ mod tests {
             assert_eq!(mesh.face_flags(new_half), first_flags, "ccw={ccw}");
             assert_eq!(mesh.face_flags(first), second_flags, "ccw={ccw}");
             mesh.validate_topology();
+        }
+    }
+
+    /// The four layers the data tests put on an edge: seam, sharp, crease and
+    /// a named integer.
+    type EdgeLayers = (bool, bool, f32, i32);
+
+    fn edge_layers(mesh: &LoopMesh, weight: ElementAttributeKey, edge: EdgeKey) -> EdgeLayers {
+        (
+            mesh.edge_seam(edge),
+            mesh.edge_sharp(edge),
+            mesh.edge_crease(edge),
+            mesh.edge_attribs()
+                .get_i32(weight, edge.as_usize())
+                .expect("an i32 layer"),
+        )
+    }
+
+    /// §9, *The new edge's data*: every edge layer is copied from the rotated
+    /// edge, and the union's perimeter edges keep their own.
+    #[test]
+    fn rotated_edge_passes_every_layer_to_its_replacement() {
+        let observed = [false, true].map(|ccw| {
+            let (mut mesh, shared, _) = two_quads(false);
+            let perimeter: Vec<EdgeKey> = mesh
+                .edge_keys()
+                .into_iter()
+                .filter(|&edge| edge != shared)
+                .collect();
+            let weight = mesh
+                .register_edge_attribute(ElementAttributeDesc::numeric(
+                    AttributeKey::custom("weight"),
+                    AttrType::I32,
+                ))
+                .unwrap();
+            mesh.set_edge_seam(shared, true);
+            mesh.set_edge_sharp(shared, true);
+            mesh.set_edge_crease(shared, 0.75);
+            mesh.edge_attribs_mut()
+                .set_i32(weight, shared.as_usize(), 7);
+
+            let new_edge = mesh.edge_rotate(shared, ccw).expect("manifold quad pair");
+            mesh.validate_topology();
+            for edge in perimeter {
+                assert_eq!(edge_layers(&mesh, weight, edge), (false, false, 0.0, 0));
+            }
+            edge_layers(&mesh, weight, new_edge)
+        });
+        assert_eq!(
+            observed,
+            [(true, true, 0.75, 7); 2],
+            "(seam, sharp, crease, weight) on the new edge, ccw false then true"
+        );
+    }
+
+    /// §9, *The new edge's data*: every flag is copied except selection.
+    #[test]
+    fn rotated_edge_passes_every_flag_but_selection_to_its_replacement() {
+        let copied = ElementFlags::HIDDEN
+            | ElementFlags::SMOOTH
+            | ElementFlags::TAG0
+            | ElementFlags::TAG1
+            | ElementFlags::TAG2;
+        let observed = [false, true].map(|ccw| {
+            let (mut mesh, shared, _) = two_quads(false);
+            mesh.edges.get_mut(shared).eflags = copied | ElementFlags::SELECTED;
+            let new_edge = mesh.edge_rotate(shared, ccw).expect("manifold quad pair");
+            mesh.edges.get(new_edge).eflags
+        });
+        assert_eq!(observed, [copied; 2], "ccw false then true");
+    }
+
+    /// §9: the new edge is created from `J`'s corner to `K`'s, while the old
+    /// edge still holds its storage slot. The right quad was built second, so
+    /// it is `J` for a backward step and `K` for a forward one.
+    #[test]
+    fn replacement_is_stored_from_the_first_faces_corner_in_a_slot_of_its_own() {
+        let observed = [false, true].map(|ccw| {
+            let (mut mesh, shared, [v0, _, _, v3, v4, v5]) = two_quads(false);
+            let new_edge = mesh.edge_rotate(shared, ccw).expect("manifold quad pair");
+            let expected = if ccw { [v3, v4] } else { [v5, v0] };
+            (
+                mesh.edges.get(new_edge).vertices == expected,
+                new_edge != shared,
+            )
+        });
+        assert_eq!(
+            observed,
+            [(true, true); 2],
+            "(stored endpoints in order, a key of its own), ccw false then true"
+        );
+    }
+
+    /// Every refusal returns `None` with the edge count, the disk cycles and
+    /// the clean edge index as they were, whichever step refuses.
+    #[test]
+    fn refused_rotation_leaves_the_edges_untouched() {
+        // Each row: the faces, and an extra wire edge if there is one. The
+        // edge to rotate is always 0–1.
+        let rows: [(&str, &[&[usize]], Option<[usize; 2]>); 5] = [
+            ("boundary edge", &[&[0, 1, 2]], None),
+            ("opposite-wound pair", &[&[0, 1, 2], &[0, 1, 3]], None),
+            (
+                "diagonal already joined",
+                &[&[0, 1, 2], &[1, 0, 3]],
+                Some([2, 3]),
+            ),
+            (
+                "both faces on the same corners",
+                &[&[0, 1, 2], &[1, 0, 2]],
+                None,
+            ),
+            // Vertices 2, 3 and 4 lie on both faces, off the shared edge, and
+            // no edge joins either pair of corners.
+            (
+                "faces that meet again",
+                &[&[0, 1, 2, 3, 4, 5], &[1, 0, 6, 10, 2, 7, 3, 8, 4, 9]],
+                None,
+            ),
+        ];
+        for (name, faces, wire) in rows {
+            for ccw in [false, true] {
+                let mut mesh = LoopMesh::new();
+                let verts: Vec<VertexKey> = (0..11)
+                    .map(|index| {
+                        let angle = index as f32 * 0.5;
+                        mesh.create_vertex(Vec3::new(angle.cos(), angle.sin(), 0.0))
+                    })
+                    .collect();
+                for corners in faces {
+                    let corners: Vec<VertexKey> =
+                        corners.iter().map(|&corner| verts[corner]).collect();
+                    mesh.face_create_verts(&corners, FaceCreateFlags::NONE);
+                }
+                if let Some([start, end]) = wire {
+                    mesh.create_edge([verts[start], verts[end]], EdgeCreateFlags::NONE);
+                }
+                let shared = mesh.query_edge_exists(verts[0], verts[1]).unwrap();
+                mesh.all_indices_ensure();
+                let edges_and_disks = |mesh: &LoopMesh| {
+                    let disks: Vec<Vec<EdgeKey>> = verts
+                        .iter()
+                        .map(|&vertex| mesh.iter_disk_edges(vertex).collect())
+                        .collect();
+                    (mesh.edge_count(), disks)
+                };
+                let before = edges_and_disks(&mesh);
+
+                assert_eq!(mesh.edge_rotate(shared, ccw), None, "{name}, ccw={ccw}");
+                assert_eq!(edges_and_disks(&mesh), before, "{name}, ccw={ccw}");
+                assert!(!mesh.is_edges_index_dirty(), "{name}, ccw={ccw}");
+                assert_eq!(mesh.face_count(), faces.len(), "{name}, ccw={ccw}");
+                mesh.validate_topology();
+            }
         }
     }
 }

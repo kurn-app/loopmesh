@@ -22,7 +22,8 @@ impl LoopMesh {
     /// [`Self::face_split`] with the SFME edge-reuse variant
     /// (RADIAL_EDGE_STRUCTURE.md §8.3.1). When `reuse_existing_edge` is set and
     /// `v1`–`v2` are already joined by an interior/wire edge, that edge is
-    /// adopted as the splitting diagonal instead of a duplicate being created.
+    /// adopted as the splitting diagonal, with its own attributes and flags,
+    /// instead of a duplicate being created.
     /// The reuse path can leave a duplicate sub-face; the caller is responsible
     /// for detecting and removing it.
     pub fn face_split_reusing(
@@ -72,9 +73,9 @@ impl LoopMesh {
             self.euler_split_face_make_edge_reusing(face, l_v1, l_v2, reuse_existing_edge);
 
         // Customdata interp: new_face copies the source face's CD and its
-        // stored normal, unrecomputed (`RADIAL_EDGE_STRUCTURE.md` §8.3). new_edge
-        // is a fresh interior diagonal — no source edge to inherit from, so it
-        // stays at default values.
+        // stored normal, unrecomputed (`RADIAL_EDGE_STRUCTURE.md` §8.3). Nothing
+        // is written to new_edge: one created here has no source edge to inherit
+        // from and stays at default values, and an adopted one keeps its own.
         self.face_attribs
             .copy_into(new_face.as_usize(), face.as_usize());
         let source_normal = self.faces.get(face).normal;

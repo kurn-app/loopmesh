@@ -171,7 +171,7 @@ impl LoopMesh {
         guards: GuardSet,
         result: &mut RotateEdgesResult,
     ) {
-        let input: HashSet<EdgeKey> = edges.iter().copied().collect();
+        let mut input: HashSet<EdgeKey> = edges.iter().copied().collect();
         // Edges that have rotated (the input edge handle is dead) — never
         // revisited. Plays the role of the §4.2 "sentinel" validity tag.
         let mut freed: HashSet<EdgeKey> = HashSet::new();
@@ -219,6 +219,9 @@ impl LoopMesh {
                 };
                 result.edges.push(new_edge);
                 freed.insert(edge);
+                // A later rotation can reissue this key to its new edge, which
+                // is not an input edge and must not count as one in §4.3's test.
+                input.remove(&edge);
                 rotated_total += 1;
 
                 // §4.2 re-evaluation: any input edge bordering the new edge's
