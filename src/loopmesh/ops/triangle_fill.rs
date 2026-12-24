@@ -7,7 +7,7 @@ use glam::{Vec2, Vec3};
 
 use super::triangle_fill_sweep::fill_net;
 use crate::loopmesh::*;
-use crate::triangulate::{axis_dominant_basis_negated, beautify_polygon_protected};
+use crate::triangulate::axis_dominant_basis_negated;
 
 /// §3.2 step 4: a fill normal, supplied or derived, whose squared length is not
 /// above this, NaN included, is replaced by +Z.
@@ -24,6 +24,12 @@ fn normalize_or_plus_z(vector: Vec3) -> Vec3 {
     } else {
         Vec3::Z
     }
+}
+
+/// Sort keys into storage order and drop repeats.
+fn put_in_storage_order<K: ElementKey + PartialEq>(keys: &mut Vec<K>) {
+    keys.sort_unstable_by_key(ElementKey::as_usize);
+    keys.dedup();
 }
 
 /// The input edges met so far at one vertex while the corners of §3.1 are
@@ -70,9 +76,13 @@ impl InputEdgesAtVertex {
 /// §1.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TriangleFillParams {
-    /// When set, rotate the fill's interior diagonals toward better-shaped
-    /// triangles after the raw fill (§6) and before any dissolve. Input edges
-    /// stay as they are.
+    /// When set, run [`LoopMesh::beautify_fill`] on the raw fill, with
+    /// [`BeautifyMethod::Area`], before any dissolve (§6).
+    ///
+    /// An edge with two faces, both fill faces, can rotate unless it is an input
+    /// edge. A rotation replaces the edge and both faces, even ones that were in
+    /// the mesh before the call. Their keys are then dead, or name another fill
+    /// edge or face.
     pub use_beauty: bool,
     /// When set, join the fill's faces across its fill edges into larger n-gons
     /// after the fill (§7).
@@ -92,7 +102,8 @@ pub struct TriangleFillParams {
 
 /// The `geom.out` of [`LoopMesh::triangle_fill`]: the fill faces and those of
 /// their sides that are not input edges, whether the fill created them or found
-/// them in the mesh (§5). After a dissolve pass, the joined faces and the fill
+/// them in the mesh (§5). A beauty pass puts the edges and faces it makes in place
+/// of those it removes (§6). After a dissolve pass, the joined faces and the fill
 /// edges left. Both lists are in storage order.
 #[derive(Clone, Debug, Default)]
 pub struct TriangleFillResult {
@@ -133,6 +144,9 @@ impl LoopMesh {
     /// - The faces already on the input edges vote once on the winding of the
     ///   whole call, unless the normal was supplied (§4).
     /// - `params.use_beauty` and `params.use_dissolve` refine the fill (§6, §7).
+    ///   Beauty can replace an edge or a face that was in the mesh before the call,
+    ///   if the fill uses it and it is not an input edge. The old key is then dead,
+    ///   or names another fill edge or face.
     ///   Of the edges and vertices, a dissolve removes only fill edges. A face
     ///   already on a fill edge is joined like the fill's own, and a refused join
     ///   can leave it reversed.
@@ -181,12 +195,8 @@ impl LoopMesh {
 
         // Every region is triangulated before any face is created: the §4 vote
         // is over all of them and must see only the faces the call started with.
-        let mut fill_triangles = self.triangle_fill_triangulate(
-            edges,
-            fill_normal,
-            params.use_beauty,
-            &mut accounted_edges,
-        );
+        let mut fill_triangles =
+            self.triangle_fill_triangulate(edges, fill_normal, &mut accounted_edges);
 
         // §4 — one decision for the call, and only for a derived normal.
         if normal_was_derived && self.triangle_fill_winding_vote(&accounted_edges, &fill_triangles)
@@ -216,15 +226,17 @@ impl LoopMesh {
         }
 
         interior_edges.sort_unstable_by_key(|edge| edge.as_usize());
+        if params.use_beauty {
+            self.triangle_fill_beautify(&mut interior_edges, &mut fill_faces);
+        }
         if params.use_dissolve {
             fill_faces = self.triangle_fill_dissolve(&interior_edges, fill_faces);
             // No edge is created while faces are joined, so a key that is still
             // live names the same fill edge.
             interior_edges.retain(|&edge| self.edges.try_get(edge).is_some());
         }
-        fill_faces.sort_unstable_by_key(|face| face.as_usize());
         // Two triangles on the same three vertices share one face.
-        fill_faces.dedup();
+        put_in_storage_order(&mut fill_faces);
         result.edges = interior_edges;
         result.faces = fill_faces;
         result
@@ -236,7 +248,6 @@ impl LoopMesh {
         &self,
         edges: &[EdgeKey],
         fill_normal: Vec3,
-        use_beauty: bool,
         input_edges: &mut HashSet<EdgeKey>,
     ) -> Vec<[VertexKey; 3]> {
         // §3.4 normalises the fill normal once more than §3.2 does. The frame's
@@ -264,28 +275,8 @@ impl LoopMesh {
             }));
         }
 
-        let mut fill = fill_net(&positions, &net);
-
-        if use_beauty {
-            for ends in &mut net {
-                ends.sort_unstable();
-            }
-            net.sort_unstable();
-            let is_input_side = |first: u32, second: u32| {
-                net.binary_search(&[first.min(second), first.max(second)])
-                    .is_ok()
-            };
-            for region in &fill.regions {
-                beautify_polygon_protected(
-                    &positions,
-                    &mut fill.triangles[region.clone()],
-                    is_input_side,
-                );
-            }
-        }
-
-        fill.triangles
-            .iter()
+        fill_net(&positions, &net)
+            .into_iter()
             .map(|triangle| triangle.map(|corner| vertices[corner as usize]))
             .collect()
     }
@@ -433,6 +424,37 @@ impl LoopMesh {
             }
         }
         total < 0
+    }
+
+    /// §6 beauty pass: rotate fill edges between two fill faces, and bring both
+    /// lists up to date. `fill_edges` comes in storage order and is left in it,
+    /// which settles ties; `fill_faces` is left in no particular order.
+    /// `fill_edges` stands for all the mesh's edges but the input ones, as no other
+    /// edge can rotate.
+    fn triangle_fill_beautify(
+        &mut self,
+        fill_edges: &mut Vec<EdgeKey>,
+        fill_faces: &mut Vec<FaceKey>,
+    ) {
+        let rotated = self.beautify_fill(
+            fill_faces,
+            fill_edges,
+            BeautifyFillOptions {
+                use_restrict_tag: false,
+                method: BeautifyMethod::Area,
+            },
+        );
+        if rotated.is_empty() {
+            return;
+        }
+        // Whatever the pass creates belongs to the fill and is reported if it is
+        // still there. So a listed key that is live names a fill edge or face, but
+        // it may have been reissued, and is then reported as well.
+        fill_edges.retain(|&edge| self.edges.try_get(edge).is_some());
+        fill_edges.extend(rotated.edges());
+        put_in_storage_order(fill_edges);
+        fill_faces.retain(|&face| self.faces.try_get(face).is_some());
+        fill_faces.extend(rotated.faces());
     }
 
     /// §7 dissolve pass: walk the fill edges, which the caller lists in storage
@@ -1799,14 +1821,14 @@ mod tests {
         mesh: &mut LoopMesh,
         verts: &[VertexKey],
         edges: &[EdgeKey],
-        use_dissolve: bool,
+        [use_beauty, use_dissolve]: [bool; 2],
     ) -> (Vec<String>, Vec<String>) {
         let result = mesh.triangle_fill(
             edges,
             &TriangleFillParams {
+                use_beauty,
                 use_dissolve,
                 normal: Some(Vec3::NEG_Z),
-                ..Default::default()
             },
         );
         mesh.validate_topology();
@@ -1837,7 +1859,7 @@ mod tests {
     fn worked_example_creates_faces_and_edges_in_order() {
         // §1.2.4 gives the faces, and §5 the fill edges and their stored ends.
         let (mut mesh, verts, edges) = worked_example(None);
-        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, false);
+        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, [false; 2]);
         assert_eq!(faces, ["CAp", "pAB", "Cpr", "qpB", "rqB", "CrB"]);
         assert_eq!(fill_edges, ["pC", "Ap", "Bp", "rC", "Bq", "Br"]);
     }
@@ -1856,7 +1878,7 @@ mod tests {
         for face in scrap {
             mesh.face_kill(face);
         }
-        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, false);
+        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, [false; 2]);
         assert_eq!(faces, ["pAB", "CAp", "Cpr", "qpB", "rqB", "CrB"]);
         assert_eq!(fill_edges, ["Cr", "pC", "Ap", "Bp", "Bq", "Br"]);
     }
@@ -1870,7 +1892,7 @@ mod tests {
         // Br would leave two separate rims.
         let observed = [None, Some([2, 5])].map(|older_edge| {
             let (mut mesh, verts, edges) = worked_example(older_edge);
-            let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, true);
+            let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, [false, true]);
             let mut corner_sets: Vec<String> = faces
                 .iter()
                 .map(|face| {
@@ -1886,6 +1908,182 @@ mod tests {
         assert_eq!(observed[0].1, ["rC", "Bq"]);
         assert_eq!(observed[1].0, ["ABCpr", "ABpqr"]);
         assert_eq!(observed[1].1, ["Ap", "Br"]);
+    }
+
+    #[test]
+    fn a_dissolve_walks_the_edges_beauty_leaves() {
+        // §6: only B–p rotates, onto a new edge q–A stored after the rest. §7 then
+        // walks pC Ap rC Bq Br qA. The first three joins make C A q p r B, Bq the
+        // quad q A B r, and the last two edges, which these share, are refused.
+        let (mut mesh, verts, edges) = worked_example(None);
+        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, [true, false]);
+        assert_eq!(faces, ["CAp", "BqA", "Cpr", "rqB", "CrB", "qpA"]);
+        assert_eq!(fill_edges, ["pC", "Ap", "rC", "Bq", "Br", "qA"]);
+
+        let (mut mesh, verts, edges) = worked_example(None);
+        let (faces, fill_edges) = worked_example_fill(&mut mesh, &verts, &edges, [true; 2]);
+        let mut side_counts: Vec<usize> = faces.iter().map(String::len).collect();
+        side_counts.sort_unstable();
+        assert_eq!(side_counts, [4, 6]);
+        assert_eq!(fill_edges, ["Br", "qA"]);
+    }
+
+    /// The edges of `mesh` that are not in `input`, in storage order.
+    fn edges_outside(mesh: &LoopMesh, input: &[EdgeKey]) -> Vec<EdgeKey> {
+        let mut edges = mesh.edge_keys();
+        edges.retain(|edge| !input.contains(edge));
+        edges
+    }
+
+    #[test]
+    fn beauty_rotates_tied_edges_in_storage_order() {
+        // §6: the raw fill is (3,2,1) (3,1,0) (4,3,0) (4,0,5). Its edges 1-3 and
+        // 0-4 tie, and of two tied edges the later one in storage rotates first.
+        // The second rotation then puts its edge and one face where the first left
+        // room, so the order shows. An older wire 0-4 is stored ahead of 1-3.
+        let ring = [
+            (2.0, 0.0),
+            (4.0, 2.0),
+            (2.0, 4.0),
+            (-2.0, 0.0),
+            (-4.0, -2.0),
+            (-2.0, -4.0),
+        ]
+        .map(|(x, y)| Vec3::new(x, y, 0.0));
+        let sides = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]];
+        let beautified = [None, Some([0, 4])].map(|wire| {
+            let endpoints: Vec<[usize; 2]> = sides.into_iter().chain(wire).collect();
+            let (mut mesh, verts, edges) = wire_mesh(&ring, &endpoints);
+            let input = &edges[..sides.len()];
+            let result = mesh.triangle_fill(
+                input,
+                &TriangleFillParams {
+                    use_beauty: true,
+                    normal: Some(Vec3::NEG_Z),
+                    ..Default::default()
+                },
+            );
+            mesh.validate_topology();
+            assert_eq!(result.faces(), mesh.face_keys());
+            assert_eq!(result.edges(), edges_outside(&mesh, input));
+            let edge_ends: Vec<Vec<usize>> = result
+                .edges()
+                .iter()
+                .map(|&edge| vertex_indices(&verts, &mesh.edge_vert_keys(edge)))
+                .collect();
+            (face_corners(&mesh, &verts, result.faces()), edge_ends)
+        });
+        assert_eq!(
+            beautified[0].0,
+            [[1, 0, 2], [0, 5, 3], [0, 3, 2], [5, 4, 3]]
+        );
+        assert_eq!(beautified[0].1, [[0, 3], [0, 2], [5, 3]]);
+        assert_eq!(
+            beautified[1].0,
+            [[1, 0, 2], [5, 4, 3], [0, 5, 3], [0, 3, 2]]
+        );
+        assert_eq!(beautified[1].1, [[5, 3], [0, 3], [0, 2]]);
+    }
+
+    #[test]
+    fn beauty_keeps_an_input_edge_between_two_fill_faces() {
+        // §6: the long diagonal rotates when it is a fill edge
+        // (`use_beauty_rotates_interior_diagonal`). Here it is an input edge.
+        let mut mesh = LoopMesh::new();
+        let quad = thin_quad_ring(&mut mesh);
+        let edges = [[1, 3], [0, 1], [1, 2], [2, 3], [3, 0]].map(|[start, end]| {
+            mesh.create_edge([quad[start], quad[end]], EdgeCreateFlags::NO_DUPLICATE)
+        });
+        let result = mesh.triangle_fill(
+            &edges,
+            &TriangleFillParams {
+                use_beauty: true,
+                normal: Some(Vec3::NEG_Z),
+                ..Default::default()
+            },
+        );
+        mesh.validate_topology();
+        assert_eq!(
+            mesh.query_edge_exists(quad[1], quad[3]),
+            Some(edges[0]),
+            "the input diagonal stays"
+        );
+        assert_eq!(mesh.edge_loop_keys(edges[0]).len(), 2);
+        assert!(result.edges().is_empty());
+        assert_eq!(result.faces().len(), 2);
+    }
+
+    #[test]
+    fn beauty_replaces_an_edge_and_a_face_that_were_already_there() {
+        // §6: a diagonal and a face the fill finds rotate like its own. The face it
+        // creates is on the diagonal's radial entry, so both new faces take that
+        // one's data, and one of them takes the found face's key.
+        let mut mesh = LoopMesh::new();
+        let quad = thin_quad_ring(&mut mesh);
+        let found_edge = mesh.create_edge([quad[1], quad[3]], EdgeCreateFlags::NO_DUPLICATE);
+        let ring = QUAD_RING.map(|[start, end]| {
+            mesh.create_edge([quad[start], quad[end]], EdgeCreateFlags::NO_DUPLICATE)
+        });
+        let found_face =
+            mesh.face_create_verts(&[quad[3], quad[1], quad[2]], FaceCreateFlags::NO_DUPLICATE);
+        mesh.set_face_material_index(found_face, 3);
+
+        let result = mesh.triangle_fill(
+            &ring,
+            &TriangleFillParams {
+                use_beauty: true,
+                normal: Some(Vec3::NEG_Z),
+                ..Default::default()
+            },
+        );
+        mesh.validate_topology();
+
+        assert!(mesh.edges.try_get(found_edge).is_none());
+        assert_eq!(result.edges(), edges_outside(&mesh, &ring));
+        assert_eq!(
+            result
+                .edges()
+                .iter()
+                .map(|&edge| mesh.edge_vert_keys(edge))
+                .collect::<Vec<_>>(),
+            [[quad[0], quad[2]]]
+        );
+        assert_eq!(result.faces(), mesh.face_keys());
+        assert_eq!(result.faces()[0], found_face);
+        assert_eq!(
+            face_corners(&mesh, &quad, result.faces()),
+            [[3, 0, 2], [0, 1, 2]]
+        );
+        for &face in result.faces() {
+            assert_eq!(mesh.face_material_index(face), 0);
+        }
+    }
+
+    #[test]
+    fn beauty_rotates_the_faces_the_vote_has_turned() {
+        // §6: the pass sees the faces after the §4 vote. The derived normal is −Z,
+        // and the four side faces run their edges as that fill would, so the raw
+        // fill is (1,3,2) (1,0,3) and its one diagonal rotates from there.
+        let kite =
+            [(0.0, -1.0), (-3.0, 0.0), (0.0, 0.5), (3.0, 0.0)].map(|(x, y)| Vec3::new(x, y, 0.0));
+        let (mut mesh, verts, edges) = wire_mesh(&kite, &QUAD_RING);
+        for [start, end] in QUAD_RING {
+            raise_side_face(&mut mesh, verts[start], verts[end]);
+        }
+        assert_eq!(mesh.triangle_fill_derive_normal(&edges), Vec3::NEG_Z);
+        let result = mesh.triangle_fill(
+            &edges,
+            &TriangleFillParams {
+                use_beauty: true,
+                ..Default::default()
+            },
+        );
+        mesh.validate_topology();
+        assert_eq!(
+            face_corners(&mesh, &verts, result.faces()),
+            [[1, 0, 2], [0, 3, 2]]
+        );
+        assert_eq!(fill_facing(&mesh, result.faces(), Vec3::Z), Facing::Along);
     }
 
     /// A fill whose sides find older edges. An edge listed in `older` is created
@@ -2216,10 +2414,22 @@ mod tests {
                 .collect();
             for use_beauty in [false, true] {
                 let (mut mesh, _, edges) = wire_mesh(&positions, &endpoints);
-                let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, use_beauty);
+                let result = mesh.triangle_fill(
+                    &edges,
+                    &TriangleFillParams {
+                        use_beauty,
+                        use_dissolve: false,
+                        normal: Some(Vec3::Z),
+                    },
+                );
+                mesh.validate_topology();
+                let faces = result.faces();
                 let distinct: std::collections::HashSet<FaceKey> = faces.iter().copied().collect();
                 assert_eq!(distinct.len(), faces.len(), "each fill face is listed once");
                 assert_eq!(mesh.face_count(), faces.len());
+                if use_beauty {
+                    assert_eq!(result.edges(), edges_outside(&mesh, &edges));
+                }
             }
         }
     }

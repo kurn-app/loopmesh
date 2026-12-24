@@ -36,23 +36,16 @@ const LEVEL_SLOPE: f32 = 1.0e10;
 /// Ends a fan's linked list.
 const NO_EDGE: u32 = u32::MAX;
 
-/// The triangles of a filled net, in the order the sweep emitted them. One that
-/// names a vertex twice is left out, as no valid face has its corners.
-#[derive(Default)]
-pub(super) struct NetFill {
-    /// Indices of the caller's vertices, as left end, apex and right end:
-    /// clockwise with `x` to the right and `y` up.
-    pub(super) triangles: Vec<[u32; 3]>,
-    /// Each region's span of `triangles`, in sweep order.
-    pub(super) regions: Vec<Range<usize>>,
-}
-
 /// Fill the regions bounded by `edges`, whose pairs must each name two different
 /// vertices.
 ///
+/// The triangles are in the order the sweep emits them. Each names its left end,
+/// apex and right end: clockwise with `x` to the right and `y` up. One that names
+/// a vertex twice is left out, as no valid face has its corners.
+///
 /// `positions` lists the vertices in visit order (§3.1), each an end of some edge.
 /// Components are numbered and vertices at one position are taken in that order.
-pub(super) fn fill_net(positions: &[Vec2], edges: &[[u32; 2]]) -> NetFill {
+pub(super) fn fill_net(positions: &[Vec2], edges: &[[u32; 2]]) -> Vec<[u32; 3]> {
     debug_assert!(edges.iter().all(|[first, second]| first != second));
 
     let mut edge_counts = vec![0u32; positions.len()];
@@ -60,7 +53,7 @@ pub(super) fn fill_net(positions: &[Vec2], edges: &[[u32; 2]]) -> NetFill {
         edge_counts[end as usize] += 1;
     }
     if edge_counts.iter().any(|&count| count >= EDGE_COUNT_LIMIT) {
-        return NetFill::default();
+        return Vec::new();
     }
 
     let mut groups = VertexGroups::new(positions.len());
@@ -385,21 +378,15 @@ impl Sweep {
         sweep
     }
 
-    fn run(mut self) -> NetFill {
+    fn run(mut self) -> Vec<[u32; 3]> {
         let regions = std::mem::take(&mut self.regions);
-        let mut triangle_spans = Vec::with_capacity(regions.len());
         for region in &regions {
-            let start = self.triangles.len();
             self.sweep_region(region);
-            triangle_spans.push(start..self.triangles.len());
         }
         for corner in self.triangles.iter_mut().flatten() {
             *corner = self.vertices[*corner as usize];
         }
-        NetFill {
-            triangles: self.triangles,
-            regions: triangle_spans,
-        }
+        self.triangles
     }
 
     fn sweep_region(&mut self, region: &Region) {
@@ -695,8 +682,7 @@ mod tests {
         .map(Vec2::from);
         let edges = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [0, 3]];
         let fill = fill_net(&positions, &edges);
-        assert_eq!(fill.triangles, [[1, 2, 3], [4, 3, 1], [1, 3, 0]]);
-        assert_eq!(fill.regions, [0..3]);
+        assert_eq!(fill, [[1, 2, 3], [4, 3, 1], [1, 3, 0]]);
     }
 
     #[test]
@@ -722,13 +708,12 @@ mod tests {
             [0, 5],
         ];
         let fill = fill_net(&positions, &edges);
-        assert!(fill.triangles.iter().all(|[left, _, right]| left != right));
+        assert!(fill.iter().all(|[left, _, right]| left != right));
         assert_eq!(
-            fill.triangles.len(),
+            fill.len(),
             2 * positions.len() - 1,
             "the sweep stops at twice the vertex count, one triangle left out"
         );
-        assert_eq!(fill.regions, [0..fill.triangles.len()]);
     }
 
     // The nets below have loose ends, which snap as §1.2.2 says.
@@ -741,7 +726,7 @@ mod tests {
         (outline, sides): ([(f32, f32); 4], [[u32; 2]; 4]),
         vertices: &[(f32, f32)],
         edges: &[[u32; 2]],
-    ) -> NetFill {
+    ) -> Vec<[u32; 3]> {
         let positions: Vec<Vec2> = outline
             .iter()
             .chain(vertices)
@@ -754,12 +739,12 @@ mod tests {
     fn a_loose_end_splits_the_side_it_touches() {
         let square = (SQUARE, SQUARE_SIDES);
         let fill = fill_outline_with(square, &[(4.0, 1.0)], &[[0, 4]]);
-        assert_eq!(fill.triangles, [[0, 3, 2], [0, 2, 4], [0, 4, 1]]);
+        assert_eq!(fill, [[0, 3, 2], [0, 2, 4], [0, 4, 1]]);
 
         // The second end is on the chord that the first one makes.
         let fill = fill_outline_with(square, &[(4.0, 2.0), (2.0, 1.0)], &[[0, 4], [3, 5]]);
         assert_eq!(
-            fill.triangles,
+            fill,
             [[0, 3, 5], [5, 3, 2], [5, 2, 4], [5, 4, 1], [0, 5, 1]]
         );
     }
@@ -771,7 +756,7 @@ mod tests {
             &[(-1.0e-5, 1.0), (0.0, 1.0)],
             &[[3, 4], [2, 5]],
         );
-        assert_eq!(fill.triangles, [[0, 3, 5], [5, 3, 2], [5, 2, 1], [0, 5, 1]]);
+        assert_eq!(fill, [[0, 3, 5], [5, 3, 2], [5, 2, 1], [0, 5, 1]]);
     }
 
     #[test]
@@ -787,7 +772,7 @@ mod tests {
         ] {
             let sides = [[0, 1], side, [2, 3], [3, 0]];
             let fill = fill_outline_with((outline, sides), &[loose_end], &[[0, 4]]);
-            assert_eq!(&fill.triangles, expected, "{loose_end:?} on {side:?}");
+            assert_eq!(&fill, expected, "{loose_end:?} on {side:?}");
         }
     }
 
@@ -799,7 +784,7 @@ mod tests {
             &[(2.0, 2.0), (0.500014, 0.499986)],
             &[[4, 0], [1, 5]],
         );
-        assert_eq!(fill.triangles, [[0, 3, 2], [0, 2, 5], [5, 2, 1], [0, 5, 1]]);
+        assert_eq!(fill, [[0, 3, 2], [0, 2, 5], [5, 2, 1], [0, 5, 1]]);
     }
 
     #[test]
@@ -836,7 +821,7 @@ mod tests {
         // are in the ring's region and its hole is filled.
         let fill = fill_beside_ring(4.00001, None);
         assert_eq!(
-            fill.triangles,
+            fill,
             [
                 [5, 8, 11],
                 [11, 8, 7],
@@ -850,11 +835,10 @@ mod tests {
                 [0, 2, 1],
             ]
         );
-        assert_eq!(fill.regions, [0..10]);
 
         let fill = fill_beside_ring(4.5, Some((4.0, 5.0)));
         assert_eq!(
-            fill.triangles,
+            fill,
             [
                 [0, 3, 2],
                 [0, 2, 1],
@@ -867,7 +851,6 @@ mod tests {
                 [5, 10, 6],
             ]
         );
-        assert_eq!(fill.regions, [0..2, 2..9]);
     }
 
     #[test]
@@ -883,7 +866,7 @@ mod tests {
             &[[4, 5], [5, 6], [6, 4], [0, 7]],
         );
         assert_eq!(
-            fill.triangles,
+            fill,
             [
                 [0, 3, 6],
                 [6, 3, 2],
