@@ -818,12 +818,7 @@ impl LoopMesh {
         corners: &[VertexKey],
         source_loops: &[Option<LoopKey>],
     ) -> FaceKey {
-        let mut edges: SmallVec<[EdgeKey; 4]> = SmallVec::new();
-        for i in 0..corners.len() {
-            let ends = [corners[i], corners[(i + 1) % corners.len()]];
-            edges.push(self.create_edge(ends, EdgeCreateFlags::NO_DUPLICATE));
-        }
-        let face = self.face_create(corners, &edges, FaceCreateFlags::NONE);
+        let face = self.face_create_verts(corners, FaceCreateFlags::NONE);
 
         if !self.loop_attribs.is_empty() {
             let band_loops: SmallVec<[LoopKey; 4]> = self.iter_face_loops(face).collect();
