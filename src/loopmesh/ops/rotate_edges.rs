@@ -33,9 +33,9 @@ struct GuardSet {
     degenerate: bool,
 }
 
-/// The set of edges produced by successful rotations (§6). Reported as an
-/// order-insensitive set: each entry is the *new* edge of one rotation, never
-/// the (now-dangling) input edge.
+/// The edges produced by successful rotations, in storage order (§6). Each
+/// entry is the *new* edge of one rotation. Its key can equal that of an input
+/// edge that rotated earlier in the call, whose slot it took.
 #[derive(Clone, Debug, Default)]
 pub struct RotateEdgesResult {
     edges: Vec<EdgeKey>,
@@ -139,12 +139,15 @@ impl LoopMesh {
             self.rotate_edges_simple(edges, use_ccw, guards, &mut result);
         }
 
+        result.edges.sort_unstable_by_key(|edge| edge.as_usize());
         result
     }
 
     /// §4.1 — the simple sweep for a disjoint selection (no two input edges
-    /// share a face). A single straight pass in input-slot order; the
-    /// rotations do not interact, so the order is irrelevant to the result.
+    /// share a face). A single straight pass in input order, each edge tried
+    /// once. The order decides which storage slots the new edges and faces take.
+    /// It also decides which edges rotate when the target diagonal of one is
+    /// another input edge, or is the target of another.
     fn rotate_edges_simple(
         &mut self,
         edges: &[EdgeKey],
@@ -1149,6 +1152,21 @@ mod tests {
             (mesh.vertex_count(), mesh.edge_count(), mesh.face_count()),
             counts
         );
+    }
+
+    /// §6 — the example of three disjoint edges, passed in the order they were
+    /// created: the first new edge goes to the end of the edges, and each later
+    /// one takes the slot of the edge rotated before it.
+    #[test]
+    fn edges_out_is_in_storage_order() {
+        let mut mesh = LoopMesh::new();
+        let patches = [(); 3].map(|_| two_tris_shared_diagonal(&mut mesh));
+        let diagonals = patches.map(|[v0, _, v2, _]| edge_between(&mesh, v0, v2));
+
+        let out = mesh.rotate_edges(&diagonals, true);
+
+        let new_edge_of = |patch: usize| edge_between(&mesh, patches[patch][1], patches[patch][3]);
+        assert_eq!(out.edges(), [1, 2, 0].map(new_edge_of));
     }
 
     /// §6 — `edges.out` carries one live new edge per successful rotation and

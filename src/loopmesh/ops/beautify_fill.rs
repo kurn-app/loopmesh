@@ -105,8 +105,7 @@ pub struct BeautifyFillOptions {
 
 /// The `geom.out` slot (BEAUTIFY_FILL.md §1 / §7): every edge that was actually
 /// rotated, plus the two faces flanking each such edge, as they stand at the end.
-/// Each appears once. The edges follow the order in which the edges they replaced
-/// were passed, and the faces follow the edges.
+/// Each appears once, and each list is in storage order.
 #[derive(Clone, Debug, Default)]
 pub struct BeautifyFillResult {
     edges: Vec<EdgeKey>,
@@ -205,8 +204,9 @@ impl LoopMesh {
     /// ignored, §3 gate 3); `edges` is the set of edges *allowed* to rotate
     /// (any edge omitted is a constraint edge and is never touched, §6.1).
     /// Returns the `geom.out` set: every rotated edge plus its two flanking
-    /// faces (§7). An already-optimal patch rotates nothing and returns an
-    /// empty result (§8).
+    /// faces (§7). A key in `faces` may be dead on return, or name another
+    /// triangle. An already-optimal patch rotates nothing and returns an empty
+    /// result (§8).
     pub fn beautify_fill(
         &mut self,
         faces: &[FaceKey],
@@ -308,16 +308,16 @@ impl LoopMesh {
         // §7 geom.out — read once, at the end: a later rotation may have replaced
         // the faces beside an edge, or the edge itself.
         let mut result = BeautifyFillResult::default();
-        let mut reported: HashSet<FaceKey> = HashSet::new();
         for candidate in candidates.iter().filter(|c| c.visited.has_rotated()) {
             result.edges.push(candidate.edge);
             let flanking = self
                 .beautify_flanking_faces(candidate.edge)
                 .expect("rotated edge is 2-manifold");
-            result
-                .faces
-                .extend(flanking.into_iter().filter(|&face| reported.insert(face)));
+            result.faces.extend(flanking);
         }
+        result.edges.sort_unstable_by_key(|edge| edge.as_usize());
+        result.faces.sort_unstable_by_key(|face| face.as_usize());
+        result.faces.dedup();
         result
     }
 
@@ -1071,6 +1071,60 @@ mod tests {
         assert!(!visited.may_rotate(other), "the start has been entered too");
     }
 
+    /// §7 — `geom.out` lists the edges and then the faces, each in storage order.
+    /// Three disjoint strips are passed in the order they were built and rotate in
+    /// the order 1, 2, 0, the largest first. The first new diagonal and the first
+    /// kept half go to the end. Each later diagonal takes the slot of the one
+    /// killed before it, and each later kept half the slot the strip before left
+    /// free, that of its face on the radial entry (`RADIAL_EDGE_STRUCTURE.md` §9,
+    /// "Edge rotate").
+    #[test]
+    fn geom_out_is_in_storage_order() {
+        let mut mesh = LoopMesh::new();
+        let strips = [1.0, 3.0, 2.0].map(|scale| {
+            [(-3.0, 0.0), (0.0, -0.6), (3.0, 0.0), (0.0, 0.6)]
+                .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0) * scale))
+        });
+        let mut faces = Vec::new();
+        for [v0, v1, v2, v3] in strips {
+            faces.push(tri(&mut mesh, [v0, v1, v2]));
+            faces.push(tri(&mut mesh, [v0, v2, v3]));
+        }
+        let diagonals = strips.map(|[v0, _, v2, _]| edge_between(&mesh, v0, v2));
+
+        let out = mesh.beautify_fill(&faces, &diagonals, BeautifyFillOptions::default());
+
+        // Vertex `4 * strip + corner`, as the strips were created.
+        let edges: Vec<(u32, u32)> = out
+            .edges()
+            .map(|&edge| {
+                let [from, to] = mesh.edge_vertices(edge);
+                sorted_pair(from, to)
+            })
+            .collect();
+        let corners: Vec<Vec<u32>> = out
+            .faces()
+            .map(|&face| mesh.face_vert_keys(face).iter().map(|key| key.0).collect())
+            .collect();
+        assert_eq!(
+            (edges, corners),
+            (
+                vec![(9, 11), (1, 3), (5, 7)],
+                // Slots 0, 2, 3, 4, 5 and 6.
+                [
+                    [2, 3, 1],
+                    [6, 7, 5],
+                    [11, 8, 9],
+                    [10, 11, 9],
+                    [3, 0, 1],
+                    [7, 4, 5],
+                ]
+                .map(|corners| corners.to_vec())
+                .to_vec()
+            )
+        );
+    }
+
     /// §3 gate 4 — the diagonal `0-5` wants already exists as `1-6` when the
     /// worklist is seeded, and has rotated away to `2-4` by the time `0-5` is
     /// popped, so `0-5` rotates.
@@ -1142,7 +1196,8 @@ mod tests {
             triangles(&reported_faces),
             [[0, 1, 6], [1, 2, 5], [1, 5, 6], [2, 4, 5], [2, 4, 6]]
         );
-        // In the order of the edges they replaced: `0-5`, `1-4`, `1-6`.
+        // `1-6` rotates first, so `2-4` is stored last. `0-5` follows and its
+        // new `1-6` takes the freed slot, and `2-5` then takes that of `0-5`.
         let reported_edges: Vec<(u32, u32)> = out
             .edges()
             .map(|&edge| {
@@ -1150,7 +1205,7 @@ mod tests {
                 sorted_pair(from, to)
             })
             .collect();
-        assert_eq!(reported_edges, [(1, 6), (2, 5), (2, 4)]);
+        assert_eq!(reported_edges, [(2, 5), (1, 6), (2, 4)]);
     }
 
     /// §5.3 — the boundary of the quad `s, b, t, a` after its diagonal `s-t`
@@ -1231,7 +1286,8 @@ mod tests {
 
             let out = mesh.beautify_fill(&faces, &edges, BeautifyFillOptions::default());
 
-            // In the order of the edges they replaced.
+            // `a-b` is stored last, `b-y` in the slot of `s-t` and `x-y` in that
+            // of `t-a`.
             let rotated: Vec<(u32, u32)> = out
                 .edges()
                 .map(|&edge| {

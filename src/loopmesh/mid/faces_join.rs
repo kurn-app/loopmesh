@@ -53,9 +53,12 @@ impl LoopMesh {
     /// dissolve-family operator and `edge_rotate` are built on: it constructs
     /// the union, so every edge of the union's perimeter takes the union's loop
     /// as its radial **entry**, and the donor rules that read the entry as a
-    /// face-age channel depend on it. The union keeps `donor`'s handle,
-    /// per-face attributes and stored normal (§9 seeds the union from the
-    /// caller's first face).
+    /// face-age channel depend on it. The union copies `donor`'s flags, selection
+    /// included, and its per-face attributes and stored normal (§9 seeds the union
+    /// from the caller's first face).
+    ///
+    /// Both input handles are dead on return. The union is allocated before
+    /// either is freed, so it takes the slot of neither (§9, "Storage slots").
     pub fn faces_join_pair(
         &mut self,
         donor: FaceKey,
@@ -75,7 +78,33 @@ impl LoopMesh {
         edge: EdgeKey,
         doomed_loops: [LoopKey; 2],
     ) -> FaceKey {
-        let union = self.euler_join_at_loops(donor, absorbed, edge, doomed_loops);
+        // §9, "Storage slots": the face on the edge's radial entry is freed first,
+        // whichever of the two is the donor. The splice empties the radial cycle.
+        let donor_is_entry = self
+            .edge_radial_entry(edge)
+            .is_some_and(|entry| self.loops.get(entry).face == donor);
+
+        let source = self.faces.get(donor);
+        let (eflags, normal) = (source.eflags, source.normal);
+        let first_edge_loop = source.first_edge_loop;
+        let union = self.alloc_empty_face(first_edge_loop);
+        let union_face = self.faces.get_mut(union);
+        union_face.eflags = eflags;
+        union_face.normal = normal;
+        // Swapped, not copied: a copy can allocate for text and sparse layers, and
+        // `donor` has no more use for its values.
+        self.face_attribs
+            .swap_slots(union.as_usize(), donor.as_usize());
+
+        self.euler_join_splice_into(union, [donor, absorbed], edge, doomed_loops);
+        let (freed_first, freed_second) = if donor_is_entry {
+            (donor, absorbed)
+        } else {
+            (absorbed, donor)
+        };
+        self.remove_face_slab_entry(freed_first);
+        self.remove_face_slab_entry(freed_second);
+
         self.face_seat_perimeter_as_constructed(union);
         union
     }
@@ -1392,6 +1421,53 @@ mod tests {
             "the union spans the region's boundary, and the chord is not on it"
         );
         mesh.validate_topology();
+    }
+
+    /// `RADIAL_EDGE_STRUCTURE.md` §9, "Storage slots": the union takes a slot of
+    /// its own, and the face on the shared edge's radial entry is freed first,
+    /// whichever face is the donor. The next two faces take the freed slots, the
+    /// last freed first. The union still starts at the donor's first corner.
+    #[test]
+    fn faces_join_pair_takes_a_new_slot_and_frees_the_entry_face_first() {
+        let observed = [[0, 1], [1, 0]].map(|[donor, absorbed]| {
+            let mut mesh = LoopMesh::new();
+            let (verts, faces) = build_grid_3x3(&mut mesh);
+            mesh.set_face_material_index(faces[donor], 5);
+            let shared = mesh.query_edge_exists(verts[1], verts[5]).unwrap();
+            assert_eq!(
+                mesh.loop_face(mesh.edge_radial_entry(shared).unwrap()),
+                faces[1]
+            );
+
+            let union = mesh
+                .faces_join_pair(faces[donor], faces[absorbed], shared)
+                .expect("two quads on one edge");
+            mesh.validate_topology();
+            let corners: Vec<usize> = mesh
+                .face_vert_keys(union)
+                .iter()
+                .map(|corner| verts.iter().position(|vertex| vertex == corner).unwrap())
+                .collect();
+            let next_slots = [(); 2].map(|_| {
+                let ring = [verts[10], verts[11], verts[15]];
+                mesh.face_create_verts(&ring, FaceCreateFlags::NONE)
+                    .as_usize()
+            });
+            (
+                union.as_usize(),
+                corners,
+                mesh.face_material_index(union),
+                next_slots,
+            )
+        });
+        assert_eq!(
+            observed,
+            [
+                (9, vec![0, 1, 2, 6, 5, 4], 5, [0, 1]),
+                (9, vec![1, 2, 6, 5, 4, 0], 5, [0, 1]),
+            ],
+            "(union's slot, its corners, its material, the next two slots), donor 0 then 1"
+        );
     }
 
     /// The consequence the dissolve family's customdata flow rests on

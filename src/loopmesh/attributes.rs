@@ -302,7 +302,7 @@ impl ElementAttributes {
 
     /// Resize every bucket to `key_watermark`, default-filling new slots, so
     /// every registered layer keeps one slot per live element after the slab
-    /// grows. The single place that must enumerate every bucket type.
+    /// grows.
     ///
     /// Private on purpose: growing is *not* sufficient at an element-creation
     /// site (see [`mint_slot`](Self::mint_slot)), and a mint path that reached
@@ -1246,6 +1246,51 @@ impl ElementAttributes {
         }
         for family in &mut self.sparse_families {
             copy_row_within(&mut family.rows, dst_slot, src_slot);
+        }
+    }
+
+    /// Exchange the values of two slots in every layer and sparse family,
+    /// without allocating.
+    pub(crate) fn swap_slots(&mut self, slot_a: usize, slot_b: usize) {
+        // Destructured so that a new bucket type does not compile until it is
+        // swapped too.
+        let Self {
+            attributes: _,
+            attributes_bool,
+            attributes_u8,
+            attributes_i32,
+            attributes_u32,
+            attributes_f32,
+            attributes_f64,
+            attributes_vec2,
+            attributes_vec3,
+            attributes_vec4,
+            attributes_vec4u8,
+            attributes_string,
+            sparse_families,
+        } = self;
+        macro_rules! swap_in {
+            ($($buckets:ident),* $(,)?) => {
+                $(for values in $buckets {
+                    values.swap(slot_a, slot_b);
+                })*
+            };
+        }
+        swap_in!(
+            attributes_bool,
+            attributes_u8,
+            attributes_i32,
+            attributes_u32,
+            attributes_f32,
+            attributes_f64,
+            attributes_vec2,
+            attributes_vec3,
+            attributes_vec4,
+            attributes_vec4u8,
+            attributes_string,
+        );
+        for family in sparse_families {
+            family.rows.swap(slot_a, slot_b);
         }
     }
 

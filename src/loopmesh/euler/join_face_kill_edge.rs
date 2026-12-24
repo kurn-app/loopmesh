@@ -120,6 +120,23 @@ impl LoopMesh {
         edge: EdgeKey,
         doomed_loops: [LoopKey; 2],
     ) -> FaceKey {
+        self.euler_join_splice_into(f1, [f1, f2], edge, doomed_loops);
+        self.remove_face_slab_entry(f2);
+        f1
+    }
+
+    /// The loop and edge surgery of [`Self::euler_join_at_loops`]: hands every
+    /// remaining loop of `f1` and `f2` to `union`, with the first loop `f1` had,
+    /// and frees the doomed loops and `edge`. `union` is `f1` itself or a face
+    /// without loops of its own. The caller frees the input faces that are not
+    /// `union`; until then they name loops they no longer own.
+    pub(crate) fn euler_join_splice_into(
+        &mut self,
+        union: FaceKey,
+        [f1, f2]: [FaceKey; 2],
+        edge: EdgeKey,
+        doomed_loops: [LoopKey; 2],
+    ) {
         let [l_f1, l_f2] = doomed_loops;
         debug_assert_eq!(self.loops.get(l_f1).face, f1);
         debug_assert_eq!(self.loops.get(l_f2).face, f2);
@@ -138,10 +155,14 @@ impl LoopMesh {
         self.loops.get_mut(l_f1_next).face_loop_links.prev = l_f2_prev;
         self.loops.get_mut(l_f2_prev).face_loop_links.next = l_f1_next;
 
-        // If f1's first_edge_loop was l_f1 (about to be killed), advance it.
-        if self.faces.get(f1).first_edge_loop == l_f1 {
-            self.faces.get_mut(f1).first_edge_loop = l_f1_next;
-        }
+        // The union starts at f1's first loop, or at the one after it if that is
+        // l_f1 (about to be killed).
+        let f1_first = self.faces.get(f1).first_edge_loop;
+        let new_first = if f1_first == l_f1 {
+            l_f1_next
+        } else {
+            f1_first
+        };
 
         // ---- Remove l_f1 and l_f2 from edge's radial cycle (the edge will
         //      be killed below, but we still want consistent intermediate state). ----
@@ -149,14 +170,15 @@ impl LoopMesh {
         self.face_loop_disconnect_edge(l_f2);
 
         // ---- Re-stamp face pointers across the merged cycle. ----
-        let new_first = self.faces.get(f1).first_edge_loop;
         let merged_loops: Vec<LoopKey> = self.face_loop_iter(new_first).collect();
         for &l in &merged_loops {
-            self.loops.get_mut(l).face = f1;
+            self.loops.get_mut(l).face = union;
         }
-        self.faces.get_mut(f1).len = merged_loops.len() as u32;
+        let union_face = self.faces.get_mut(union);
+        union_face.first_edge_loop = new_first;
+        union_face.len = merged_loops.len() as u32;
 
-        // ---- Free the two doomed loops, the shared edge and f2. ----
+        // ---- Free the two doomed loops and the shared edge. ----
         let l_f1_key = l_f1;
         let l_f2_key = l_f2;
         self.remove_loop_slab_entry(l_f1_key);
@@ -167,11 +189,6 @@ impl LoopMesh {
         self.vertex_disk_remove_edge(edge_verts[0], edge);
         self.vertex_disk_remove_edge(edge_verts[1], edge);
         self.remove_edge_slab_entry(edge);
-
-        // Free f2's slab entry. (f2's loops have already been re-pointed to f1.)
-        self.remove_face_slab_entry(f2);
-
-        f1
     }
 }
 
