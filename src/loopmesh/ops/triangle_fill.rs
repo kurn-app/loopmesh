@@ -100,8 +100,8 @@ pub struct TriangleFillParams {
     pub normal: Option<Vec3>,
 }
 
-/// The `geom.out` of [`LoopMesh::triangle_fill`]: the fill faces and those of
-/// their sides that are not input edges, whether the fill created them or found
+/// The `geom.out` of [`LoopMesh::triangle_fill`]: the fill faces and the edges
+/// they lie on that are not input edges, whether the fill created them or found
 /// them in the mesh (§5). A beauty pass puts the edges and faces it makes in place
 /// of those it removes (§6). After a dissolve pass, the joined faces and the fill
 /// edges left. Both lists are in storage order.
@@ -213,16 +213,20 @@ impl LoopMesh {
             // edges and their place on the disk cycles (§5).
             let [closing, leading, trailing] = [[third, first], [first, second], [second, third]]
                 .map(|ends| self.create_edge(ends, EdgeCreateFlags::NO_DUPLICATE));
-            for side in [closing, leading, trailing] {
-                if accounted_edges.insert(side) {
-                    interior_edges.push(side);
-                }
-            }
-            fill_faces.push(self.face_create(
+            let fill_face = self.face_create(
                 &[first, second, third],
                 &[leading, trailing, closing],
                 FaceCreateFlags::NO_DUPLICATE,
-            ));
+            );
+            // Read back from the face: one that was already there can lie on an
+            // edge parallel to the side looked up (§5).
+            for face_loop in self.iter_face_loops(fill_face) {
+                let edge = self.loop_edge(face_loop);
+                if accounted_edges.insert(edge) {
+                    interior_edges.push(edge);
+                }
+            }
+            fill_faces.push(fill_face);
         }
 
         interior_edges.sort_unstable_by_key(|edge| edge.as_usize());
@@ -386,9 +390,10 @@ impl LoopMesh {
     /// the existing faces across the input boundary edges.
     ///
     /// A side votes through the edge a lookup by its endpoints finds, and only
-    /// if that edge is in the input and has exactly one face. The guide does not
-    /// say which of two parallel edges the lookup finds; this takes
-    /// [`Self::query_edge_exists`]'s answer.
+    /// if that edge is in the input and has exactly one face. If parallel edges
+    /// join the endpoints, which one is found can depend on the order they are
+    /// passed in ([`BMESH_API.md`](../../../../bmesh-guides/BMESH_API.md) §6), so
+    /// the side's end goes first (§4).
     fn triangle_fill_winding_vote(
         &self,
         input_edges: &HashSet<EdgeKey>,
@@ -409,7 +414,7 @@ impl LoopMesh {
         for &[first, second, third] in fill_triangles {
             for (start, end) in [(first, second), (second, third), (third, first)] {
                 let voter = self
-                    .query_edge_exists(start, end)
+                    .query_edge_exists(end, start)
                     .filter(|edge| input_edges.contains(edge))
                     .and_then(only_loop);
                 if let Some(neighbour_loop) = voter {
@@ -2669,6 +2674,49 @@ mod tests {
     }
 
     #[test]
+    fn a_side_looks_its_edge_up_from_its_end() {
+        // §4: with parallel edges on a side, the direction of the lookup can decide
+        // which one votes. The derived fill faces +Z and runs 0 → 1. A splice puts
+        // one of the two edges there last at vertex 1, though it is first at vertex
+        // 0. The input names one edge, whose face runs 0 → 1, a vote of −1.
+        let facings = [true, false].map(|input_is_found_from_end| {
+            let mut mesh = LoopMesh::new();
+            let [start, end, third, spliced] = [(0.0, 0.0), (4.0, 0.0), (1.0, 2.0), (4.0, 0.0)]
+                .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+            let [found_from_start, found_from_end, leading, trailing] =
+                [[start, spliced], [start, end], [end, third], [third, start]]
+                    .map(|ends| mesh.create_edge(ends, EdgeCreateFlags::NONE));
+            mesh.euler_vert_splice(end, spliced);
+            assert_eq!(mesh.query_edge_exists(start, end), Some(found_from_start));
+            assert_eq!(mesh.query_edge_exists(end, start), Some(found_from_end));
+
+            let input = if input_is_found_from_end {
+                found_from_end
+            } else {
+                found_from_start
+            };
+            let apex = mesh.create_vertex(Vec3::new(2.0, 0.0, 1.0));
+            let sides = [
+                input,
+                mesh.create_edge([end, apex], EdgeCreateFlags::NONE),
+                mesh.create_edge([apex, start], EdgeCreateFlags::NONE),
+            ];
+            mesh.face_create(&[start, end, apex], &sides, FaceCreateFlags::NONE);
+
+            let buffer = [leading, trailing, input];
+            assert_eq!(mesh.triangle_fill_derive_normal(&buffer), Vec3::Z);
+            let faces = derived_raw_fill(&mut mesh, &buffer);
+            assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
+            fill_facing(&mesh, &faces, Vec3::Z)
+        });
+        assert_eq!(
+            facings,
+            [Facing::Against, Facing::Along],
+            "the input edge found from the side's end, then from its start"
+        );
+    }
+
+    #[test]
     fn supplied_normal_outranks_the_neighbouring_faces() {
         // §4: a supplied normal is final. The rim's three faces run it the way
         // a fill facing +Z does, a vote of −3 that would turn a derived fill
@@ -2735,6 +2783,148 @@ mod tests {
             observed,
             rows.map(|(_, _, facing)| facing),
             "facing relative to +Z: underflowing, above the floor, below it, NaN, negative zero"
+        );
+    }
+
+    /// The rhombus of the §5 example with two edges on its long diagonal, 1-3.
+    struct RhombusWithTwoDiagonals {
+        mesh: LoopMesh,
+        verts: Vec<VertexKey>,
+        sides: Vec<EdgeKey>,
+        /// The diagonal a lookup finds, then the other one.
+        diagonals: [EdgeKey; 2],
+    }
+
+    impl RhombusWithTwoDiagonals {
+        fn new() -> Self {
+            let corners = [(0.0, 1.0), (-3.0, 0.0), (0.0, -1.0), (3.0, 0.0)]
+                .map(|(x, y)| Vec3::new(x, y, 0.0));
+            let (mut mesh, verts, sides) = wire_mesh(&corners, &QUAD_RING);
+            let diagonals =
+                [(); 2].map(|()| mesh.create_edge([verts[1], verts[3]], EdgeCreateFlags::NONE));
+            assert_eq!(
+                mesh.query_edge_exists(verts[1], verts[3]),
+                Some(diagonals[0])
+            );
+            Self {
+                mesh,
+                verts,
+                sides,
+                diagonals,
+            }
+        }
+
+        /// The face 3-0-1, or 2-3-1 if `lower`, on the given diagonal.
+        fn add_face(&mut self, lower: bool, diagonal: usize) -> FaceKey {
+            let diagonal = self.diagonals[diagonal];
+            let (corners, edges) = if lower {
+                ([2, 3, 1], [self.sides[2], diagonal, self.sides[1]])
+            } else {
+                ([3, 0, 1], [self.sides[3], self.sides[0], diagonal])
+            };
+            self.mesh.face_create(
+                &corners.map(|corner| self.verts[corner]),
+                &edges,
+                FaceCreateFlags::NONE,
+            )
+        }
+
+        fn fill(
+            &mut self,
+            input_diagonal: Option<usize>,
+            use_beauty: bool,
+            use_dissolve: bool,
+        ) -> TriangleFillResult {
+            let mut input = self.sides.clone();
+            input.extend(input_diagonal.map(|diagonal| self.diagonals[diagonal]));
+            let result = self.mesh.triangle_fill(
+                &input,
+                &TriangleFillParams {
+                    use_beauty,
+                    use_dissolve,
+                    normal: Some(Vec3::Z),
+                },
+            );
+            self.mesh.validate_topology();
+            result
+        }
+    }
+
+    #[test]
+    fn fill_edges_are_the_edges_the_fill_faces_lie_on() {
+        // §5 step 4: a found face can lie on another edge than the one a lookup
+        // between its corners finds. Each row is the diagonal under the upper face,
+        // the one under the lower face, the one in the input, and the diagonals
+        // listed. A face without a diagonal is left for the fill to create.
+        let rows: [(usize, Option<usize>, Option<usize>, &[usize]); 7] = [
+            (1, Some(1), None, &[1]),
+            (1, Some(1), Some(0), &[1]),
+            (1, Some(1), Some(1), &[]),
+            (0, Some(0), None, &[0]),
+            (0, Some(0), Some(1), &[0]),
+            (0, Some(0), Some(0), &[]),
+            (1, None, None, &[0, 1]),
+        ];
+        let listed = rows.map(|(upper, lower, input_diagonal, _)| {
+            let mut rhombus = RhombusWithTwoDiagonals::new();
+            let mut found = vec![rhombus.add_face(false, upper)];
+            found.extend(lower.map(|diagonal| rhombus.add_face(true, diagonal)));
+            let result = rhombus.fill(input_diagonal, false, false);
+            assert_eq!(result.faces().len(), 2);
+            assert!(found.iter().all(|face| result.faces().contains(face)));
+            result
+                .edges()
+                .iter()
+                .map(|edge| rhombus.diagonals.iter().position(|d| d == edge).unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(listed, rows.map(|(.., expected)| expected.to_vec()));
+    }
+
+    #[test]
+    fn post_passes_work_on_the_diagonal_the_found_faces_lie_on() {
+        // §6, §7: both faces are on the diagonal a lookup does not find. Beauty
+        // rotates that one and dissolve joins across it. The other diagonal has no
+        // face, so it is no fill edge and stays as a wire.
+        let outcomes = [(true, false), (false, true)].map(|(use_beauty, use_dissolve)| {
+            let mut rhombus = RhombusWithTwoDiagonals::new();
+            rhombus.add_face(false, 1);
+            rhombus.add_face(true, 1);
+            let result = rhombus.fill(None, use_beauty, use_dissolve);
+            let RhombusWithTwoDiagonals {
+                mesh,
+                verts,
+                diagonals,
+                ..
+            } = rhombus;
+            assert_eq!(result.faces(), mesh.face_keys());
+            let mut fill_edge_ends: Vec<Vec<usize>> = result
+                .edges()
+                .iter()
+                .map(|&edge| vertex_indices(&verts, &mesh.edge_vert_keys(edge)))
+                .collect();
+            fill_edge_ends.iter_mut().for_each(|ends| ends.sort());
+            // By its ends, as a rotation can give a dead key to its new edge.
+            let long_diagonals: Vec<(EdgeKey, usize)> = mesh
+                .edge_keys()
+                .into_iter()
+                .filter(|&edge| {
+                    let ends = mesh.edge_vert_keys(edge);
+                    ends.contains(&verts[1]) && ends.contains(&verts[3])
+                })
+                .map(|edge| (edge, mesh.edge_loop_keys(edge).len()))
+                .collect();
+            (
+                result.faces().len(),
+                fill_edge_ends,
+                long_diagonals == [(diagonals[0], 0)],
+            )
+        });
+        assert_eq!(
+            outcomes,
+            [(2, vec![vec![0, 2]], true), (1, vec![], true)],
+            "beauty, then dissolve: faces, ends of the fill edges, and whether the \
+             looked-up diagonal is the one left on 1-3, as a wire"
         );
     }
 }
