@@ -14,18 +14,21 @@
 //! kernel ([`crate::triangulate::beautify_quad_cost`], BEAUTIFY_FILL.md §1.1 /
 //! §4.2). What beautify-fill adds is:
 //!
-//! - the §3 edge-eligibility gates (patch-triangle membership, manifold-ness,
-//!   the no-double guard, and the always-on degenerate lock the cost kernel
-//!   consumes),
-//! - the §5.1 greedy min-cost worklist that drains most-beneficial first,
-//! - the §5.2 per-edge visited-state cycle guard, and
-//! - the §5.3 local four-edge re-score after each rotation,
+//! - the §3 candidate list: the `edges` between two different patch triangles,
+//!   chosen before the first rotation and fixed from then on,
+//! - the §4 costs, with the always-on degenerate lock and the seam restriction,
+//! - the §5.1 greedy min-cost worklist that drains most-beneficial first. An
+//!   edge whose other diagonal already exists is scored and queued like any
+//!   other; only [`LoopMesh::edge_rotate`] refuses it,
+//! - the §5.2 per-edge guard, which closes each state an edge has rotated into,
+//! - the §5.3 local four-edge re-score after each rotation, and
 //! - the §1 / §7 `geom.out` slot (rotated edges + their two flanking faces).
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use glam::Vec3;
+use smallvec::SmallVec;
 
 use crate::loopmesh::*;
 use crate::triangulate::beautify_quad_cost;
@@ -101,9 +104,9 @@ pub struct BeautifyFillOptions {
 }
 
 /// The `geom.out` slot (BEAUTIFY_FILL.md §1 / §7): every edge that was actually
-/// rotated, plus the two faces flanking each such edge. Reported as an
-/// order-insensitive set — each rotated edge appears once and each flanking
-/// face appears once.
+/// rotated, plus the two faces flanking each such edge, as they stand at the end.
+/// Each appears once. The edges follow the order in which the edges they replaced
+/// were passed, and the faces follow the edges.
 #[derive(Clone, Debug, Default)]
 pub struct BeautifyFillResult {
     edges: Vec<EdgeKey>,
@@ -139,6 +142,14 @@ struct EdgeState {
 }
 
 impl EdgeState {
+    /// The signature of the diagonal `end_a`–`end_b` of a quad.
+    fn of_quad([end_a, apex_a, end_b, apex_b]: [VertexKey; 4]) -> Self {
+        EdgeState {
+            endpoints: sorted_pair(end_a, end_b),
+            apexes: sorted_pair(apex_a, apex_b),
+        }
+    }
+
     /// The signature this diagonal would land in if rotated — endpoints and
     /// apexes trade roles (§5.2 `rotated_state`).
     fn swapped(self) -> Self {
@@ -146,6 +157,29 @@ impl EdgeState {
             endpoints: self.apexes,
             apexes: self.endpoints,
         }
+    }
+}
+
+/// The §5.2 cycle guard of one diagonal: the states it has rotated into. The state
+/// it started in is not one of them until a rotation leads back there.
+#[derive(Default)]
+struct VisitedStates {
+    entered: HashSet<EdgeState>,
+}
+
+impl VisitedStates {
+    /// Whether the diagonal, now in state `current`, may rotate.
+    fn may_rotate(&self, current: EdgeState) -> bool {
+        !self.entered.contains(&current.swapped())
+    }
+
+    /// Record a rotation out of state `left`.
+    fn record_rotation(&mut self, left: EdgeState) {
+        self.entered.insert(left.swapped());
+    }
+
+    fn has_rotated(&self) -> bool {
+        !self.entered.is_empty()
     }
 }
 
@@ -158,14 +192,20 @@ fn sorted_pair(a: VertexKey, b: VertexKey) -> (u32, u32) {
     }
 }
 
+/// One place in the §3 candidate list. The edge holding it changes at every
+/// rotation; the visited states stay with the place.
+struct Candidate {
+    edge: EdgeKey,
+    visited: VisitedStates,
+}
+
 /// A worklist entry. The §5.1 min-cost heap is realised as a max-heap on
 /// `priority = -cost`, so the most-negative (most beneficial) cost pops first.
-/// `cost` is carried so a stale entry — one whose edge was re-scored to a
-/// different cost since this entry was pushed — can be detected and skipped at
-/// pop time (lazy deletion).
 #[derive(Clone, Copy)]
 struct HeapEntry {
-    edge: EdgeKey,
+    /// Position in the candidate list. Edge keys are reissued once freed, so a
+    /// key left in the heap could come to name another edge.
+    candidate: usize,
     cost: f32,
     priority: f64,
 }
@@ -184,6 +224,50 @@ impl PartialOrd for HeapEntry {
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         self.priority.total_cmp(&other.priority)
+    }
+}
+
+/// The §5.1 worklist. Re-scoring a candidate leaves its older heap entries in
+/// place; an entry counts only while its cost is the candidate's live one.
+struct Worklist {
+    heap: BinaryHeap<HeapEntry>,
+    live_costs: Vec<Option<f32>>,
+}
+
+impl Worklist {
+    fn new(candidate_count: usize) -> Self {
+        Worklist {
+            heap: BinaryHeap::new(),
+            live_costs: vec![None; candidate_count],
+        }
+    }
+
+    /// Queue `candidate` at `cost`, or take it out if rotating is no improvement.
+    fn set_cost(&mut self, candidate: usize, cost: f32) {
+        if cost < 0.0 {
+            self.live_costs[candidate] = Some(cost);
+            self.heap.push(HeapEntry {
+                candidate,
+                cost,
+                priority: -(cost as f64),
+            });
+        } else {
+            self.remove(candidate);
+        }
+    }
+
+    fn remove(&mut self, candidate: usize) {
+        self.live_costs[candidate] = None;
+    }
+
+    fn pop_min(&mut self) -> Option<usize> {
+        while let Some(entry) = self.heap.pop() {
+            if self.live_costs[entry.candidate] == Some(entry.cost) {
+                self.remove(entry.candidate);
+                return Some(entry.candidate);
+            }
+        }
+        None
     }
 }
 
@@ -210,236 +294,128 @@ impl LoopMesh {
         edges: &[EdgeKey],
         options: BeautifyFillOptions,
     ) -> BeautifyFillResult {
-        let mut result = BeautifyFillResult::default();
-
-        // §3 gate 3 — only triangle members of the patch participate. The set
-        // is kept current across rotations (a rotation replaces two patch
-        // triangles with two new patch triangles).
-        let mut patch: HashSet<FaceKey> = faces
+        // §3 — the candidate list. A rotation puts two patch triangles in place of
+        // two others, so a candidate's faces stay in the patch and need no
+        // tracking.
+        let patch: HashSet<FaceKey> = faces
             .iter()
             .copied()
             .filter(|&face| self.face_len(face) == 3)
             .collect();
-        // The rotatable set grows as diagonals rotate: a rotated edge keeps its
-        // eligibility under its own visited-state guard (§5.3), but the rotation
-        // mints a fresh edge identity, so that new key must inherit membership
-        // — otherwise a neighbour's later re-score could never re-admit it.
-        let mut rotatable: HashSet<EdgeKey> = edges.iter().copied().collect();
-
-        // §5.2 visited-state sets, keyed by the *current* edge identity and
-        // transferred when the edge rotates to a new key.
-        let mut visited: HashMap<EdgeKey, HashSet<EdgeState>> = HashMap::new();
-        // The cost currently representing each edge in the heap (the lazy-
-        // deletion marker for §5.3 re-scoring).
-        let mut active: HashMap<EdgeKey, f32> = HashMap::new();
-        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::new();
-
-        // §5.1 seed — every rotatable edge that passes the §3 gates and scores
-        // a strictly negative (improving) cost.
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut position_of: HashMap<EdgeKey, usize> = HashMap::new();
         for &edge in edges {
-            if active.contains_key(&edge) {
+            let in_patch = self
+                .beautify_flanking_faces(edge)
+                .is_some_and(|flanking| flanking.iter().all(|face| patch.contains(face)));
+            if !in_patch
+                || self.beautify_edge_quad(edge).is_none()
+                || position_of.contains_key(&edge)
+            {
                 continue;
             }
-            if let Some(cost) =
-                self.beautify_edge_cost(edge, &patch, options.method, options.use_restrict_tag)
-            {
-                if cost < 0.0 {
-                    active.insert(edge, cost);
-                    heap.push(HeapEntry {
-                        edge,
-                        cost,
-                        priority: -(cost as f64),
-                    });
-                }
+            position_of.insert(edge, candidates.len());
+            candidates.push(Candidate {
+                edge,
+                visited: VisitedStates::default(),
+            });
+        }
+
+        // §5.1 seed.
+        let mut worklist = Worklist::new(candidates.len());
+        for (position, candidate) in candidates.iter().enumerate() {
+            if let Some(quad) = self.beautify_edge_quad(candidate.edge) {
+                worklist.set_cost(position, self.beautify_quad_cost(quad, options));
             }
         }
 
         // §5.1 descend.
-        while let Some(entry) = heap.pop() {
-            let edge = entry.edge;
-            // Lazy deletion — drop a stale entry whose cost no longer matches
-            // the edge's live heap cost.
-            match active.get(&edge) {
-                Some(&live_cost) if live_cost == entry.cost => {}
-                _ => continue,
-            }
-            active.remove(&edge);
-
-            let Some(signature) = self.beautify_edge_signature(edge) else {
+        while let Some(position) = worklist.pop_min() {
+            let edge = candidates[position].edge;
+            let Some(quad) = self.beautify_edge_quad(edge) else {
                 continue;
             };
-            // §5.2 — refuse a rotation that would re-enter a state this diagonal
-            // has already occupied.
-            if visited
-                .get(&edge)
-                .is_some_and(|states| states.contains(&signature.swapped()))
-            {
-                continue;
-            }
-            let Some((old_face_a, old_face_b)) = self.beautify_flanking_faces(edge) else {
-                continue;
-            };
-
             // §2 — always the backward step, so the entry face is the join's
             // first face and donates the new triangles' per-face data.
             let Some(new_edge) = self.edge_rotate(edge, false) else {
-                // The primitive refused (e.g. its no-double guard) — leave the
-                // edge in place (§3 gate 4 / §8).
+                // §3 gate 4 — out of the worklist until a neighbour's rotation
+                // re-scores it.
                 continue;
             };
 
-            // §5.2 — carry the diagonal's visited-state set across the identity
-            // change and record the state just left, so a later rotation cannot
-            // ping-pong back into it.
-            let mut states = visited.remove(&edge).unwrap_or_default();
-            states.insert(signature);
-            visited.insert(new_edge, states);
-
-            // Transfer rotatable membership across the identity change (§5.3),
-            // so the rotated diagonal can itself be re-admitted by a later
-            // neighbour rotation.
-            rotatable.insert(new_edge);
-
-            // Keep the patch set current: the two new triangles replace the two
-            // old ones.
-            patch.remove(&old_face_a);
-            patch.remove(&old_face_b);
-            let (new_face_a, new_face_b) = self
-                .beautify_flanking_faces(new_edge)
-                .expect("rotated edge is 2-manifold");
-            patch.insert(new_face_a);
-            patch.insert(new_face_b);
-
-            // §1 / §7 geom.out — report the *currently present* set of rotated
-            // diagonals and their current flanking faces. A diagonal rotated
-            // more than once supersedes its earlier key rather than appearing
-            // twice (replace, don't append), and the two faces this rotation
-            // re-corners replace the keys it consumed.
-            match result.edges.iter().position(|&recorded| recorded == edge) {
-                Some(slot) => result.edges[slot] = new_edge,
-                None => result.edges.push(new_edge),
-            }
-            result
-                .faces
-                .retain(|&face| face != old_face_a && face != old_face_b);
-            for face in [new_face_a, new_face_b] {
-                if !result.faces.contains(&face) {
-                    result.faces.push(face);
-                }
-            }
+            candidates[position].edge = new_edge;
+            candidates[position]
+                .visited
+                .record_rotation(EdgeState::of_quad(quad));
+            position_of.remove(&edge);
+            position_of.insert(new_edge, position);
 
             // §5.3 — only the four boundary edges of the flanking quad can have
             // changed cost; re-score exactly those.
             for neighbour in self.beautify_quad_boundary_edges(new_edge) {
-                if !rotatable.contains(&neighbour) {
+                let Some(&neighbour_position) = position_of.get(&neighbour) else {
                     continue;
-                }
-                let admit = self
-                    .beautify_edge_cost(neighbour, &patch, options.method, options.use_restrict_tag)
-                    .and_then(|cost| {
-                        if cost >= 0.0 {
-                            return None;
-                        }
-                        let sig = self.beautify_edge_signature(neighbour)?;
-                        let blocked = visited
-                            .get(&neighbour)
-                            .is_some_and(|states| states.contains(&sig.swapped()));
-                        if blocked {
-                            None
-                        } else {
-                            Some(cost)
-                        }
-                    });
-                match admit {
-                    Some(cost) => {
-                        active.insert(neighbour, cost);
-                        heap.push(HeapEntry {
-                            edge: neighbour,
-                            cost,
-                            priority: -(cost as f64),
-                        });
+                };
+                let visited = &candidates[neighbour_position].visited;
+                match self.beautify_edge_quad(neighbour) {
+                    Some(quad) if visited.may_rotate(EdgeState::of_quad(quad)) => {
+                        worklist
+                            .set_cost(neighbour_position, self.beautify_quad_cost(quad, options));
                     }
-                    None => {
-                        active.remove(&neighbour);
-                    }
+                    // Closed by the guard. A candidate always has a quad: its two
+                    // apexes could only meet through a rotation onto an existing
+                    // edge, which is refused.
+                    _ => worklist.remove(neighbour_position),
                 }
             }
         }
 
+        // §7 geom.out — read once, at the end: a later rotation may have replaced
+        // the faces beside an edge, or the edge itself.
+        let mut result = BeautifyFillResult::default();
+        let mut reported: HashSet<FaceKey> = HashSet::new();
+        for candidate in candidates.iter().filter(|c| c.visited.has_rotated()) {
+            result.edges.push(candidate.edge);
+            let flanking = self
+                .beautify_flanking_faces(candidate.edge)
+                .expect("rotated edge is 2-manifold");
+            result
+                .faces
+                .extend(flanking.into_iter().filter(|&face| reported.insert(face)));
+        }
         result
     }
 
-    /// The §4 beauty cost of rotating `edge` under `method`, or `None` if `edge`
-    /// fails a §3 eligibility gate (non-manifold, a flanking face outside the
-    /// triangle patch, or the no-double guard). A negative cost means rotating
-    /// improves the patch. The always-on degenerate lock (§3 gate 5) is honoured
-    /// by both metrics: the AREA kernel takes it as a flag and the ANGLE kernel
-    /// bakes it in via its candidate zero-normal check — either way a degenerate
-    /// candidate scores the [`NEVER_ROTATE`] sentinel and is never enqueued.
-    fn beautify_edge_cost(
-        &self,
-        edge: EdgeKey,
-        patch: &HashSet<FaceKey>,
-        method: BeautifyMethod,
-        use_restrict_tag: bool,
-    ) -> Option<f32> {
-        // §3 gate 2 — manifold, with a well-defined opposite diagonal.
-        let (apex_a, apex_c) = self.edge_rotate_diagonal(edge, false)?;
-        // §3 gate 6 / §6.2 — the seam restriction. Metric-agnostic front-gate:
-        // when both opposite corners (apexes) share a tag state — both tagged or
-        // both untagged — the edge lies *within* one region and is held out of
-        // the worklist (equivalent to the never-rotate sentinel). It rotates
-        // only when exactly one apex is tagged, i.e. it straddles the seam.
-        if use_restrict_tag && self.vert_tag(apex_a) == self.vert_tag(apex_c) {
-            return None;
-        }
-        // §3 gate 3 — both flanking faces are members of the triangle patch.
-        let (face_a, face_b) = self.beautify_flanking_faces(edge)?;
-        if !patch.contains(&face_a) || !patch.contains(&face_b) {
-            return None;
-        }
-        // §3 gate 4 — the no-double guard: refuse when the candidate diagonal
-        // already exists as an edge.
-        if self.query_edge_exists(apex_a, apex_c).is_some() {
-            return None;
-        }
-
-        // §4 — score the cyclic quad (e0, apex_a, e1, apex_c): existing diagonal
-        // e0-e1, candidate diagonal apex_a-apex_c. The metric selector picks the
-        // ordering (§4.1 ANGLE: angle_after − angle_before; §4.2 AREA:
-        // fac_before − fac_after).
-        let [e0, e1] = self.edges.get(edge).vertices;
-        let (pos_e0, pos_apex_a, pos_e1, pos_apex_c) = (
-            self.vertex_position(e0),
-            self.vertex_position(apex_a),
-            self.vertex_position(e1),
-            self.vertex_position(apex_c),
-        );
-        let cost = match method {
-            BeautifyMethod::Area => {
-                beautify_quad_cost(pos_e0, pos_apex_a, pos_e1, pos_apex_c, true)
-            }
-            BeautifyMethod::Angle => {
-                beautify_quad_cost_angle(pos_e0, pos_apex_a, pos_e1, pos_apex_c)
-            }
-        };
-        Some(cost)
+    /// The flanking quad of `edge` as the cycle `[end, apex, end, apex]`, or
+    /// `None` if the edge does not have two faces with a corner each to offer
+    /// (§3 gate 2 and the shape test).
+    fn beautify_edge_quad(&self, edge: EdgeKey) -> Option<[VertexKey; 4]> {
+        let (apex_a, apex_b) = self.edge_rotate_diagonal(edge, false)?;
+        let [end_a, end_b] = self.edges.get(edge).vertices;
+        Some([end_a, apex_a, end_b, apex_b])
     }
 
-    /// The §5.2 signature of `edge` in its current state, or `None` if `edge`
-    /// has no well-defined flanking quad.
-    fn beautify_edge_signature(&self, edge: EdgeKey) -> Option<EdgeState> {
-        let (apex_a, apex_c) = self.edge_rotate_diagonal(edge, false)?;
-        let [e0, e1] = self.edges.get(edge).vertices;
-        Some(EdgeState {
-            endpoints: sorted_pair(e0, e1),
-            apexes: sorted_pair(apex_a, apex_c),
-        })
+    /// The §4 cost of rotating the quad's diagonal `quad[0]`–`quad[2]` to
+    /// `quad[1]`–`quad[3]`, negative when that improves the patch. It is
+    /// [`NEVER_ROTATE`] for a degenerate candidate (§3 gate 5) and, under
+    /// `use_restrict_tag`, for two apexes that share a tag state (§6.2).
+    ///
+    /// Whether the candidate diagonal already exists has no part in the cost: a
+    /// rotation elsewhere may remove it before this edge is popped (§3 gate 4).
+    fn beautify_quad_cost(&self, quad: [VertexKey; 4], options: BeautifyFillOptions) -> f32 {
+        if options.use_restrict_tag && self.vert_tag(quad[1]) == self.vert_tag(quad[3]) {
+            return NEVER_ROTATE;
+        }
+        let [end_a, apex_a, end_b, apex_b] = quad.map(|vertex| self.vertex_position(vertex));
+        match options.method {
+            BeautifyMethod::Area => beautify_quad_cost(end_a, apex_a, end_b, apex_b, true),
+            BeautifyMethod::Angle => beautify_quad_cost_angle(end_a, apex_a, end_b, apex_b),
+        }
     }
 
     /// The two faces on `edge`'s radial cycle, or `None` if it is not
     /// 2-manifold.
-    fn beautify_flanking_faces(&self, edge: EdgeKey) -> Option<(FaceKey, FaceKey)> {
+    fn beautify_flanking_faces(&self, edge: EdgeKey) -> Option<[FaceKey; 2]> {
         let mut radial = self.edge_radial_iter(edge);
         let loop_a = radial.next()?;
         let loop_b = radial.next()?;
@@ -448,21 +424,18 @@ impl LoopMesh {
         }
         let face_a = self.loops.get(loop_a).face;
         let face_b = self.loops.get(loop_b).face;
-        if face_a == face_b {
-            return None;
-        }
-        Some((face_a, face_b))
+        (face_a != face_b).then_some([face_a, face_b])
     }
 
     /// The four boundary edges of `edge`'s flanking quad (the §2 edges
     /// `v1-v2`, `v2-v3`, `v3-v4`, `v4-v1`) — the only edges whose cost a
     /// rotation of `edge` can change (§5.3).
-    fn beautify_quad_boundary_edges(&self, edge: EdgeKey) -> Vec<EdgeKey> {
-        let mut out: Vec<EdgeKey> = Vec::with_capacity(4);
-        let Some((face_a, face_b)) = self.beautify_flanking_faces(edge) else {
+    fn beautify_quad_boundary_edges(&self, edge: EdgeKey) -> SmallVec<[EdgeKey; 4]> {
+        let mut out: SmallVec<[EdgeKey; 4]> = SmallVec::new();
+        let Some(flanking) = self.beautify_flanking_faces(edge) else {
             return out;
         };
-        for face in [face_a, face_b] {
+        for face in flanking {
             let start = self.faces.get(face).first_edge_loop;
             for face_loop in self.face_loop_iter(start) {
                 let boundary_edge = self.loops.get(face_loop).edge;
@@ -481,7 +454,10 @@ mod tests {
 
     use glam::Vec3;
 
-    use super::{beautify_quad_cost_angle, dihedral_between, sorted_pair, NEVER_ROTATE};
+    use super::{
+        beautify_quad_cost_angle, dihedral_between, sorted_pair, EdgeState, VisitedStates,
+        NEVER_ROTATE,
+    };
     use crate::loopmesh::*;
 
     fn edge_between(mesh: &LoopMesh, a: VertexKey, b: VertexKey) -> EdgeKey {
@@ -655,8 +631,8 @@ mod tests {
     /// only three interior diagonals, so a correct descent must re-admit a
     /// created diagonal: `v3-v5` (minted by rotating `v0-v4`) is re-scored by a
     /// later neighbour rotation and rotated again to `v2-v4`. This exercises the
-    /// §5.3 re-admission path (the `rotatable` transfer keeps the rotated
-    /// diagonal eligible across its identity change) and pins convergence to the
+    /// §5.3 re-admission path (a rotated diagonal keeps its place in the
+    /// candidate list across its identity change) and pins convergence to the
     /// unique optimum. It also pins the `geom.out` set semantics (§7): the
     /// superseded `v3-v5` must be reported once and replaced by `v2-v4`, never
     /// left lingering as a duplicate.
@@ -1141,5 +1117,106 @@ mod tests {
         let [p0, p1, p2, p3] = corners;
         assert_ne!(LoopMesh::calc_tri_cross([p1, p2, p3]), Vec3::ZERO);
         assert_eq!(beautify_quad_cost_angle(p0, p1, p2, p3), NEVER_ROTATE);
+    }
+
+    /// §5.2 — a diagonal may return once to the state it started in, because no
+    /// rotation led there. Each state it has rotated into is closed to it.
+    #[test]
+    fn visited_states_close_each_state_a_rotation_entered() {
+        let start = EdgeState {
+            endpoints: (0, 1),
+            apexes: (2, 3),
+        };
+        let other = start.swapped();
+        let mut visited = VisitedStates::default();
+
+        assert!(visited.may_rotate(start));
+        visited.record_rotation(start);
+        assert!(visited.may_rotate(other), "back to the start, once");
+        visited.record_rotation(other);
+        assert!(!visited.may_rotate(start), "the other state was entered");
+        assert!(!visited.may_rotate(other), "the start has been entered too");
+    }
+
+    /// §3 gate 4 — the diagonal `0-5` wants already exists as `1-6` when the
+    /// worklist is seeded, and has rotated away to `2-4` by the time `0-5` is
+    /// popped, so `0-5` rotates.
+    #[test]
+    fn edge_rotates_once_its_existing_diagonal_has_gone() {
+        let mut mesh = LoopMesh::new();
+        let verts = [
+            (3.0, 1.0, 2.0),
+            (1.0, 2.0, 0.0),
+            (0.0, 3.0, 1.0),
+            (4.0, 0.0, 2.0),
+            (0.0, 2.0, 0.0),
+            (2.0, 4.0, 4.0),
+            (1.0, 2.0, 4.0),
+        ]
+        .map(|(x, y, z)| mesh.create_vertex(Vec3::new(x, y, z)));
+        let faces = [
+            [6, 3, 0],
+            [6, 0, 5],
+            [6, 2, 3],
+            [6, 4, 1],
+            [6, 1, 2],
+            [5, 0, 1],
+            [5, 1, 4],
+        ]
+        .map(|corners| tri(&mut mesh, corners.map(|index| verts[index])));
+        for &vertex in &verts[4..] {
+            mesh.set_vert_tag(vertex, true);
+        }
+        let edges = mesh.edge_keys();
+
+        let out = mesh.beautify_fill(
+            &faces,
+            &edges,
+            BeautifyFillOptions {
+                use_restrict_tag: true,
+                method: BeautifyMethod::Angle,
+            },
+        );
+
+        // Lists, not sets, so that an element reported twice shows.
+        let triangles = |faces: &[FaceKey]| {
+            let mut triangles: Vec<Vec<u32>> = faces
+                .iter()
+                .map(|&face| {
+                    let mut corners: Vec<u32> =
+                        mesh.face_vert_keys(face).iter().map(|key| key.0).collect();
+                    corners.sort_unstable();
+                    corners
+                })
+                .collect();
+            triangles.sort_unstable();
+            triangles
+        };
+        assert_eq!(
+            triangles(&mesh.face_keys()),
+            [
+                [0, 1, 6],
+                [0, 3, 6],
+                [1, 2, 5],
+                [1, 5, 6],
+                [2, 3, 6],
+                [2, 4, 5],
+                [2, 4, 6]
+            ]
+        );
+        let reported_faces: Vec<FaceKey> = out.faces().copied().collect();
+        assert_eq!(
+            triangles(&reported_faces),
+            [[0, 1, 6], [1, 2, 5], [1, 5, 6], [2, 4, 5], [2, 4, 6]]
+        );
+        // In the order of the edges they replaced: `0-5`, `1-4`, `1-6`.
+        let reported_edges: Vec<(u32, u32)> = out
+            .edges()
+            .map(|&edge| {
+                let [from, to] = mesh.edge_vertices(edge);
+                sorted_pair(from, to)
+            })
+            .collect();
+        assert_eq!(reported_edges, [(1, 6), (2, 5), (2, 4)]);
     }
 }
