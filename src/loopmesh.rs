@@ -779,7 +779,9 @@ impl LoopMesh {
     // the persistent, caller-settable public element tag (exposed via
     // [`LoopMesh::set_vert_tag`]/[`LoopMesh::vert_tag`], modeling
     // `BM_ELEM_TAG`), so grabbing it transiently would clobber a caller's
-    // input. The op-flag pool is for richer cases.
+    // input. Only [`LoopMesh::bridge_loops`] does, on the verts of an unequal
+    // pair, because leaving that tag set is part of its specified result
+    // (BRIDGE_LOOPS.md §7 step 2). The op-flag pool is for richer cases.
 
     pub fn push_vert_op_flag_layer(&mut self) -> crate::op_flags::VertOpFlagLayer {
         let w = self.vertices.key_watermark();

@@ -39,39 +39,41 @@ const NEVER_ROTATE: f32 = f32::MAX;
 /// current diagonal `v0-v2` to the candidate diagonal `v1-v3`. The metric
 /// measures the dihedral angle between the two flanking triangles' normals and
 /// prefers the diagonal that folds the pair *flatter*; the cost is therefore
-/// `angle_after − angle_before`, negative when the candidate is the flatter,
-/// more Delaunay-like choice. Computed on the true 3D triangle normals — there
-/// is no axis-dominant 2D projection here (unlike the AREA kernel). A candidate
-/// triangle with a zero-length (degenerate, zero-area) normal scores
-/// [`NEVER_ROTATE`] so a rotation *into* a fold is never enqueued (§3 gate 5,
-/// §4.1 candidate zero-normal sentinel); the current state's degeneracy is left
-/// to the §3 eligibility guard.
+/// `angle_after − angle_before`, negative when the candidate is the flatter
+/// choice. Computed on the true 3D triangle normals — there is no axis-dominant
+/// 2D projection here (unlike the AREA kernel). A zero-area candidate triangle
+/// scores [`NEVER_ROTATE`], so a rotation *into* a sliver is never enqueued (§3
+/// gate 5). A zero-area current triangle is scored like any other, by the angle
+/// [`dihedral_between`] reads for a zero normal.
 fn beautify_quad_cost_angle(v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3) -> f32 {
-    // Current diagonal v0-v2: flanking triangles (v0,v3,v2) and (v0,v2,v1).
-    let current_normal_a = (v3 - v0).cross(v2 - v0);
-    let current_normal_b = (v2 - v0).cross(v1 - v0);
-    let angle_before = dihedral_between(current_normal_a, current_normal_b);
-
-    // Candidate diagonal v1-v3: flanking triangles (v1,v0,v3) and (v1,v3,v2).
-    let candidate_normal_c = (v0 - v1).cross(v3 - v1);
-    let candidate_normal_d = (v3 - v1).cross(v2 - v1);
-    if candidate_normal_c.length_squared() == 0.0 || candidate_normal_d.length_squared() == 0.0 {
+    let candidate_normal_a = LoopMesh::calc_tri_normal([v1, v2, v3]);
+    let candidate_normal_b = LoopMesh::calc_tri_normal([v1, v3, v0]);
+    if candidate_normal_a == Vec3::ZERO || candidate_normal_b == Vec3::ZERO {
         return NEVER_ROTATE;
     }
-    let angle_after = dihedral_between(candidate_normal_c, candidate_normal_d);
+    let angle_after = dihedral_between(candidate_normal_a, candidate_normal_b);
+
+    let current_normal_a = LoopMesh::calc_tri_normal([v2, v3, v0]);
+    let current_normal_b = LoopMesh::calc_tri_normal([v2, v0, v1]);
+    let angle_before = dihedral_between(current_normal_a, current_normal_b);
 
     angle_after - angle_before
 }
 
-/// The dihedral angle (radians, in `[0, π]`) between two triangle normals,
-/// each normalised first. A zero-length input normalises to zero, yielding a
-/// `π/2` reading — the ANGLE metric only treats a zero-length *candidate*
-/// normal as degenerate (handled by the caller before this is reached for the
-/// candidate pair).
-fn dihedral_between(normal_a: Vec3, normal_b: Vec3) -> f32 {
-    let unit_a = normal_a.normalize_or_zero();
-    let unit_b = normal_b.normalize_or_zero();
-    unit_a.dot(unit_b).clamp(-1.0, 1.0).acos()
+/// The dihedral angle (radians, in `[0, π]`) between two triangle normals, each
+/// of unit length or zero (§4.1).
+///
+/// Measured from the chord between them rather than the arccosine of their dot
+/// product, which cannot resolve a shallow fold and reads one where two equal
+/// normals are slightly off unit length. A zero normal against a unit one reads
+/// `π/3`, and two zero normals read 0.
+fn dihedral_between(unit_a: Vec3, unit_b: Vec3) -> f32 {
+    let half_chord_angle = |chord: Vec3| (chord.length() / 2.0).clamp(-1.0, 1.0).asin();
+    if unit_a.dot(unit_b) >= 0.0 {
+        2.0 * half_chord_angle(unit_a - unit_b)
+    } else {
+        std::f32::consts::PI - 2.0 * half_chord_angle(unit_a + unit_b)
+    }
 }
 
 /// Which beauty metric decides a rotation (BEAUTIFY_FILL.md §4). `Area` is the
@@ -479,7 +481,7 @@ mod tests {
 
     use glam::Vec3;
 
-    use super::sorted_pair;
+    use super::{beautify_quad_cost_angle, dihedral_between, sorted_pair, NEVER_ROTATE};
     use crate::loopmesh::*;
 
     fn edge_between(mesh: &LoopMesh, a: VertexKey, b: VertexKey) -> EdgeKey {
@@ -1049,5 +1051,95 @@ mod tests {
             mesh.query_edge_exists(v0, v2).is_none(),
             "the long diagonal {{0,2}} is gone"
         );
+    }
+
+    /// §4.1 — a flat pair costs exactly zero. The kite lies in the plane
+    /// `y = z`, whose unit normal is not exactly representable, and its two
+    /// diagonals cut it into areas 1:2 and 1:1, so the normals round
+    /// differently: an arccosine of their dot product scores it `-3.5e-4`.
+    #[test]
+    fn angle_cost_of_a_flat_pair_is_exactly_zero() {
+        let corners = [
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, -2.0, -2.0),
+        ];
+        let [p0, p1, p2, p3] = corners;
+        assert_eq!(beautify_quad_cost_angle(p0, p1, p2, p3), 0.0);
+
+        let mut mesh = LoopMesh::new();
+        let verts = corners.map(|position| mesh.create_vertex(position));
+        let faces = [
+            tri(&mut mesh, [verts[0], verts[1], verts[2]]),
+            tri(&mut mesh, [verts[0], verts[2], verts[3]]),
+        ];
+        let diagonal = edge_between(&mesh, verts[0], verts[2]);
+        let options = BeautifyFillOptions {
+            use_restrict_tag: false,
+            method: BeautifyMethod::Angle,
+        };
+        assert!(mesh.beautify_fill(&faces, &[diagonal], options).is_empty());
+    }
+
+    /// §4.1 — a zero normal against a unit normal reads 60°, and two zero
+    /// normals read 0. An edge beside a zero-area triangle whose candidate pair
+    /// is flat therefore costs `-π/3`.
+    #[test]
+    fn angle_cost_reads_a_zero_area_triangle_as_sixty_degrees() {
+        const SIXTY_DEGREES: f32 = std::f32::consts::FRAC_PI_3;
+        assert!((dihedral_between(Vec3::ZERO, Vec3::Z) - SIXTY_DEGREES).abs() < 1.0e-6);
+        assert!((dihedral_between(Vec3::Y, Vec3::ZERO) - SIXTY_DEGREES).abs() < 1.0e-6);
+        assert_eq!(dihedral_between(Vec3::ZERO, Vec3::ZERO), 0.0);
+
+        // The second corner lies on the current diagonal, between its ends.
+        let cost = beautify_quad_cost_angle(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        );
+        assert!((cost + SIXTY_DEGREES).abs() < 1.0e-6, "cost {cost}");
+    }
+
+    /// §4.1 — the chord tells two shallow folds apart where the dot product of
+    /// the unit normals rounds to 1 for both, so the edge rotates to the flatter
+    /// diagonal.
+    #[test]
+    fn angle_metric_resolves_a_shallow_fold() {
+        let mut mesh = LoopMesh::new();
+        let near_left = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
+        let near_right = mesh.create_vertex(Vec3::new(3.0, 0.0, 1.0 / 4096.0));
+        let far_left = mesh.create_vertex(Vec3::new(2.0, 1.0, 0.0));
+        let far_right = mesh.create_vertex(Vec3::new(4.0, 1.0, 0.0));
+        let faces = [
+            tri(&mut mesh, [far_right, near_left, near_right]),
+            tri(&mut mesh, [far_right, far_left, near_left]),
+        ];
+        let diagonal = edge_between(&mesh, near_left, far_right);
+
+        let out = mesh.beautify_fill(
+            &faces,
+            &[diagonal],
+            BeautifyFillOptions {
+                use_restrict_tag: false,
+                method: BeautifyMethod::Angle,
+            },
+        );
+
+        assert_eq!(out.len(), 1);
+        assert!(mesh.query_edge_exists(near_right, far_left).is_some());
+        assert!(mesh.query_edge_exists(near_left, far_right).is_none());
+    }
+
+    /// §4.1 — a candidate normal too short to normalise counts as zero-area, even
+    /// though its raw vector is not zero.
+    #[test]
+    fn angle_cost_rejects_a_candidate_below_the_normalise_threshold() {
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| Vec3::new(x, y, 0.0) * 1.0e-9);
+        let [p0, p1, p2, p3] = corners;
+        assert_ne!(LoopMesh::calc_tri_cross([p1, p2, p3]), Vec3::ZERO);
+        assert_eq!(beautify_quad_cost_angle(p0, p1, p2, p3), NEVER_ROTATE);
     }
 }

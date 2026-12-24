@@ -40,6 +40,16 @@ pub enum NgonMethod {
     Beauty,
 }
 
+/// The faces one [`LoopMesh::face_triangulate_collect`] call made. The source
+/// handle, which survives as one of the triangles, is not listed.
+#[derive(Default)]
+pub(crate) struct TriangulatedFace {
+    /// Every triangle other than the one the source handle names.
+    pub(crate) split_off: Vec<FaceKey>,
+    /// The triangles that coincide with one the mesh already had (§9.4).
+    pub(crate) doubles: Vec<FaceKey>,
+}
+
 impl LoopMesh {
     /// Destructive triangulation: replace `face` with `face.len() - 2`
     /// triangles sharing the same verts. Returns immediately for triangles
@@ -90,10 +100,22 @@ impl LoopMesh {
         quad_method: QuadMethod,
         ngon_method: NgonMethod,
     ) -> Vec<FaceKey> {
+        self.face_triangulate_collect(face, quad_method, ngon_method)
+            .doubles
+    }
+
+    /// [`Self::face_triangulate`] that names the faces it made, for a caller
+    /// that goes on working on the triangles.
+    pub(crate) fn face_triangulate_collect(
+        &mut self,
+        face: FaceKey,
+        quad_method: QuadMethod,
+        ngon_method: NgonMethod,
+    ) -> TriangulatedFace {
         let verts = self.face_vert_keys(face);
         let n = verts.len();
         if n < 4 {
-            return Vec::new();
+            return TriangulatedFace::default();
         }
 
         let triples: Vec<[u32; 3]> = if n == 4 {
@@ -187,7 +209,7 @@ impl LoopMesh {
         source_face: FaceKey,
         verts: &[VertexKey],
         triples: &[[u32; 3]],
-    ) -> Vec<FaceKey> {
+    ) -> TriangulatedFace {
         // §9.5: capture the source corner at each perimeter vertex index. Both
         // `face_loops` and `face_vert_keys` walk from `first_edge_loop`, so
         // `source_loops[k].vertex == verts[k]`. The source loops stay live
@@ -249,8 +271,8 @@ impl LoopMesh {
         // §9.5: graft the final triangle onto the source face handle (freeing
         // the throwaway donor and the source's old n-gon loops). `triples` is
         // non-empty for n >= 4, so `new_faces` always has a last element.
-        let donor = *new_faces
-            .last()
+        let donor = new_faces
+            .pop()
             .expect("triangulation produced at least one triangle for n >= 4");
         self.face_adopt_loop_cycle(source_face, donor);
         // §9.4 duplicate-list naming follows the handle swap: if the grafted
@@ -262,7 +284,10 @@ impl LoopMesh {
             }
         }
 
-        doubles
+        TriangulatedFace {
+            split_off: new_faces,
+            doubles,
+        }
     }
 
     /// §9.4 detection check: walk the radial of `new_face`'s first loop's

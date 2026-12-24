@@ -48,11 +48,13 @@ pub struct BridgeLoopsResult {
     /// `false` when a validation gate cancelled the operator (§3.1); the mesh
     /// is then left unchanged and both output sets are empty.
     pub ok: bool,
-    /// The new band faces, including any produced by the §7 refinement. Empty
-    /// for the merge path (§8).
+    /// Every face of every band, reused faces and the triangles the §7
+    /// refinement leaves included, in storage order (§7.4). Empty for the merge
+    /// path (§8).
     pub faces_out: Vec<FaceKey>,
-    /// The new rung edges running between the loops — not the pre-existing loop
-    /// edges (§6.3). Empty for the merge path.
+    /// Every edge of a band face that lies along neither loop: the rungs, and
+    /// an unequal pair's diagonals (§6.3), in storage order. Empty for the
+    /// merge path.
     pub edges_out: Vec<EdgeKey>,
 }
 
@@ -89,17 +91,20 @@ impl LoopMesh {
     /// - **§5 alignment** — for each pair B is matched to A (the longer loop):
     ///   open loops have their direction reconciled (§5.1) and their winding
     ///   reconciled against the between-loops axis (§5.2); the build path also
-    ///   votes the band's facing against bordering faces (§5.3); closed loops
-    ///   are rotated to the lowest-distance offset (§5.4) plus `twist_offset`
-    ///   (§5.6); the shorter loop is padded to the longer's length with
-    ///   repeated verts (§5.5).
+    ///   votes the band's facing against bordering faces (§5.3); the shorter
+    ///   loop is padded to the longer's length with repeated verts (§5.5);
+    ///   closed loops are then rotated to the lowest-distance offset (§5.4)
+    ///   plus `twist_offset` (§5.6).
     /// - **§6 band build** — the aligned sequences are walked in lockstep,
     ///   emitting a quad per step (a triangle where a padded vert repeats),
     ///   reusing an already-existing face and skipping degenerate steps. Per-loop
-    ///   / per-face customdata is copied verbatim from the bordering faces
-    ///   (§6.2). The rung edges are reported in `edges.out` (§6.3).
-    /// - **§7 refinement** — an unequal-length band is triangulated so the
-    ///   triangle padding is distributed across the band.
+    ///   / per-face customdata is copied verbatim from the bordering faces, or
+    ///   from a face at the vertex where a loop edge has none (§6.2). The rung
+    ///   edges are reported in `edges.out` (§6.3).
+    /// - **§7 refinement** — an unequal-length band is triangulated, then its
+    ///   rungs and diagonals are rotated to flatten it, never joining two verts
+    ///   of one loop. This uses the persistent vertex tag: such a pair returns
+    ///   with loop A's verts untagged and loop B's tagged.
     /// - **§8 merge** — under `use_merge` each A vertex is mapped onto its B
     ///   partner (after moving B by `merge_factor` toward A and blending its
     ///   customdata), and the map is handed to [`Self::weld_verts`]; no band is
@@ -147,11 +152,8 @@ impl LoopMesh {
         }
         let pair_indices = bridge_pairings(loops.len(), params.use_pairs, use_cyclic);
 
-        let mut result = BridgeLoopsResult {
-            ok: true,
-            faces_out: Vec::new(),
-            edges_out: Vec::new(),
-        };
+        let mut faces_out: Vec<FaceKey> = Vec::new();
+        let mut marked_edges: HashSet<EdgeKey> = HashSet::new();
 
         for (ia, ib) in pair_indices {
             // Split the borrow: align needs &self for geometry, so pull the
@@ -161,16 +163,39 @@ impl LoopMesh {
             let mut loop_a = clone_loop(&loops[ia]);
             let mut loop_b = clone_loop(&loops[ib]);
 
-            self.bridge_align_pair(&mut loop_a, &mut loop_b, params, !params.use_merge);
+            let padded =
+                self.bridge_align_pair(&mut loop_a, &mut loop_b, params, !params.use_merge);
 
             if params.use_merge {
                 self.bridge_merge_pair(&loop_a, &loop_b, params.merge_factor);
             } else {
-                self.bridge_build_band(&loop_a, &loop_b, &mut result);
+                let mut band_faces = self.bridge_build_band(&loop_a, &loop_b);
+                if padded {
+                    self.bridge_refine_band(&loop_a, &loop_b, &mut band_faces);
+                }
+                self.bridge_mark_band_edges(&loop_a, &loop_b, &band_faces, &mut marked_edges);
+                faces_out.extend(band_faces);
             }
         }
 
-        result
+        // §7.4 — the slots are read off the finished mesh. A later pair can
+        // rework a face it shares with an earlier one, so a key collected on
+        // the way may be dead. It may also have been reissued, but every face
+        // and edge created here belongs to a band, so a live key is a member.
+        faces_out.retain(|&face| self.faces.try_get(face).is_some());
+        faces_out.sort_unstable_by_key(|face| face.as_usize());
+        faces_out.dedup();
+        let mut edges_out: Vec<EdgeKey> = marked_edges
+            .into_iter()
+            .filter(|&edge| self.edges.try_get(edge).is_some())
+            .collect();
+        edges_out.sort_unstable_by_key(|edge| edge.as_usize());
+
+        BridgeLoopsResult {
+            ok: true,
+            faces_out,
+            edges_out,
+        }
     }
 
     /// §3 / §3.2 — flood the input edges into maximal edge loops. A vertex
@@ -317,13 +342,14 @@ impl LoopMesh {
     /// §5 — match loop B to loop A so step `i` of A corresponds to step `i` of
     /// B. `loop_a` is forced to be the longer side up front so the §5.5 padding
     /// always pads B. `build_mode` enables the build-only winding vote (§5.3).
+    /// Returns whether B was padded, that is, whether the lengths differed.
     fn bridge_align_pair(
         &self,
         loop_a: &mut EdgeLoop,
         loop_b: &mut EdgeLoop,
         params: BridgeLoopsParams,
         build_mode: bool,
-    ) {
+    ) -> bool {
         // §5 — A is the longer loop.
         if loop_b.len() > loop_a.len() {
             std::mem::swap(loop_a, loop_b);
@@ -339,6 +365,13 @@ impl LoopMesh {
 
         self.bridge_reconcile_winding(loop_a, loop_b, between, !closed, build_mode);
 
+        // §5.5 — pad B up to A's length with repeated verts. The rotation and
+        // the twist below act on the padded list.
+        let padded = loop_a.len() > loop_b.len();
+        if padded {
+            bridge_pad_loop(loop_b, loop_a.len());
+        }
+
         if closed {
             // §5.4 — rotate B to the lowest-distance offset against A.
             self.bridge_rotate_lowest_distance(loop_a, loop_b);
@@ -346,10 +379,7 @@ impl LoopMesh {
             bridge_apply_twist(loop_b, params.twist_offset);
         }
 
-        // §5.5 — pad B up to A's length with repeated verts.
-        if loop_a.len() > loop_b.len() {
-            bridge_pad_loop(loop_b, loop_a.len());
-        }
+        padded
     }
 
     /// §5.1 — for open loops, flip B if the two chains were discovered running
@@ -523,9 +553,10 @@ impl LoopMesh {
         tally
     }
 
-    /// §5.4 — rotate B (a closed loop) to the starting offset that minimises
-    /// the total rung length against A's fixed start. An early cutoff skips
-    /// candidates that already exceed the running best.
+    /// §5.4 — rotate B (a closed loop, already padded to A's length) to the
+    /// starting offset that minimises the total rung length against A's fixed
+    /// start. An early cutoff skips candidates that already exceed the running
+    /// best.
     fn bridge_rotate_lowest_distance(&self, loop_a: &EdgeLoop, loop_b: &mut EdgeLoop) {
         let count = loop_b.len();
         if count == 0 {
@@ -541,15 +572,13 @@ impl LoopMesh {
             .iter()
             .map(|&v| self.vertex_position(v))
             .collect();
-        // The rung walk compares position i of A against position i of B; only
-        // the first min(len) rungs constrain the offset when A is longer.
-        let compare = pos_a.len().min(count);
+        debug_assert_eq!(pos_a.len(), count, "B is padded before it is rotated");
 
         let mut best_offset = 0;
         let mut best_total = f32::INFINITY;
         for offset in 0..count {
             let mut total = 0.0_f32;
-            for i in 0..compare {
+            for i in 0..count {
                 let delta = pos_a[i] - pos_b[(i + offset) % count];
                 total += delta.length();
                 if total >= best_total {
@@ -568,24 +597,21 @@ impl LoopMesh {
     }
 
     /// §6 — walk the two aligned sequences in lockstep, emitting a band face
-    /// per step. Equal-length bands emit clean quads; unequal-length bands emit
-    /// triangle-padded steps that are then triangulated (§7).
+    /// per step: a quad, or a triangle where a padded B vert repeats. Returns the
+    /// band's faces, reused ones included.
     fn bridge_build_band(
         &mut self,
         loop_a: &EdgeLoop,
         loop_b: &EdgeLoop,
-        result: &mut BridgeLoopsResult,
-    ) {
+    ) -> SmallVec<[FaceKey; 16]> {
+        let mut band_faces: SmallVec<[FaceKey; 16]> = SmallVec::new();
         let closed = loop_a.closed && loop_b.closed;
         let count = loop_a.len().min(loop_b.len());
         if count < 2 {
-            return;
+            return band_faces;
         }
         let steps = if closed { count } else { count - 1 };
 
-        let was_unequal = bridge_loop_has_repeat(loop_b) || bridge_loop_has_repeat(loop_a);
-
-        let mut band_faces: SmallVec<[FaceKey; 16]> = SmallVec::new();
         for step in 0..steps {
             let next = (step + 1) % count;
             let v_a = loop_a.verts[step];
@@ -598,20 +624,64 @@ impl LoopMesh {
             }
         }
 
-        // §7 — distribute the triangle padding across an unequal-length band by
-        // triangulating every band face. (The beautify diagonal-swap that the
-        // guide layers on top rotates diagonals but does not change the
-        // face/edge counts that the parity pin asserts.)
-        if was_unequal {
-            for &face in &band_faces {
-                if self.faces.try_get(face).is_some() && self.face_len(face) > 3 {
-                    self.face_calc_normal(face);
-                    self.face_triangulate(face, QuadMethod::Beauty, NgonMethod::Beauty);
-                }
+        band_faces
+    }
+
+    /// §7 — refine an unequal pair's band: split its quads, then let one
+    /// restricted beautify pass over the whole band rotate rungs and diagonals.
+    /// `band_faces` ends up holding the band's triangles as the pass left them.
+    fn bridge_refine_band(
+        &mut self,
+        loop_a: &EdgeLoop,
+        loop_b: &EdgeLoop,
+        band_faces: &mut SmallVec<[FaceKey; 16]>,
+    ) {
+        // §7 step 1 — in storage order, which differs from step order when a
+        // step reused an older quad or a new one filled a freed slot. The quad
+        // split last holds the radial entry of the rung it shares, and that
+        // face's data goes to both triangles when the rung rotates.
+        band_faces.sort_unstable_by_key(|face| face.as_usize());
+        for index in 0..band_faces.len() {
+            let face = band_faces[index];
+            if self.face_len(face) > 3 {
+                let triangles =
+                    self.face_triangulate_collect(face, QuadMethod::Beauty, NgonMethod::Beauty);
+                band_faces.extend(triangles.split_off);
             }
         }
 
-        self.bridge_collect_outputs(loop_a, loop_b, &band_faces, result);
+        // §7 step 2 — in this order, so a vert on both loops ends up tagged.
+        for &vert in &loop_a.verts {
+            self.set_vert_tag(vert, false);
+        }
+        for &vert in &loop_b.verts {
+            self.set_vert_tag(vert, true);
+        }
+
+        // The guide passes every mesh edge in storage order. An edge can only
+        // rotate when both its faces are band triangles, so the band's own edges
+        // in the same order give the same candidates without a mesh-wide walk.
+        let mut band_edges: Vec<EdgeKey> = Vec::with_capacity(3 * band_faces.len());
+        for &face in band_faces.iter() {
+            band_edges.extend(
+                self.iter_face_loops(face)
+                    .map(|corner| self.loop_edge(corner)),
+            );
+        }
+        band_edges.sort_unstable_by_key(|edge| edge.as_usize());
+        band_edges.dedup();
+
+        let rotated = self.beautify_fill(
+            band_faces,
+            &band_edges,
+            BeautifyFillOptions {
+                use_restrict_tag: true,
+                method: BeautifyMethod::Angle,
+            },
+        );
+        // A rotation replaces two of the band's faces. It may reissue their keys.
+        band_faces.extend(rotated.faces().copied());
+        band_faces.retain(|face| self.faces.try_get(*face).is_some());
     }
 
     /// §6 — create (or reuse) one band face spanning the four (or three) corner
@@ -640,17 +710,24 @@ impl LoopMesh {
             return Some(existing);
         }
 
-        // Capture the per-loop customdata sources on the loop edges before
-        // the new face is created (§6.2).
-        let source_loop_a = self.bridge_source_loop(v_a, v_a_next);
-        let source_loop_a_next = self.bridge_source_loop(v_a_next, v_a);
-        let source_loop_b = self.bridge_source_loop(v_b, v_b_next);
-        let source_loop_b_next = self.bridge_source_loop(v_b_next, v_b);
-        let source_face = source_loop_a
-            .or(source_loop_a_next)
-            .or(source_loop_b)
-            .or(source_loop_b_next)
-            .map(|l| self.loop_face(l));
+        // §6.2 — find the source corners before the new face is created: once it
+        // is attached it would answer the lookups itself.
+        let copies_data = !self.loop_attribs.is_empty() || !self.face_attribs.is_empty();
+        let ([source_loop_a, source_loop_a_next], [source_loop_b, source_loop_b_next]) =
+            if !copies_data {
+                ([None; 2], [None; 2])
+            } else if v_b != v_b_next {
+                (
+                    self.bridge_source_corners(v_a, v_a_next),
+                    self.bridge_source_corners(v_b, v_b_next),
+                )
+            } else {
+                (
+                    self.bridge_source_corners(v_a, v_a_next),
+                    [self.bridge_first_corner_at(v_b); 2],
+                )
+            };
+        let source_face = source_loop_a.or(source_loop_b).map(|l| self.loop_face(l));
 
         let edges: SmallVec<[EdgeKey; 4]> = {
             let mut es = SmallVec::new();
@@ -696,34 +773,48 @@ impl LoopMesh {
         Some(face)
     }
 
-    /// §6.2 — the corner loop, on a face bordering the edge `{from, to}`, that
-    /// sits at vertex `from`. Used as the per-loop customdata source. A
-    /// bordering face has a corner loop at *both* endpoints of the edge, so the
-    /// requested endpoint is found by taking any radial loop on the edge and, if
-    /// its own vertex is the other endpoint, stepping to the next corner of the
-    /// same face. `None` when the edge is missing or borders no face.
-    fn bridge_source_loop(&self, from: VertexKey, to: VertexKey) -> Option<LoopKey> {
-        let edge = self.query_edge_exists(from, to)?;
-        let radial = self.iter_radial_loops(edge).next()?;
-        let corner = if self.loop_vertex(radial) == from {
-            radial
-        } else {
-            self.loop_next(radial)
-        };
-        debug_assert_eq!(self.loop_vertex(corner), from);
-        Some(corner)
+    /// §6.2 — the source corners for the two ends of the loop edge `{v0, v1}`,
+    /// in that order. An edge with a face gives both corners of the face on its
+    /// radial entry. Otherwise each end is looked up alone, and an end with no
+    /// face borrows the other's corner.
+    fn bridge_source_corners(&self, v0: VertexKey, v1: VertexKey) -> [Option<LoopKey>; 2] {
+        let entry = self
+            .query_edge_exists(v0, v1)
+            .and_then(|edge| self.edge_radial_entry(edge));
+        if let Some(entry) = entry {
+            let next = self.loop_next(entry);
+            return if self.loop_vertex(entry) == v0 {
+                [Some(entry), Some(next)]
+            } else {
+                [Some(next), Some(entry)]
+            };
+        }
+        let corner_0 = self.bridge_first_corner_at(v0);
+        let corner_1 = self.bridge_first_corner_at(v1);
+        [corner_0.or(corner_1), corner_1.or(corner_0)]
     }
 
-    /// §6.3 — fold every band face's edges into `edges.out`, then drop the
-    /// edges lying along either input loop, leaving exactly the rung edges.
-    fn bridge_collect_outputs(
+    /// §6.2 — the corner at `vert` of the face on the radial entry of the first
+    /// edge in `vert`'s disk cycle that has a face.
+    fn bridge_first_corner_at(&self, vert: VertexKey) -> Option<LoopKey> {
+        self.vert_fan_loops(vert).next(self)
+    }
+
+    /// §6.3 — mark every edge of the pair's band faces, then unmark the edges
+    /// lying along either loop.
+    fn bridge_mark_band_edges(
         &self,
         loop_a: &EdgeLoop,
         loop_b: &EdgeLoop,
         band_faces: &[FaceKey],
-        result: &mut BridgeLoopsResult,
+        marked_edges: &mut HashSet<EdgeKey>,
     ) {
-        let mut loop_edges: HashSet<EdgeKey> = HashSet::new();
+        for &face in band_faces {
+            marked_edges.extend(
+                self.iter_face_loops(face)
+                    .map(|corner| self.loop_edge(corner)),
+            );
+        }
         for edge_loop in [loop_a, loop_b] {
             let span = if edge_loop.closed {
                 edge_loop.len()
@@ -734,25 +825,7 @@ impl LoopMesh {
                 let v0 = edge_loop.verts[i];
                 let v1 = edge_loop.verts[(i + 1) % edge_loop.len()];
                 if let Some(edge) = self.query_edge_exists(v0, v1) {
-                    loop_edges.insert(edge);
-                }
-            }
-        }
-
-        let mut seen_faces: HashSet<FaceKey> = HashSet::new();
-        let mut seen_edges: HashSet<EdgeKey> = HashSet::new();
-        for &face in band_faces {
-            if self.faces.try_get(face).is_none() || !seen_faces.insert(face) {
-                continue;
-            }
-            result.faces_out.push(face);
-            for l in self.iter_face_loops(face) {
-                let edge = self.loop_edge(l);
-                if edge.is_null() || loop_edges.contains(&edge) {
-                    continue;
-                }
-                if seen_edges.insert(edge) {
-                    result.edges_out.push(edge);
+                    marked_edges.remove(&edge);
                 }
             }
         }
@@ -832,32 +905,37 @@ fn bridge_apply_twist(loop_b: &mut EdgeLoop, twist: i32) {
 }
 
 /// §5.5 — expand B to `target` verts by repeating verts, so the extra steps of
-/// the band collapse into triangles. The repeats are distributed as evenly as
-/// possible across the loop.
+/// the band collapse into triangles. Each repeat sits next to its original.
+///
+/// Stage 1 repeats every entry while twice the length still falls short of
+/// `target`. With `s` entries then and `d` missing, stage 2 repeats the entries
+/// at `ceil((2k + 1) · s / 2d) - 1` for `k` in `0..d`; `d <= s`, so these are
+/// distinct and ascending.
 fn bridge_pad_loop(loop_b: &mut EdgeLoop, target: usize) {
-    let original = loop_b.verts.clone();
-    let count = original.len();
+    let count = loop_b.len();
     if count == 0 || count >= target {
         return;
     }
-    let mut padded: Vec<VertexKey> = Vec::with_capacity(target);
-    for i in 0..target {
-        // Map the padded index back onto an original index, repeating verts so
-        // the band's triangle steps are spread out rather than bunched.
-        let source = (i * count) / target;
-        padded.push(original[source.min(count - 1)]);
+    let mut copies = 1;
+    while 2 * count * copies < target {
+        copies *= 2;
     }
-    loop_b.verts = padded;
-}
+    let doubled = count * copies;
+    let missing = target - doubled;
+    let repeat_position = |k: usize| ((2 * k + 1) * doubled).div_ceil(2 * missing) - 1;
 
-fn bridge_loop_has_repeat(edge_loop: &EdgeLoop) -> bool {
-    let mut seen = HashSet::new();
-    for &v in &edge_loop.verts {
-        if !seen.insert(v) {
-            return true;
+    let mut padded: Vec<VertexKey> = Vec::with_capacity(target);
+    let mut repeated = 0;
+    for position in 0..doubled {
+        let vert = loop_b.verts[position / copies];
+        padded.push(vert);
+        if repeated < missing && repeat_position(repeated) == position {
+            padded.push(vert);
+            repeated += 1;
         }
     }
-    false
+    debug_assert_eq!(padded.len(), target);
+    loop_b.verts = padded;
 }
 
 fn has_duplicate_vert(verts: &[VertexKey]) -> bool {
@@ -903,6 +981,9 @@ fn bridge_axis_built_normal(positions: &[Vec3], axis: Vec3) -> Vec3 {
 mod tests {
     use glam::Vec3;
 
+    use crate::loopmesh::test_support::{
+        corner_id, distinct_corner_mesh, source_material, DistinctCornerMesh,
+    };
     use crate::loopmesh::*;
 
     /// Build an open chain of `verts.len()` verts at the given positions and
@@ -1644,5 +1725,597 @@ mod tests {
             ],
         );
         (a, b, ea, eb)
+    }
+
+    /// A mesh of loose edges, created in the order given. Returns the verts and
+    /// the edges.
+    fn loose_edges(
+        positions: &[[f32; 3]],
+        pairs: &[(usize, usize)],
+    ) -> (LoopMesh, Vec<VertexKey>, Vec<EdgeKey>) {
+        let mut mesh = LoopMesh::new();
+        let verts: Vec<VertexKey> = positions
+            .iter()
+            .map(|&position| mesh.create_vertex(Vec3::from(position)))
+            .collect();
+        let edges = pairs
+            .iter()
+            .map(|&(from, to)| mesh.create_edge([verts[from], verts[to]], EdgeCreateFlags::NONE))
+            .collect();
+        (mesh, verts, edges)
+    }
+
+    fn vertex_index(verts: &[VertexKey], vertex: VertexKey) -> usize {
+        verts
+            .iter()
+            .position(|&candidate| candidate == vertex)
+            .expect("the bridge adds no vertex")
+    }
+
+    /// Each face as its sorted fixture vertex indices, the list sorted too.
+    fn face_index_sets(mesh: &LoopMesh, verts: &[VertexKey], faces: &[FaceKey]) -> Vec<Vec<usize>> {
+        let mut sets: Vec<Vec<usize>> = faces
+            .iter()
+            .map(|&face| {
+                let mut set: Vec<usize> = mesh
+                    .face_vert_keys(face)
+                    .into_iter()
+                    .map(|vertex| vertex_index(verts, vertex))
+                    .collect();
+                set.sort_unstable();
+                set
+            })
+            .collect();
+        sets.sort_unstable();
+        sets
+    }
+
+    /// Each edge as its sorted fixture vertex indices, the list sorted too.
+    fn edge_index_pairs(
+        mesh: &LoopMesh,
+        verts: &[VertexKey],
+        edges: &[EdgeKey],
+    ) -> Vec<(usize, usize)> {
+        let mut pairs: Vec<(usize, usize)> = edges
+            .iter()
+            .map(|&edge| {
+                let [from, to] = mesh
+                    .edge_vertices(edge)
+                    .map(|vertex| vertex_index(verts, vertex));
+                (from.min(to), from.max(to))
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    fn assert_slots_in_storage_order(result: &BridgeLoopsResult) {
+        let faces: Vec<usize> = result.faces_out.iter().map(|key| key.as_usize()).collect();
+        let edges: Vec<usize> = result.edges_out.iter().map(|key| key.as_usize()).collect();
+        assert!(faces.windows(2).all(|pair| pair[0] < pair[1]), "{faces:?}");
+        assert!(edges.windows(2).all(|pair| pair[0] < pair[1]), "{edges:?}");
+    }
+
+    /// The loop edges of the 3-against-2 bands of §7.2.
+    const THREE_TWO_LOOPS: [(usize, usize); 3] = [(0, 1), (1, 2), (3, 4)];
+
+    /// §7.2's first worked example.
+    const BENT_BAND: [[f32; 3]; 5] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [3.0, 0.0, 1.0],
+        [2.0, 1.0, 0.0],
+        [4.0, 1.0, 0.0],
+    ];
+
+    /// [`BENT_BAND`] with room for a face on every loop edge.
+    const BENT_BAND_ATTACHED: [[f32; 3]; 10] = [
+        BENT_BAND[0],
+        BENT_BAND[1],
+        BENT_BAND[2],
+        BENT_BAND[3],
+        BENT_BAND[4],
+        [0.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [3.0, -1.0, 1.0],
+        [2.0, 2.0, 0.0],
+        [4.0, 2.0, 0.0],
+    ];
+
+    /// The three loop edges of a 3-against-2 band whose faces created them.
+    fn three_two_edges(source: &DistinctCornerMesh) -> Vec<EdgeKey> {
+        THREE_TWO_LOOPS
+            .iter()
+            .map(|&(from, to)| {
+                source
+                    .mesh
+                    .query_edge_exists(source.verts[from], source.verts[to])
+                    .expect("a face carries the loop edge")
+            })
+            .collect()
+    }
+
+    /// The live face on exactly these fixture vertices.
+    fn face_on(source: &DistinctCornerMesh, ring: &[usize]) -> FaceKey {
+        let keys: Vec<VertexKey> = ring.iter().map(|&vertex| source.verts[vertex]).collect();
+        source
+            .mesh
+            .face_exists(&keys)
+            .expect("the band has a face on these vertices")
+    }
+
+    /// §5.5 — the guide's placement table, plus a length the doubling stage
+    /// stops just short of doubling again.
+    #[test]
+    fn padding_places_repeats_as_tabulated() {
+        let padded = |count: usize, target: usize| -> Vec<u32> {
+            let mut edge_loop = super::EdgeLoop {
+                verts: (0..count as u32).map(VertexKey).collect(),
+                closed: false,
+                centre: Vec3::ZERO,
+            };
+            super::bridge_pad_loop(&mut edge_loop, target);
+            edge_loop.verts.iter().map(|vertex| vertex.0).collect()
+        };
+        assert_eq!(padded(2, 3), [0, 0, 1]);
+        assert_eq!(padded(3, 4), [0, 1, 1, 2]);
+        assert_eq!(padded(3, 5), [0, 0, 1, 2, 2]);
+        assert_eq!(padded(3, 10), [0, 0, 0, 1, 1, 1, 1, 2, 2, 2]);
+        assert_eq!(padded(3, 6), [0, 0, 1, 1, 2, 2]);
+    }
+
+    /// §5.5 / §7.2 — nothing rotates on a flat band, so the padding decides
+    /// which A edges each B vertex takes. 3 against 17 pads to 6, 5 and 6
+    /// copies, and the two quads both give their A edge to the middle vertex.
+    #[test]
+    fn flat_band_follows_the_padding() {
+        const A_COUNT: usize = 17;
+        let mut positions: Vec<[f32; 3]> = (0..A_COUNT).map(|i| [i as f32, 0.0, 0.0]).collect();
+        positions.extend([[0.0, 1.0, 0.0], [8.0, 1.0, 0.0], [16.0, 1.0, 0.0]]);
+        let mut pairs: Vec<(usize, usize)> = (0..A_COUNT - 1).map(|i| (i, i + 1)).collect();
+        pairs.extend([(17, 18), (18, 19)]);
+        let (mut mesh, verts, edges) = loose_edges(&positions, &pairs);
+
+        let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+        let mut expected = vec![vec![5, 17, 18], vec![11, 18, 19]];
+        expected.extend((0..5).map(|a| vec![a, a + 1, 17]));
+        expected.extend((5..11).map(|a| vec![a, a + 1, 18]));
+        expected.extend((11..16).map(|a| vec![a, a + 1, 19]));
+        expected.sort_unstable();
+        assert_eq!(face_index_sets(&mesh, &verts, &mesh.face_keys()), expected);
+        assert_eq!(
+            face_index_sets(&mesh, &verts, &result.faces_out),
+            expected,
+            "faces.out holds the whole band"
+        );
+        // §7.4 — an open pair of `k` and `m` verts reports `k + m - 1` edges.
+        assert_eq!(result.edges_out.len(), A_COUNT + 3 - 1);
+    }
+
+    /// §7.2, first example — rung `1–4` rotates to `2–3`, and both slots hold
+    /// the band as the rotation left it. The second call starts with all of A
+    /// tagged, which step 2 of §7 clears.
+    #[test]
+    fn bent_band_rotates_a_rung() {
+        for tag_a_first in [false, true] {
+            let (mut mesh, verts, edges) = loose_edges(&BENT_BAND, &THREE_TWO_LOOPS);
+            for &vertex in &verts[..3] {
+                mesh.set_vert_tag(vertex, tag_a_first);
+            }
+
+            let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+            let expected = [[0, 1, 3], [1, 2, 3], [2, 3, 4]];
+            assert_eq!(face_index_sets(&mesh, &verts, &mesh.face_keys()), expected);
+            assert_eq!(face_index_sets(&mesh, &verts, &result.faces_out), expected);
+            assert_eq!(
+                edge_index_pairs(&mesh, &verts, &result.edges_out),
+                [(0, 3), (1, 3), (2, 3), (2, 4)]
+            );
+            assert_slots_in_storage_order(&result);
+        }
+    }
+
+    /// §7.2, second example, with a face on every loop edge and one more at
+    /// vertex 4 that borders neither loop and comes first in its disk cycle.
+    fn restricted_band() -> DistinctCornerMesh {
+        distinct_corner_mesh(
+            &[
+                [-1.0, 0.0, 0.0],
+                [0.0, -2.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [-1.0, 2.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [-1.0, -3.0, 0.0],
+                [1.0, -3.0, 1.0],
+                [-1.0, 3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, 2.5, 0.0],
+                [0.5, 3.0, 0.0],
+            ],
+            &[&[4, 9, 10], &[5, 1, 0], &[6, 2, 1], &[3, 4, 8, 7]],
+            &[],
+        )
+    }
+
+    /// §7.1 / §7.2 — chord `0–2` would flatten rung `1–4`, but both its ends are
+    /// on A. Beautify-fill without the restriction takes it, so the band's shape
+    /// does depend on the tags.
+    #[test]
+    fn restriction_blocks_a_same_loop_chord() {
+        let mut source = restricted_band();
+        let edges = three_two_edges(&source);
+
+        let result = source
+            .mesh
+            .bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(
+            face_index_sets(&source.mesh, &source.verts, &result.faces_out),
+            [[0, 1, 4], [0, 3, 4], [1, 2, 4]]
+        );
+        assert_eq!(
+            edge_index_pairs(&source.mesh, &source.verts, &result.edges_out),
+            [(0, 3), (0, 4), (1, 4), (2, 4)]
+        );
+
+        let all_edges = source.mesh.edge_keys();
+        let unrestricted = BeautifyFillOptions {
+            use_restrict_tag: false,
+            method: BeautifyMethod::Angle,
+        };
+        source
+            .mesh
+            .beautify_fill(&result.faces_out, &all_edges, unrestricted);
+        assert!(source
+            .mesh
+            .query_edge_exists(source.verts[0], source.verts[2])
+            .is_some());
+    }
+
+    /// §6.2 — a padding step looks its repeated vertex up in the disk cycle even
+    /// though B's edge there has a face, while the quad beside it takes the
+    /// corner from that edge's face.
+    #[test]
+    fn padding_step_looks_up_its_repeated_vertex() {
+        let mut source = restricted_band();
+        let edges = three_two_edges(&source);
+
+        source
+            .mesh
+            .bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(
+            source.face_data(face_on(&source, &[4, 1, 2]), &[1, 2, 4]),
+            (
+                source_material(2),
+                vec![corner_id(2, 1), corner_id(2, 2), corner_id(0, 4)]
+            )
+        );
+        for (ring, corners) in [
+            (
+                [0, 1, 4],
+                [corner_id(1, 0), corner_id(1, 1), corner_id(3, 4)],
+            ),
+            (
+                [0, 3, 4],
+                [corner_id(1, 0), corner_id(3, 3), corner_id(3, 4)],
+            ),
+        ] {
+            assert_eq!(
+                source.face_data(face_on(&source, &ring), &ring),
+                (source_material(1), corners.to_vec())
+            );
+        }
+    }
+
+    /// §7.4 — steps 0 and 1 copy different faces, and the rung between them
+    /// rotates. Both of its triangles take the face data of the one on the
+    /// rung's radial entry, the quad's half, and every corner stays with its
+    /// vertex: vertex 1 keeps step 0's in `{1, 2, 3}`.
+    #[test]
+    fn rotated_rung_carries_face_and_corner_data() {
+        let mut source = distinct_corner_mesh(
+            &BENT_BAND_ATTACHED,
+            &[&[5, 6, 1, 0], &[6, 7, 2, 1], &[3, 4, 9, 8]],
+            &[],
+        );
+        let edges = three_two_edges(&source);
+
+        source
+            .mesh
+            .bridge_loops(&edges, BridgeLoopsParams::default());
+
+        for (ring, corners) in [
+            (
+                [0, 1, 3],
+                [corner_id(0, 0), corner_id(0, 1), corner_id(2, 3)],
+            ),
+            (
+                [1, 2, 3],
+                [corner_id(1, 1), corner_id(1, 2), corner_id(2, 3)],
+            ),
+            (
+                [2, 3, 4],
+                [corner_id(1, 2), corner_id(2, 3), corner_id(2, 4)],
+            ),
+        ] {
+            assert_eq!(
+                source.face_data(face_on(&source, &ring), &ring),
+                (source_material(0), corners.to_vec()),
+                "{ring:?}"
+            );
+        }
+    }
+
+    /// §6 / §7 — a step that finds its face already there reuses it, and the
+    /// refinement and both slots treat it as a band face: its rung `1–4`
+    /// rotates, and rung `2–4`, which predates the call, is reported.
+    #[test]
+    fn reused_face_is_refined_and_reported() {
+        let mut source = distinct_corner_mesh(
+            &BENT_BAND_ATTACHED,
+            &[&[5, 6, 1, 0], &[6, 7, 2, 1], &[3, 4, 9, 8], &[4, 1, 2]],
+            &[],
+        );
+        let edges = three_two_edges(&source);
+
+        let result = source
+            .mesh
+            .bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(source.mesh.face_count(), 6);
+        assert_eq!(
+            face_index_sets(&source.mesh, &source.verts, &result.faces_out),
+            [[0, 1, 3], [1, 2, 3], [2, 3, 4]]
+        );
+        assert_eq!(
+            edge_index_pairs(&source.mesh, &source.verts, &result.edges_out),
+            [(0, 3), (1, 3), (2, 3), (2, 4)]
+        );
+    }
+
+    /// §5.4 / §5.6 — the rotation and the twist act on the padded ring. Rings of
+    /// 7 and 4 verts; a closed pair reports `k + m` faces and edges (§7.4).
+    #[test]
+    fn closed_unequal_rings_rotate_and_twist_after_padding() {
+        let positions = [
+            [2.75, -2.0, 0.5],
+            [2.25, 1.0, 0.75],
+            [1.5, 2.75, 0.25],
+            [-1.75, 1.5, 1.0],
+            [-3.0, 1.0, 0.0],
+            [-3.5, -1.0, 0.75],
+            [1.0, -2.0, 0.25],
+            [-1.75, 0.0, 3.0],
+            [0.25, -2.25, 2.25],
+            [1.75, -0.5, 2.5],
+            [0.75, 2.0, 2.75],
+        ];
+        let pairs: Vec<(usize, usize)> = (0..7)
+            .map(|i| (i, (i + 1) % 7))
+            .chain((0..4).map(|i| (7 + i, 7 + (i + 1) % 4)))
+            .collect();
+        let shared = [
+            [0, 1, 9],
+            [0, 6, 9],
+            [1, 2, 10],
+            [1, 9, 10],
+            [2, 3, 10],
+            [3, 7, 10],
+            [5, 6, 8],
+            [6, 8, 9],
+        ];
+        for (twist_offset, others) in [
+            (0, [[3, 4, 7], [4, 5, 7], [5, 7, 8]]),
+            (1, [[3, 4, 8], [3, 7, 8], [4, 5, 8]]),
+        ] {
+            let (mut mesh, verts, edges) = loose_edges(&positions, &pairs);
+            let params = BridgeLoopsParams {
+                twist_offset,
+                ..Default::default()
+            };
+
+            let result = mesh.bridge_loops(&edges, params);
+
+            let mut expected = [shared.as_slice(), others.as_slice()].concat();
+            expected.sort_unstable();
+            assert_eq!(
+                face_index_sets(&mesh, &verts, &result.faces_out),
+                expected,
+                "twist {twist_offset}"
+            );
+            assert_eq!(mesh.face_count(), 11);
+            assert_eq!(result.edges_out.len(), 11);
+        }
+    }
+
+    /// §6.2 — neither loop edge has a face, so each end is looked up in its own
+    /// disk cycle. Verts 1 and 2 have none and borrow from the edge's other end.
+    /// Vertex 0's first edge with a face carries faces 0 and 1; its radial entry
+    /// is the one attached last.
+    #[test]
+    fn bare_loop_edges_borrow_corners_at_their_verts() {
+        let mut source = distinct_corner_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [-1.0, -1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [-1.0, -2.0, 0.0],
+                [-1.0, 1.0, 0.0],
+                [-2.0, 0.0, 0.0],
+                [3.0, 3.0, 0.0],
+                [2.0, 3.0, 0.0],
+            ],
+            &[&[0, 4, 5], &[0, 4, 6, 5], &[0, 7, 8], &[3, 9, 10]],
+            &[],
+        );
+        let edges = [(0, 1), (2, 3)].map(|(from, to)| {
+            source.mesh.create_edge(
+                [source.verts[from], source.verts[to]],
+                EdgeCreateFlags::NONE,
+            )
+        });
+
+        let result = source
+            .mesh
+            .bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(result.faces_out.len(), 1);
+        assert_eq!(
+            source.face_data(result.faces_out[0], &[0, 1, 2, 3]),
+            (
+                source_material(1),
+                vec![
+                    corner_id(1, 0),
+                    corner_id(1, 0),
+                    corner_id(3, 3),
+                    corner_id(3, 3)
+                ]
+            )
+        );
+    }
+
+    /// §7.3 / §7.4 — a chain refines each unequal pair on its own and fills the
+    /// slots once: together the bands are every face of the mesh and every edge
+    /// that is not a loop edge, each joining two different loops.
+    #[test]
+    fn chain_of_unequal_loops_reports_every_band() {
+        let mut positions = BENT_BAND.to_vec();
+        positions.extend([[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [3.0, 2.0, 1.0]]);
+        let loop_of = [0, 0, 0, 1, 1, 2, 2, 2];
+        let pairs = [(0, 1), (1, 2), (3, 4), (5, 6), (6, 7)];
+        let (mut mesh, verts, edges) = loose_edges(&positions, &pairs);
+
+        let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!(mesh.face_count(), 6);
+        assert_eq!(result.faces_out, mesh.face_keys());
+        assert!(result
+            .faces_out
+            .iter()
+            .all(|&face| mesh.face_len(face) == 3));
+        let mut band_edges = mesh.edge_keys();
+        band_edges.retain(|edge| !edges.contains(edge));
+        assert_eq!(result.edges_out, band_edges);
+        assert_eq!(result.edges_out.len(), 8);
+        for (from, to) in edge_index_pairs(&mesh, &verts, &result.edges_out) {
+            assert_ne!(loop_of[from], loop_of[to], "edge {from}-{to}");
+        }
+    }
+
+    /// §7.4 — the slots are in storage order on an equal pair too. The freed
+    /// slots are reused newest first, so the band is not built in that order.
+    #[test]
+    fn equal_band_slots_are_in_storage_order() {
+        let mut mesh = LoopMesh::new();
+        let edges = stacked_open(&mut mesh, 2);
+        let scratch: Vec<VertexKey> = (0..4)
+            .map(|i| mesh.create_vertex(Vec3::new(i as f32, 9.0, 0.0)))
+            .collect();
+        let scratch_faces = [[0, 1, 2], [0, 2, 3]]
+            .map(|ring| mesh.face_create_verts(&ring.map(|i| scratch[i]), FaceCreateFlags::NONE));
+        let mut scratch_edges = mesh.edge_keys();
+        scratch_edges.retain(|edge| !edges.contains(edge));
+        for face in scratch_faces {
+            mesh.face_kill(face);
+        }
+        for edge in scratch_edges {
+            mesh.edge_kill(edge);
+        }
+
+        let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+        assert_eq!((result.faces_out.len(), result.edges_out.len()), (2, 3));
+        assert_slots_in_storage_order(&result);
+    }
+
+    /// §7 step 1 — the quads are split in storage order, whichever step met them
+    /// first. Rung `3–7` lies between steps 2 and 3 and rotates to `4–6`, and
+    /// both results take the material of the quad split last. The quad that is in
+    /// the mesh before the call is stored first, so the other one decides.
+    #[test]
+    fn band_quads_split_in_storage_order() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 2.0, 1.0],
+            [2.0, 2.0, 0.0],
+            [5.0, 2.0, 0.0],
+            [6.0, 2.0, 0.0],
+            [0.0, -2.0, 0.0],
+            [1.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+        ];
+        let step_3_stored: [&[usize]; 4] = [&[0, 1, 9], &[1, 2, 10], &[2, 3, 11], &[7, 8, 4, 3]];
+        let step_2_stored: [&[usize]; 4] = [&[0, 1, 9], &[1, 2, 10], &[6, 7, 3, 2], &[3, 4, 11]];
+        let rotated_materials = [step_3_stored, step_2_stored].map(|faces| {
+            let mut source = distinct_corner_mesh(&positions, &faces, &[]);
+            let edges = [(0, 1), (1, 2), (2, 3), (3, 4), (5, 6), (6, 7), (7, 8)].map(
+                |(from, to): (usize, usize)| {
+                    source.mesh.create_edge(
+                        [source.verts[from], source.verts[to]],
+                        EdgeCreateFlags::NO_DUPLICATE,
+                    )
+                },
+            );
+
+            source
+                .mesh
+                .bridge_loops(&edges, BridgeLoopsParams::default());
+
+            [[3, 4, 6], [4, 6, 7]]
+                .map(|ring| source.mesh.face_material_index(face_on(&source, &ring)))
+        });
+        assert_eq!(rotated_materials, [[3, 3], [4, 4]]);
+    }
+
+    /// §7 — only a length difference triggers the refinement. The ring `0–3`
+    /// carries a tail at vertex 0, so discovery lists it as the open loop
+    /// `[0, 3, 2, 1, 0]`: as long as the chain beside it, with a repeated
+    /// vertex. That band keeps its four quads. The chain against the 2-vertex
+    /// tail is an unequal pair and is all triangles.
+    #[test]
+    fn equal_pair_with_a_repeated_vertex_keeps_its_quads() {
+        let (mut mesh, _, edges) = loose_edges(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.25, 0.0, 1.0],
+                [0.0, 0.0, 4.0],
+            ],
+            &[
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (0, 1),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 8),
+                (0, 9),
+            ],
+        );
+
+        let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+
+        let with_corners = |corners: usize| {
+            let matching = |face: &&FaceKey| mesh.face_len(**face) == corners;
+            result.faces_out.iter().filter(matching).count()
+        };
+        assert_eq!((with_corners(4), with_corners(3)), (4, 5));
     }
 }

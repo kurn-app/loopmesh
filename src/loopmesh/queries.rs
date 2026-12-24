@@ -238,6 +238,9 @@ impl LoopMesh {
     /// caller-settable tag an operator reads as input (e.g. `beautify_fill`'s
     /// `use_restrict_tag` seam restriction, BEAUTIFY_FILL.md §6.2). It is a
     /// persistent flag the caller sets *before* the op; the op only reads it.
+    /// The exception is [`Self::bridge_loops`]: a pair of unequal loops
+    /// overwrites the tag on both loops' verts, clear on the longer loop and set
+    /// on the shorter, and leaves it that way (BRIDGE_LOOPS.md §7 step 2).
     ///
     /// why TAG0: of the three available header tag bits
     /// ([`ElementFlags::TAG0`]..[`TAG2`]) loopmesh fixes TAG0 as the single
