@@ -91,7 +91,7 @@ impl LoopMesh {
     /// [`HOLES_FILL.md`](../../../../bmesh-guides/operators/HOLES_FILL.md):
     /// the §3 boundary-net tagging, the §4 two-front minimal-cycle fill (§4.1
     /// fillable edges / failed-seed net removal, §4.2 two-front breadth-first
-    /// walk, §4.3 per-front spans-distinct-faces gate, §4.4 overlap rejection,
+    /// walk, §4.3 per-front spans-distinct-faces gate, §4.4 overlap test,
     /// §4.5 refinement and seed order, §4.6 cap build), the §5 `sides` post-fill
     /// deletion of oversized caps, and the §6 attribute / winding flood with the
     /// §6.3 normal recalculation of caps the flood never reaches.
@@ -381,7 +381,7 @@ impl LoopMesh {
                     // §4.3 — only the flags at the two ends decide; the
                     // connecting edge's own face is never consulted.
                     if (claim.spans_distinct || other_claim.spans_distinct)
-                        && !self.holes_fill_overlaps_face(edge, claims)
+                        && !self.holes_fill_overlaps_face(vertex, other, claims)
                     {
                         return VertexStep::Accepted { connecting: edge };
                     }
@@ -412,17 +412,23 @@ impl LoopMesh {
         }
     }
 
+    /// The claimed vertices from `vertex` back to its root.
+    fn holes_fill_path_to_root(
+        vertex: VertexKey,
+        claims: &HashMap<VertexKey, Claim>,
+    ) -> impl Iterator<Item = VertexKey> + '_ {
+        std::iter::successors(Some(vertex), move |current| {
+            let claim = &claims[current];
+            (!claim.is_root).then_some(claim.predecessor)
+        })
+    }
+
     /// The claimed vertices from `vertex`'s root out to `vertex`.
     fn holes_fill_half_path(
         vertex: VertexKey,
         claims: &HashMap<VertexKey, Claim>,
     ) -> Vec<VertexKey> {
-        let mut path = vec![vertex];
-        let mut current = vertex;
-        while !claims[&current].is_root {
-            current = claims[&current].predecessor;
-            path.push(current);
-        }
+        let mut path: Vec<VertexKey> = Self::holes_fill_path_to_root(vertex, claims).collect();
         path.reverse();
         path
     }
@@ -438,36 +444,45 @@ impl LoopMesh {
     ) -> Vec<VertexKey> {
         let [first, second] = mesh.edge_vert_keys(connecting);
         let mut corners = Self::holes_fill_half_path(second, claims);
-        let mut tail = Self::holes_fill_half_path(first, claims);
-        tail.reverse();
-        corners.extend(tail);
+        corners.extend(Self::holes_fill_path_to_root(first, claims));
         corners
     }
 
-    /// §4.4 — would the cycle closed by `connecting` cover every vertex of an
-    /// existing face? Such a cap would stack over a region already faced.
+    /// §4.4 — is the loop closed by the edge from `processed` to `other` refused
+    /// for containing an existing face? The last face examined decides, so the
+    /// visit order matters: `other`'s half-path, then `processed`'s, each from
+    /// its root.
     fn holes_fill_overlaps_face(
         &self,
-        connecting: EdgeKey,
+        processed: VertexKey,
+        other: VertexKey,
         claims: &HashMap<VertexKey, Claim>,
     ) -> bool {
-        let corners = Self::holes_fill_cap_corners(connecting, self, claims);
-        if corners.len() < 3 {
-            return true;
-        }
-        let corner_set: HashSet<VertexKey> = corners.iter().copied().collect();
-        for &corner in &corners {
-            for face in self.vert_face_keys(corner) {
-                if self
-                    .face_vert_keys(face)
-                    .iter()
-                    .all(|face_vertex| corner_set.contains(face_vertex))
-                {
-                    return true;
+        let mut visit: Vec<VertexKey> = Self::holes_fill_path_to_root(processed, claims)
+            .chain(Self::holes_fill_path_to_root(other, claims))
+            .collect();
+        visit.reverse();
+        let on_loop: HashSet<VertexKey> = visit.iter().copied().collect();
+
+        let mut found_outside: HashSet<FaceKey> = HashSet::new();
+        let mut refused = false;
+        for &corner in &visit {
+            let mut fan = self.vert_fan_loops(corner);
+            while let Some(fan_loop) = fan.next(self) {
+                let face = self.loop_face(fan_loop);
+                if self.face_len(face) > visit.len() || found_outside.contains(&face) {
+                    continue;
                 }
+                refused = self
+                    .face_loop_iter(fan_loop)
+                    .all(|face_loop| on_loop.contains(&self.loop_vertex(face_loop)));
+                if refused {
+                    break;
+                }
+                found_outside.insert(face);
             }
         }
-        false
+        refused
     }
 
     /// §6 — settle the caps that survived: flood the surrounding surface's
@@ -912,8 +927,9 @@ mod tests {
     #[test]
     fn face_boundary_only_creates_nothing() {
         // §4.3 / §7 — selecting exactly a face's own boundary is refused: both
-        // fronts stay confined to that single face (neither flag rises) and the
-        // §4.4 overlap rejection independently sees the candidate covers the face.
+        // fronts stay confined to that single face (neither flag rises). The §4.4
+        // overlap test would refuse it too: a loop with exactly the vertices of an
+        // existing face always is.
         let mut mesh = LoopMesh::new();
         let v0 = mesh.create_vertex(Vec3::new(0.0, 0.0, 0.0));
         let v1 = mesh.create_vertex(Vec3::new(1.0, 0.0, 0.0));
@@ -978,6 +994,145 @@ mod tests {
 
         assert!(result.is_empty(), "sub-three-edge input fills nothing");
         assert_eq!(mesh.face_count(), 0);
+        mesh.validate_topology();
+    }
+
+    /// Build `faces` over a wire hexagon (vertices 0-5) plus `outer` vertices
+    /// numbered from 6, fill the hexagon and return the mesh, its vertices and
+    /// the caps. The faces are built before the wires.
+    fn fill_hexagon_over(
+        outer: &[[f32; 2]],
+        faces: &[&[usize]],
+    ) -> (LoopMesh, Vec<VertexKey>, Vec<FaceKey>) {
+        const HEXAGON: [[f32; 2]; 6] = [
+            [2.0, 0.0],
+            [1.0, 2.0],
+            [-1.0, 2.0],
+            [-2.0, 0.0],
+            [-1.0, -2.0],
+            [1.0, -2.0],
+        ];
+        let mut mesh = LoopMesh::new();
+        let verts: Vec<VertexKey> = HEXAGON
+            .iter()
+            .chain(outer)
+            .map(|&[x, y]| mesh.create_vertex(Vec3::new(x, y, 0.0)))
+            .collect();
+        for face in faces {
+            let corners: Vec<VertexKey> = face.iter().map(|&index| verts[index]).collect();
+            mesh.face_create_verts(&corners, FaceCreateFlags::NO_DUPLICATE);
+        }
+        let net: Vec<EdgeKey> = (0..6)
+            .map(|index| {
+                mesh.create_edge(
+                    [verts[index], verts[(index + 1) % 6]],
+                    EdgeCreateFlags::NO_DUPLICATE,
+                )
+            })
+            .collect();
+        let edge_count = mesh.edge_count();
+
+        let caps = mesh
+            .holes_fill(&net, &HolesFillParams { sides: 0 })
+            .faces()
+            .to_vec();
+
+        assert_eq!(mesh.edge_count(), edge_count, "no edge created");
+        assert_eq!(mesh.face_count(), faces.len() + caps.len());
+        mesh.validate_topology();
+        (mesh, verts, caps)
+    }
+
+    fn assert_hexagon_capped(outer: &[[f32; 2]], faces: &[&[usize]]) {
+        let (mesh, verts, caps) = fill_hexagon_over(outer, faces);
+        assert_eq!(caps.len(), 1, "the hexagon is capped once");
+        assert_eq!(mesh.face_len(caps[0]), 6);
+        let corners: HashSet<VertexKey> = mesh.face_vert_keys(caps[0]).into_iter().collect();
+        assert_eq!(corners, verts[..6].iter().copied().collect());
+    }
+
+    fn assert_hexagon_refused(outer: &[[f32; 2]], faces: &[&[usize]]) {
+        let (_, _, caps) = fill_hexagon_over(outer, faces);
+        assert!(caps.is_empty(), "the hexagon is refused");
+    }
+
+    #[test]
+    fn overlap_cancelled_by_a_later_face() {
+        // §4.4 — the connecting edge is tested from both ends; the spur at vertex 3
+        // cancels the triangle's refusal in at least one of the two tests.
+        assert_hexagon_capped(&[[-4.0, 1.0], [-4.0, -1.0]], &[&[0, 2, 4], &[3, 6, 7]]);
+    }
+
+    #[test]
+    fn overlap_examines_a_contained_face_again() {
+        assert_hexagon_refused(&[[2.0, -4.0], [3.0, -3.0]], &[&[0, 2, 4], &[5, 6, 7]]);
+    }
+
+    #[test]
+    fn overlap_skips_a_face_larger_than_the_loop() {
+        let outer = [
+            [-4.0, 1.0],
+            [-5.0, 1.0],
+            [-6.0, 0.0],
+            [-5.0, -1.0],
+            [-4.0, -1.0],
+            [-3.0, -0.5],
+        ];
+        assert_hexagon_refused(&outer, &[&[0, 2, 4], &[3, 6, 7, 8, 9, 10, 11]]);
+    }
+
+    #[test]
+    fn overlap_cancelled_by_a_face_behind_the_contained_one() {
+        // §4.4 — at vertex 2 the scan stops before the quad, so the quad is
+        // still unexamined at vertex 3.
+        assert_hexagon_capped(&[[-3.0, 2.0], [-2.0, 1.5]], &[&[0, 2, 4], &[2, 6, 3, 7]]);
+    }
+
+    #[test]
+    fn overlap_skips_a_face_already_found_outside() {
+        assert_hexagon_refused(&[[-3.0, 2.0], [-2.0, 1.5]], &[&[2, 6, 3, 7], &[0, 2, 4]]);
+    }
+
+    #[test]
+    fn overlap_scan_leaves_a_corner_at_a_contained_face() {
+        assert_hexagon_refused(&[[-2.0, 4.0], [-1.0, 4.0]], &[&[0, 2, 4], &[2, 6, 7]]);
+    }
+
+    #[test]
+    fn overlap_walks_a_corner_in_fan_order() {
+        // §4.4 — the fan at vertex 3 reaches the contained face before the last
+        // triangle, which is then first examined at vertex 4.
+        assert_hexagon_capped(&[[-3.0, -3.0]], &[&[3, 6, 5], &[3, 2, 0], &[3, 4, 6]]);
+    }
+
+    #[test]
+    fn overlap_visits_the_processed_half_path_last() {
+        // §4.4 — with the two half-paths visited the other way round, the cap is
+        // the whole ring 0-1-2-3 instead.
+        let mut mesh = LoopMesh::new();
+        let verts = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [4.0, 1.0]]
+            .map(|[x, y]| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+        for face in [[0, 1, 3], [1, 2, 4]] {
+            mesh.face_create_verts(
+                &face.map(|index| verts[index]),
+                FaceCreateFlags::NO_DUPLICATE,
+            );
+        }
+        let net = [[0, 1], [1, 2], [2, 3], [3, 0], [1, 3]].map(|ends| {
+            mesh.create_edge(
+                ends.map(|index| verts[index]),
+                EdgeCreateFlags::NO_DUPLICATE,
+            )
+        });
+
+        let result = mesh.holes_fill(&net, &HolesFillParams { sides: 0 });
+
+        let caps: Vec<HashSet<VertexKey>> = result
+            .faces()
+            .iter()
+            .map(|&cap| mesh.face_vert_keys(cap).into_iter().collect())
+            .collect();
+        assert_eq!(caps, [HashSet::from([verts[1], verts[2], verts[3]])]);
         mesh.validate_topology();
     }
 }

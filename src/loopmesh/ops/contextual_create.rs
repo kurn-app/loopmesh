@@ -634,11 +634,10 @@ mod tests {
 
     #[test]
     fn edgenet_declines_on_overlap_so_edgeloop_fill_is_reached() {
-        // The load-bearing routing pin for §8: the enclosing hexagon of the
-        // two-quad region overlaps the already-faced surface, so §6 edge-net fill
-        // must **decline** (its minimal-cycle walk is blocked by the faced edges)
-        // and §8 edgeloop fill must succeed — proven here on independent meshes so
-        // the two sub-op calls don't share state.
+        // The load-bearing routing pin for §8: the hexagon around the two quads
+        // contains both, and no other face is there to cancel the refusal, so §6
+        // edge-net fill must **decline** and §8 edgeloop fill must succeed — proven
+        // here on independent meshes so the two sub-op calls don't share state.
         let mut net_mesh = LoopMesh::new();
         let net_ring = build_two_quads(&mut net_mesh);
         let net = net_mesh.edgenet_fill(
@@ -663,11 +662,10 @@ mod tests {
     #[test]
     fn edge_loop_around_surface_edgeloop_fills_shadow_ngon() {
         // §6 declines / §8 fills — two adjacent coplanar quads share the interior
-        // edge v1-v4; the six *outer* boundary edges form an enclosing hexagon
-        // that overlaps the already-faced two-quad region. Edge-net fill (§6)
-        // declines on that overlap, the cascade falls through §7, and edgeloop
-        // fill (§8) caps the ring with one shadow n-gon. No vert / edge created;
-        // +1 face.
+        // edge v1-v4; the six *outer* boundary edges form an enclosing hexagon.
+        // Every face on it is one of the quads it contains, so edge-net fill (§6)
+        // declines, the cascade falls through §7, and edgeloop fill (§8) caps the
+        // ring with one shadow n-gon. No vert / edge created; +1 face.
         let mut mesh = LoopMesh::new();
         let outer_edges = build_two_quads(&mut mesh);
         assert_eq!(mesh.edge_count(), 7, "two quads share one interior edge");
