@@ -10,6 +10,9 @@ impl LoopMesh {
     /// vertex is absent from the face, or the two are **adjacent** corners of
     /// the face (a perimeter edge already joins them, so there is no diagonal
     /// to draw). On refusal the mesh is left untouched.
+    ///
+    /// The new face takes `face`'s layers, stored normal and every flag except
+    /// selection. `face` keeps all of its own, selection included.
     pub fn face_split(
         &mut self,
         face: FaceKey,
@@ -72,14 +75,18 @@ impl LoopMesh {
         let (new_face, new_edge, l_f2) =
             self.euler_split_face_make_edge_reusing(face, l_v1, l_v2, reuse_existing_edge);
 
-        // Customdata interp: new_face copies the source face's CD and its
-        // stored normal, unrecomputed (`RADIAL_EDGE_STRUCTURE.md` §8.3). Nothing
-        // is written to new_edge: one created here has no source edge to inherit
-        // from and stays at default values, and an adopted one keeps its own.
+        // new_face copies the source face's CD, its flags except selection, and
+        // its stored normal, unrecomputed (`RADIAL_EDGE_STRUCTURE.md` §8.3).
+        // Nothing is written to new_edge: one created here has no source edge to
+        // inherit from and stays at default values, and an adopted one keeps its
+        // own.
         self.face_attribs
             .copy_into(new_face.as_usize(), face.as_usize());
-        let source_normal = self.faces.get(face).normal;
-        self.faces.get_mut(new_face).normal = source_normal;
+        let source = self.faces.get(face);
+        let (source_flags, source_normal) = (source.eflags, source.normal);
+        let new_face_data = self.faces.get_mut(new_face);
+        new_face_data.eflags = source_flags & !ElementFlags::SELECTED;
+        new_face_data.normal = source_normal;
 
         // Loop interp. SFME creates two new loops sitting on the
         // diagonal: l_f1 at v2 in the surviving half of `face`, l_f2 at v1
@@ -155,6 +162,29 @@ mod tests {
         assert_eq!(mesh.face_normal(face), stored);
         assert_eq!(mesh.face_normal(new_face), stored);
         assert_ne!(mesh.face_compute_normal(new_face), stored);
+    }
+
+    /// §8.3, *Data on the results*: the new face takes every flag of the source
+    /// face except selection, and the source face keeps all of its own.
+    #[test]
+    fn test_face_split_new_face_copies_every_flag_but_selection() {
+        let copied = ElementFlags::HIDDEN
+            | ElementFlags::SMOOTH
+            | ElementFlags::TAG0
+            | ElementFlags::TAG1
+            | ElementFlags::TAG2;
+        let mut mesh = LoopMesh::new();
+        let face = quad(&mut mesh);
+        mesh.faces.get_mut(face).eflags = copied | ElementFlags::SELECTED;
+        let fv = mesh.face_vert_keys(face);
+
+        let (new_face, _) = mesh.face_split(face, fv[0], fv[2]).unwrap();
+
+        assert_eq!(
+            [mesh.face_flags(face), mesh.face_flags(new_face)],
+            [copied | ElementFlags::SELECTED, copied],
+            "source face, then new face"
+        );
     }
 
     #[test]

@@ -57,12 +57,13 @@ impl LoopMesh {
     ///
     /// The source `face` is replaced by `n - 2` triangle faces sharing the
     /// same verts. The source face *handle survives* (§9.5): after the call
-    /// it is still valid and names one of the output triangles, carrying the
-    /// source's per-face attributes. Use
+    /// it is still valid and names one of the output triangles. Use
     /// [`Self::face_triangulate_collect_doubles`] when you need the
     /// duplicate-triangle report (§9.4); this entry point discards it.
     ///
-    /// Face customdata: every new triangle inherits the source face's CD.
+    /// Face data: every triangle, the one `face` names included, takes the
+    /// source face's CD, its stored normal (not recomputed) and its flags except
+    /// selection. A selected face becomes unselected triangles.
     ///
     /// Loop customdata: every new corner copies its CD from the source
     /// loop sitting at the same vertex.
@@ -197,7 +198,8 @@ impl LoopMesh {
     /// all `n - 2` triangles fresh, the last triangle's topology is grafted
     /// onto the source face, so a caller holding the source key keeps a live
     /// handle naming one output triangle (carrying the source's per-face
-    /// attributes). The canonical/topological result is identical either way.
+    /// attributes and flags, less selection). The canonical/topological result is
+    /// identical either way.
     ///
     /// §9.5 positional loop-CD mapping: the source corners are captured once
     /// in face-cycle order into `source_loops`, indexed by the same `0..n`
@@ -226,6 +228,10 @@ impl LoopMesh {
             }
         }
 
+        let source = self.faces.get(source_face);
+        let source_normal = source.normal;
+        let triangle_flags = source.eflags & !ElementFlags::SELECTED;
+
         let mut new_faces: Vec<FaceKey> = Vec::with_capacity(triples.len());
         let mut doubles: Vec<FaceKey> = Vec::new();
         for triple in triples {
@@ -242,6 +248,9 @@ impl LoopMesh {
             let new_face = self.face_create_verts(&tri_verts, FaceCreateFlags::NONE);
             self.face_attribs
                 .copy_into(new_face.as_usize(), source_face.as_usize());
+            let triangle = self.faces.get_mut(new_face);
+            triangle.eflags = triangle_flags;
+            triangle.normal = source_normal;
 
             if do_loop_cd {
                 // The new triangle's corners are built in `tri_verts` order, so
@@ -275,6 +284,8 @@ impl LoopMesh {
             .pop()
             .expect("triangulation produced at least one triangle for n >= 4");
         self.face_adopt_loop_cycle(source_face, donor);
+        // The graft leaves the source's own flags in place, selection included.
+        self.faces.get_mut(source_face).eflags = triangle_flags;
         // §9.4 duplicate-list naming follows the handle swap: if the grafted
         // (last) triangle was flagged a duplicate, report it under the
         // surviving source handle rather than the freed donor key.
@@ -523,6 +534,48 @@ mod tests {
             );
         }
         mesh.validate_topology();
+    }
+
+    /// §9.5, *Flags and data on the output*: every triangle, the one the source
+    /// handle names included, takes the source face's flags except selection and
+    /// its stored normal. Corner 2 is lifted and the stored normal is no
+    /// triangle's own, so a recomputed one would differ.
+    #[test]
+    fn triangles_take_source_flags_but_selection_and_stored_normal() {
+        let copied = ElementFlags::HIDDEN
+            | ElementFlags::SMOOTH
+            | ElementFlags::TAG0
+            | ElementFlags::TAG1
+            | ElementFlags::TAG2;
+        let stored_normal = Vec3::new(0.0, 0.6, 0.8);
+        for corner_count in [4, 5] {
+            let mut mesh = LoopMesh::new();
+            let verts: Vec<Vec3> = (0..corner_count)
+                .map(|corner| {
+                    let theta = corner as f32 * std::f32::consts::TAU / corner_count as f32;
+                    let height = if corner == 2 { 0.3 } else { 0.0 };
+                    Vec3::new(theta.cos(), theta.sin(), height)
+                })
+                .collect();
+            let face = create_face_from_verts(&mut mesh, &verts);
+            let source = mesh.faces.get_mut(face);
+            source.eflags = copied | ElementFlags::SELECTED;
+            source.normal = stored_normal;
+
+            mesh.face_triangulate(face, QuadMethod::Fixed, NgonMethod::EarClip);
+
+            let triangles = mesh.face_keys();
+            assert!(triangles.contains(&face), "the source handle survives");
+            let observed: Vec<_> = triangles
+                .iter()
+                .map(|&triangle| (mesh.face_flags(triangle), mesh.face_normal(triangle)))
+                .collect();
+            assert_eq!(
+                observed,
+                vec![(copied, stored_normal); corner_count - 2],
+                "(flags, stored normal) per triangle of a {corner_count}-gon"
+            );
+        }
     }
 
     /// §9.5 positional loop-CD mapping: each new corner inherits its loop

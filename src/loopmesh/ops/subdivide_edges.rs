@@ -486,6 +486,13 @@ impl SubdivideGeom {
     }
 }
 
+/// The data a lattice fill's cells take from the face they replace.
+struct LatticeSource {
+    flags: ElementFlags,
+    normal: Vec3,
+    layers: SlotSnapshot,
+}
+
 /// [`SubdivideGeom`] under construction, with the op-flag layers its recorders
 /// test membership against. Every slot is a set (§1), and the same element can
 /// reach a recorder more than once — a lattice cell edge shared by two cells, a
@@ -2302,16 +2309,30 @@ impl LoopMesh {
         }
     }
 
+    /// Capture what a lattice fill's cells take from `face`. Must run before the
+    /// face is killed: the first cell recycles its slot. Allocates only when the
+    /// mesh has face layers.
+    fn capture_lattice_source(&self, face: FaceKey) -> LatticeSource {
+        let source = self.faces.get(face);
+        LatticeSource {
+            flags: source.eflags,
+            normal: source.normal,
+            layers: self.face_attribs.snapshot_slots(&[face.as_usize()]),
+        }
+    }
+
     /// Create a lattice cell face from a vert ring, reusing existing boundary
-    /// edges and creating interior edges once. The new face inherits the
-    /// source face's per-face customdata (§7.2 one-source copy). Each cell edge
-    /// is recorded into `geom.out`; any cell edge that is not a phase-one
-    /// edge-half (so it lies strictly inside the source face) is also an inner
-    /// edge (§1 geom_inner).
+    /// edges and creating interior edges once. The new face takes the source
+    /// face's layers (§7.2 one-source copy), its stored normal and its flags;
+    /// only the cell that stands in for the source (`is_standin`) takes
+    /// selection. Each cell edge is recorded into `geom.out`; any cell edge that
+    /// is not a phase-one edge-half (so it lies strictly inside the source face)
+    /// is also an inner edge (§1 geom_inner).
     fn create_lattice_cell(
         &mut self,
         ring: &[VertexKey],
-        src_face: usize,
+        source: &LatticeSource,
+        is_standin: bool,
         geom: &mut GeomRecorder,
     ) -> FaceKey {
         let count = ring.len();
@@ -2324,7 +2345,14 @@ impl LoopMesh {
             cell_edges.push(e);
         }
         let new_face = self.face_create(ring, &cell_edges, FaceCreateFlags::NONE);
-        self.face_attribs.copy_into(new_face.as_usize(), src_face);
+        self.face_attribs
+            .restore_slot(new_face.as_usize(), &source.layers, 0);
+        let cell = self.faces.get_mut(new_face);
+        cell.eflags = source.flags;
+        if !is_standin {
+            cell.eflags.remove(ElementFlags::SELECTED);
+        }
+        cell.normal = source.normal;
         new_face
     }
 
@@ -2400,7 +2428,7 @@ impl LoopMesh {
             }
         }
 
-        let src_face = face.as_usize();
+        let source = self.capture_lattice_source(face);
         self.face_kill(face);
         // §1 / §5.4 Output-slot note: the lattice fill is grid-style — its
         // interior verts/edges and its fragment faces are inner. The original
@@ -2416,7 +2444,7 @@ impl LoopMesh {
                     node[r + 1][c + 1],
                     node[r + 1][c],
                 ];
-                let f = self.create_lattice_cell(&cell, src_face, geom);
+                let f = self.create_lattice_cell(&cell, &source, first, geom);
                 if first {
                     geom.replace_resplit_face(self, record.resplit_mark, face, f);
                     first = false;
@@ -2494,14 +2522,14 @@ impl LoopMesh {
             rows.push(row);
         }
 
-        let src_face = face.as_usize();
+        let source = self.capture_lattice_source(face);
         self.face_kill(face);
         // §1 / §6.3 Output-slot note: grid-style fill — interior geometry and
         // fragments are inner; the original face was killed and rebuilt, so its
         // re-split mark moves onto the cell standing in for it.
         let mut first = true;
         let mut emit_cell = |this: &mut Self, cell: &[VertexKey], geom: &mut GeomRecorder| {
-            let f = this.create_lattice_cell(cell, src_face, geom);
+            let f = this.create_lattice_cell(cell, &source, first, geom);
             if first {
                 geom.replace_resplit_face(this, record.resplit_mark, face, f);
                 first = false;
@@ -4585,6 +4613,95 @@ mod tests {
             })
             .collect();
         assert_eq!(interior.len(), 1, "exactly one interior barycentric vert");
+    }
+
+    /// Cut every edge of `face` twice and check what the lattice's nine cells
+    /// take from it: each holds its face layers and every flag but selection,
+    /// and the cell carrying the re-split mark keeps selection too. The call is
+    /// nested in another operator, which reads the cells' stored normals before
+    /// the refresh on return replaces them.
+    fn assert_lattice_cells_take_source_data(
+        mut mesh: LoopMesh,
+        face: FaceKey,
+        edges: Vec<EdgeKey>,
+    ) {
+        let copied = ElementFlags::HIDDEN
+            | ElementFlags::SMOOTH
+            | ElementFlags::TAG0
+            | ElementFlags::TAG1
+            | ElementFlags::TAG2;
+        let layer = mesh
+            .register_face_attribute(ElementAttributeDesc::numeric(
+                AttributeKey::custom("group"),
+                AttrType::I32,
+            ))
+            .unwrap();
+        mesh.face_attribs_mut().set_i32(layer, face.as_usize(), 42);
+        mesh.set_face_material_index(face, 3);
+        let stored_normal = Vec3::new(0.0, 0.6, 0.8);
+        let source = mesh.faces.get_mut(face);
+        source.eflags = copied | ElementFlags::SELECTED;
+        source.normal = stored_normal;
+
+        let (geom, nested_normals) = mesh.run_operator_refreshing_normals(|mesh| {
+            let geom = match mesh.subdivide_edges(&edges, SubdivideParams::default().cuts(2)) {
+                SubdivideResult::Ran(geom) => geom,
+                _ => panic!("expected Ran"),
+            };
+            let cells = mesh.face_keys();
+            let normals: Vec<Vec3> = cells.iter().map(|&cell| mesh.face_normal(cell)).collect();
+            (geom, normals)
+        });
+        assert_eq!(
+            nested_normals,
+            vec![stored_normal; 9],
+            "stored normal per cell, before the refresh"
+        );
+
+        let inner_cells = geom.geom_inner().faces;
+        let marked_cells: Vec<FaceKey> = mesh
+            .face_keys()
+            .into_iter()
+            .filter(|cell| !inner_cells.contains(cell))
+            .collect();
+        let read = |cells: &[FaceKey]| -> Vec<(ElementFlags, i32, Option<i32>)> {
+            cells
+                .iter()
+                .map(|&cell| {
+                    (
+                        mesh.face_flags(cell),
+                        mesh.face_material_index(cell),
+                        mesh.face_attribs().get_i32(layer, cell.as_usize()),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            (read(&marked_cells), read(inner_cells)),
+            (
+                vec![(copied | ElementFlags::SELECTED, 3, Some(42))],
+                vec![(copied, 3, Some(42)); 8],
+            ),
+            "(flags, material index, layer value) of the marked cell, then of the inner cells"
+        );
+    }
+
+    /// §5.4 / §9.5.1: the grid's cells are the pieces of one split face.
+    #[test]
+    fn multicut_quad_grid_cells_take_source_flags_and_face_layers() {
+        let mut mesh = LoopMesh::new();
+        let face = unit_quad(&mut mesh);
+        let edges = quad_all_edges(&mut mesh, face);
+        assert_lattice_cells_take_source_data(mesh, face, edges);
+    }
+
+    /// §6.3 / §9.5.2: the same for the triangle lattice.
+    #[test]
+    fn multicut_tri_lattice_cells_take_source_flags_and_face_layers() {
+        let mut mesh = LoopMesh::new();
+        let face = unit_tri(&mut mesh);
+        let edges = tri_all_edges(&mut mesh, face);
+        assert_lattice_cells_take_source_data(mesh, face, edges);
     }
 
     #[test]
