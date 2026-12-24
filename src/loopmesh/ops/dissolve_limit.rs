@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::priority_heap::PriorityHeap;
 use crate::loopmesh::*;
 
 /// Cost sentinel standing in for `+∞`: any heap top carrying it always fails
@@ -76,161 +77,6 @@ impl Default for DissolveLimitParams {
 pub enum DissolveLimitResult {
     Ran { region_out: Vec<FaceKey> },
     Unsupported,
-}
-
-/// The operator's priority queue: an **indexed array binary min-heap** with the
-/// three tie conventions of `DISSOLVE_LIMIT.md` §5.5.1, plus the §5.3
-/// `heap_table[input_slot] -> node` indirection so a re-score is an in-place
-/// update.
-///
-/// The conventions are the specification, not an implementation detail. Exactly
-/// tied costs are this operator's *normal* regime (every coplanar face pair
-/// scores −1.0 bit-exactly), the tied pop order is observable through the
-/// per-face customdata donation chain, and §5.5.2/§5.5.3 establish that **no
-/// comparator over a total order can express it** — a four-way tie pops
-/// `3, 0, 1, 2`, which is not sorted under any fixed key. So the array layout
-/// has to be reproduced directly:
-///
-/// 1. **Insertion promotes ties.** Sift-up stops only on a *strictly* cheaper
-///    parent, so a newly inserted node that ties everything climbs to the root.
-/// 2. **Extraction does not sink ties.** Sift-down descends only into a
-///    *strictly* cheaper child, so the hoisted tail node stays at the root under
-///    a full tie.
-/// 3. **A re-score to an unchanged value is a no-op.** It must not touch the
-///    array — which is also why a lazy-deletion heap (re-pushing a duplicate
-///    entry on re-score) cannot be used here, whatever its comparator.
-struct PriorityHeap {
-    /// The heap array. Each element is an input slot; the ordering key is
-    /// `cost[slot]`.
-    tree: Vec<u32>,
-    /// Per-input-slot cost, live for removed slots too so the §6.2-step-5
-    /// reopening can ask "was this demoted to `COST_INVALID`?".
-    cost: Vec<f32>,
-    /// Per-input-slot position in `tree` — the §5.3 `heap_table`. `None` is the
-    /// guide's nulled slot: the candidate is no longer in the heap.
-    position: Vec<Option<u32>>,
-}
-
-impl PriorityHeap {
-    fn with_capacity(len: usize) -> Self {
-        Self {
-            tree: Vec::with_capacity(len),
-            cost: vec![COST_INVALID; len],
-            position: vec![None; len],
-        }
-    }
-
-    fn cost_at(&self, node: usize) -> f32 {
-        self.cost[self.tree[node] as usize]
-    }
-
-    fn swap_nodes(&mut self, a: usize, b: usize) {
-        self.tree.swap(a, b);
-        self.position[self.tree[a] as usize] = Some(a as u32);
-        self.position[self.tree[b] as usize] = Some(b as u32);
-    }
-
-    /// Convention 1 — climb while the parent is not *strictly* cheaper, so an
-    /// exact tie swaps.
-    fn sift_up(&mut self, mut node: usize) {
-        while node > 0 {
-            let parent = (node - 1) / 2;
-            if self.cost_at(parent) < self.cost_at(node) {
-                break;
-            }
-            self.swap_nodes(parent, node);
-            node = parent;
-        }
-    }
-
-    /// Convention 2 — descend only into a *strictly* cheaper child, so an exact
-    /// tie stays put.
-    fn sift_down(&mut self, mut node: usize) {
-        loop {
-            let left = node * 2 + 1;
-            let right = left + 1;
-            let mut cheapest = node;
-            if left < self.tree.len() && self.cost_at(left) < self.cost_at(cheapest) {
-                cheapest = left;
-            }
-            if right < self.tree.len() && self.cost_at(right) < self.cost_at(cheapest) {
-                cheapest = right;
-            }
-            if cheapest == node {
-                return;
-            }
-            self.swap_nodes(node, cheapest);
-            node = cheapest;
-        }
-    }
-
-    /// Seed input slot `i` at `cost` (appended at the tail, then sifted up).
-    fn insert(&mut self, input_index: usize, cost: f32) {
-        self.cost[input_index] = cost;
-        let node = self.tree.len();
-        self.tree.push(input_index as u32);
-        self.position[input_index] = Some(node as u32);
-        self.sift_up(node);
-    }
-
-    /// Re-score input slot `i` in place (the §5.2-step-4 / §6.2-step-4 update).
-    /// An unchanged cost touches nothing (convention 3); a slot already out of
-    /// the heap is ignored (its `heap_table` entry is null).
-    fn update_cost(&mut self, input_index: usize, cost: f32) {
-        let Some(node) = self.position[input_index] else {
-            return;
-        };
-        let previous = self.cost[input_index];
-        if cost == previous {
-            return;
-        }
-        self.cost[input_index] = cost;
-        if cost < previous {
-            self.sift_up(node as usize);
-        } else {
-            self.sift_down(node as usize);
-        }
-    }
-
-    /// Take input slot `i` out of the heap (its §5.3 `heap_table` slot nulled).
-    /// The node is hoisted unconditionally to the root along its parent chain,
-    /// then the root is extracted the way §5.5.1's convention 2 requires: the
-    /// array's tail moves into the root slot and sifts down.
-    fn remove(&mut self, input_index: usize) {
-        let Some(node) = self.position[input_index] else {
-            return;
-        };
-        let mut node = node as usize;
-        while node > 0 {
-            let parent = (node - 1) / 2;
-            self.swap_nodes(parent, node);
-            node = parent;
-        }
-        let tail = self.tree.pop().expect("the removed node is in the array");
-        self.position[input_index] = None;
-        if tail != input_index as u32 {
-            self.tree[0] = tail;
-            self.position[tail as usize] = Some(0);
-            self.sift_down(0);
-        }
-    }
-
-    /// The §5.2 / §6.2 step-1 gate: the root candidate, if its cost is strictly
-    /// below `threshold`. The pass *peeks* — it never pops — so a candidate that
-    /// fails its merge stays in the array at its own position and is demoted
-    /// there via [`Self::update_cost`].
-    fn peek_below(&self, threshold: f32) -> Option<usize> {
-        let slot = *self.tree.first()? as usize;
-        if self.cost[slot] < threshold {
-            Some(slot)
-        } else {
-            None
-        }
-    }
-
-    fn current_cost(&self, input_index: usize) -> f32 {
-        self.cost[input_index]
-    }
 }
 
 impl LoopMesh {
@@ -439,6 +285,9 @@ impl LoopMesh {
                         }
                         out
                     };
+                    // An in-place update, not a re-insert: on flat faces the cost
+                    // comes back unchanged, and the edge then keeps its place
+                    // among its equals (§5.5.1, convention 3).
                     for perimeter_edge in perimeter {
                         if let Some(&j) = index_of.get(&perimeter_edge) {
                             let cost = self.dissolve_limit_edge_cost(perimeter_edge, delimit);

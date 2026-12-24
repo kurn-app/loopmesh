@@ -58,6 +58,7 @@ mod mirror;
 mod offset_edgeloops;
 mod planar_faces;
 mod pointmerge;
+mod priority_heap;
 mod recalc_face_normals;
 mod region_extend;
 mod remove_doubles;

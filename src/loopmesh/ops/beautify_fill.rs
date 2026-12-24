@@ -17,19 +17,19 @@
 //! - the §3 candidate list: the `edges` between two different patch triangles,
 //!   chosen before the first rotation and fixed from then on,
 //! - the §4 costs, with the always-on degenerate lock and the seam restriction,
-//! - the §5.1 greedy min-cost worklist that drains most-beneficial first. An
-//!   edge whose other diagonal already exists is scored and queued like any
-//!   other; only [`LoopMesh::edge_rotate`] refuses it,
+//! - the §5.1 greedy min-cost worklist that drains most-beneficial first, equal
+//!   costs in the order of the [`PriorityHeap`]. An edge whose other diagonal
+//!   already exists is scored and queued like any other; only
+//!   [`LoopMesh::edge_rotate`] refuses it,
 //! - the §5.2 per-edge guard, which closes each state an edge has rotated into,
 //! - the §5.3 local four-edge re-score after each rotation, and
 //! - the §1 / §7 `geom.out` slot (rotated edges + their two flanking faces).
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use glam::Vec3;
-use smallvec::SmallVec;
 
+use super::priority_heap::PriorityHeap;
 use crate::loopmesh::*;
 use crate::triangulate::beautify_quad_cost;
 
@@ -199,78 +199,6 @@ struct Candidate {
     visited: VisitedStates,
 }
 
-/// A worklist entry. The §5.1 min-cost heap is realised as a max-heap on
-/// `priority = -cost`, so the most-negative (most beneficial) cost pops first.
-#[derive(Clone, Copy)]
-struct HeapEntry {
-    /// Position in the candidate list. Edge keys are reissued once freed, so a
-    /// key left in the heap could come to name another edge.
-    candidate: usize,
-    cost: f32,
-    priority: f64,
-}
-
-impl PartialEq for HeapEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.priority == other.priority
-    }
-}
-impl Eq for HeapEntry {}
-impl PartialOrd for HeapEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for HeapEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.priority.total_cmp(&other.priority)
-    }
-}
-
-/// The §5.1 worklist. Re-scoring a candidate leaves its older heap entries in
-/// place; an entry counts only while its cost is the candidate's live one.
-struct Worklist {
-    heap: BinaryHeap<HeapEntry>,
-    live_costs: Vec<Option<f32>>,
-}
-
-impl Worklist {
-    fn new(candidate_count: usize) -> Self {
-        Worklist {
-            heap: BinaryHeap::new(),
-            live_costs: vec![None; candidate_count],
-        }
-    }
-
-    /// Queue `candidate` at `cost`, or take it out if rotating is no improvement.
-    fn set_cost(&mut self, candidate: usize, cost: f32) {
-        if cost < 0.0 {
-            self.live_costs[candidate] = Some(cost);
-            self.heap.push(HeapEntry {
-                candidate,
-                cost,
-                priority: -(cost as f64),
-            });
-        } else {
-            self.remove(candidate);
-        }
-    }
-
-    fn remove(&mut self, candidate: usize) {
-        self.live_costs[candidate] = None;
-    }
-
-    fn pop_min(&mut self) -> Option<usize> {
-        while let Some(entry) = self.heap.pop() {
-            if self.live_costs[entry.candidate] == Some(entry.cost) {
-                self.remove(entry.candidate);
-                return Some(entry.candidate);
-            }
-        }
-        None
-    }
-}
-
 impl LoopMesh {
     /// Rotate the interior diagonals of a triangle patch toward a better-shaped
     /// triangulation (BEAUTIFY_FILL.md). `faces` is the patch (non-triangles
@@ -322,10 +250,13 @@ impl LoopMesh {
         }
 
         // §5.1 seed.
-        let mut worklist = Worklist::new(candidates.len());
+        let mut worklist = PriorityHeap::with_capacity(candidates.len());
         for (position, candidate) in candidates.iter().enumerate() {
             if let Some(quad) = self.beautify_edge_quad(candidate.edge) {
-                worklist.set_cost(position, self.beautify_quad_cost(quad, options));
+                let cost = self.beautify_quad_cost(quad, options);
+                if cost < 0.0 {
+                    worklist.insert(position, cost);
+                }
             }
         }
 
@@ -351,21 +282,25 @@ impl LoopMesh {
             position_of.insert(new_edge, position);
 
             // §5.3 — only the four boundary edges of the flanking quad can have
-            // changed cost; re-score exactly those.
+            // changed cost. Each goes back in as a new node even at an unchanged
+            // cost, which decides its turn among equal costs.
             for neighbour in self.beautify_quad_boundary_edges(new_edge) {
                 let Some(&neighbour_position) = position_of.get(&neighbour) else {
                     continue;
                 };
+                worklist.remove(neighbour_position);
+                // A candidate always has a quad: its two apexes could only meet
+                // through a rotation onto an existing edge, which is refused.
+                let Some(quad) = self.beautify_edge_quad(neighbour) else {
+                    continue;
+                };
                 let visited = &candidates[neighbour_position].visited;
-                match self.beautify_edge_quad(neighbour) {
-                    Some(quad) if visited.may_rotate(EdgeState::of_quad(quad)) => {
-                        worklist
-                            .set_cost(neighbour_position, self.beautify_quad_cost(quad, options));
-                    }
-                    // Closed by the guard. A candidate always has a quad: its two
-                    // apexes could only meet through a rotation onto an existing
-                    // edge, which is refused.
-                    _ => worklist.remove(neighbour_position),
+                if !visited.may_rotate(EdgeState::of_quad(quad)) {
+                    continue;
+                }
+                let cost = self.beautify_quad_cost(quad, options);
+                if cost < 0.0 {
+                    worklist.insert(neighbour_position, cost);
                 }
             }
         }
@@ -427,24 +362,22 @@ impl LoopMesh {
         (face_a != face_b).then_some([face_a, face_b])
     }
 
-    /// The four boundary edges of `edge`'s flanking quad (the §2 edges
-    /// `v1-v2`, `v2-v3`, `v3-v4`, `v4-v1`) — the only edges whose cost a
-    /// rotation of `edge` can change (§5.3).
-    fn beautify_quad_boundary_edges(&self, edge: EdgeKey) -> SmallVec<[EdgeKey; 4]> {
-        let mut out: SmallVec<[EdgeKey; 4]> = SmallVec::new();
-        let Some(flanking) = self.beautify_flanking_faces(edge) else {
-            return out;
-        };
-        for face in flanking {
-            let start = self.faces.get(face).first_edge_loop;
-            for face_loop in self.face_loop_iter(start) {
-                let boundary_edge = self.loops.get(face_loop).edge;
-                if boundary_edge != edge && !out.contains(&boundary_edge) {
-                    out.push(boundary_edge);
-                }
-            }
-        }
-        out
+    /// The four boundary edges of the quad around `diagonal`, which a rotation
+    /// has just made, in the order §5.3 re-scores them: from the diagonal's radial
+    /// entry loop, the next edge of its triangle and then the previous one, and the
+    /// same from its other loop.
+    fn beautify_quad_boundary_edges(&self, diagonal: EdgeKey) -> [EdgeKey; 4] {
+        let entry_loop = self
+            .edge_radial_entry(diagonal)
+            .expect("a rotated edge has two faces");
+        let other_loop = self.loop_radial_next(entry_loop);
+        [
+            self.loop_next(entry_loop),
+            self.loop_prev(entry_loop),
+            self.loop_next(other_loop),
+            self.loop_prev(other_loop),
+        ]
+        .map(|boundary_loop| self.loops.get(boundary_loop).edge)
     }
 }
 
@@ -1218,5 +1151,97 @@ mod tests {
             })
             .collect();
         assert_eq!(reported_edges, [(1, 6), (2, 5), (2, 4)]);
+    }
+
+    /// §5.3 — the boundary of the quad `s, b, t, a` after its diagonal `s-t`
+    /// rotates to `a-b`, where `[s, t, a]` holds the radial entry. The new
+    /// diagonal's entry loop is `a -> b` of the triangle `[a, b, t]`, so `b-t`
+    /// comes next and `t-a` is before it. Its other loop is `b -> a` of
+    /// `[b, a, s]`, or `a -> b` of `[a, b, s]` if the second face was wound
+    /// against the first.
+    #[test]
+    fn boundary_edges_follow_the_new_diagonals_radial_loops() {
+        let [s, t, a, b] = [0, 1, 2, 3];
+        for (second_face, expected) in [
+            ([t, s, b], [[b, t], [t, a], [a, s], [s, b]]),
+            ([s, t, b], [[b, t], [t, a], [s, b], [a, s]]),
+        ] {
+            let mut mesh = LoopMesh::new();
+            let verts = [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)]
+                .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+            tri(&mut mesh, second_face.map(|index| verts[index]));
+            tri(&mut mesh, [verts[s], verts[t], verts[a]]);
+            let diagonal = edge_between(&mesh, verts[s], verts[t]);
+
+            let rotated = mesh.edge_rotate(diagonal, false).expect("two triangles");
+
+            let entry = mesh.edge_radial_entry(rotated).expect("two faces");
+            assert_eq!(mesh.loop_vertex(entry), verts[a]);
+            assert_eq!(mesh.loop_vertex(mesh.loop_next(entry)), verts[b]);
+            assert_eq!(
+                mesh.beautify_quad_boundary_edges(rotated)[..],
+                expected.map(|[from, to]| edge_between(&mesh, verts[from], verts[to])),
+                "second face {second_face:?}"
+            );
+        }
+    }
+
+    /// §5.1, §5.3 — equal costs after a re-score. `x` and `y` are the midpoints of
+    /// `b-t` and `t-a`, so each of those edges is the long side of a zero-area
+    /// triangle and has the AREA metric's "always rotate" cost once the triangle
+    /// on its other side has an area. So does `s-t`, as `s` lies on the line of one
+    /// of the two:
+    ///
+    /// ```text
+    ///          t
+    ///         / \
+    ///        y   x
+    ///       /     \
+    ///      a       b
+    ///               \
+    ///                s
+    /// ```
+    ///
+    /// `s-t` is passed last, so it is at the root and rotates to `a-b`. Then `b-t`
+    /// is inserted, and `t-a` after it, which climbs past the equal `b-t` and
+    /// rotates to `b-y`. Last, `b-t` rotates to `x-y`. The mirror image, with
+    /// `t-a` behind `b-t`, would have `a-x` for `b-y`. Neither changes after that:
+    /// the two diagonals of `a, b, x, y` cost the same.
+    ///
+    /// With `s` below `b`, `t-a` has that cost before `s-t` rotates as well, and
+    /// `b-t` does not. With `s` below `a` it is the other way round.
+    #[test]
+    fn equal_costs_rotate_in_the_order_of_their_re_score() {
+        let [s, t, a, b, x, y] = [0, 1, 2, 3, 4, 5];
+        for s_position in [(3.0, -2.0), (-3.0, -2.0)] {
+            let mut mesh = LoopMesh::new();
+            let verts = [
+                s_position,
+                (0.0, 4.0),
+                (-2.0, 0.0),
+                (2.0, 0.0),
+                (1.0, 2.0),
+                (-1.0, 2.0),
+            ]
+            .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+            let faces = [[s, b, t], [s, t, a], [b, x, t], [t, y, a]]
+                .map(|corners| tri(&mut mesh, corners.map(|index| verts[index])));
+            let edges = [[t, a], [b, t], [s, t]]
+                .map(|[from, to]| edge_between(&mesh, verts[from], verts[to]));
+
+            let out = mesh.beautify_fill(&faces, &edges, BeautifyFillOptions::default());
+
+            // In the order of the edges they replaced.
+            let rotated: Vec<(u32, u32)> = out
+                .edges()
+                .map(|&edge| {
+                    let [from, to] = mesh.edge_vertices(edge);
+                    sorted_pair(from, to)
+                })
+                .collect();
+            let expected =
+                [[b, y], [x, y], [a, b]].map(|[from, to]| sorted_pair(verts[from], verts[to]));
+            assert_eq!(rotated, expected, "s at {s_position:?}");
+        }
     }
 }
