@@ -667,12 +667,17 @@ fn is_perimeter_edge_pair(endpoints: (u32, u32), last_coord_index: u32) -> bool 
 /// Triangulate a 2D polygon by ear-clipping
 /// (`BMESH_POLYGON_TRIANGULATION.md` §7).
 ///
-/// `coords` is the polygon's vertices in cycle order. `coords_sign` is a
-/// winding hint:
+/// `coords` is the polygon's vertices in cycle order. `winding_hint` says which
+/// way they run:
 ///
 /// - `+1` if `coords` is wound clockwise in 2D.
 /// - `-1` if counter-clockwise.
-/// - `0` to auto-detect from the polygon's signed area.
+/// - `0` to auto-detect from the polygon's signed area; a polygon with no area
+///   counts as clockwise.
+///
+/// The hint selects the walk, cycle order for `+1` and reverse cycle order for
+/// `-1`, and is not checked: on a concave polygon a wrong one can give
+/// overlapping triangles that leave the outline.
 ///
 /// The render-time path (used by [`crate::triangulate_corners`]) feeds
 /// the kernel CW-in-2D polygons via the negated axis-dominant projection
@@ -682,24 +687,54 @@ fn is_perimeter_edge_pair(endpoints: (u32, u32), last_coord_index: u32) -> bool 
 /// Output: `n - 2` triangle index triples appended to `out_tris`, where
 /// each triple is an `[u32; 3]` of indices into `coords`. Each triple is
 /// emitted in `(prev_index, ear_index, next_index)` order at the moment
-/// of clipping (§7.6) — un-projecting these back to 3D produces
-/// triangles whose normal matches the source face.
+/// of clipping (§7.6), in walk order. With the right hint every triangle with
+/// area of a simple polygon is therefore clockwise in 2D, whichever way `coords`
+/// turns: the triangles match the input's winding for `+1` and oppose it for
+/// `-1`.
 ///
-/// `n < 3` produces no output. `n == 3` emits one triple `[0, 1, 2]`.
+/// `n < 3` produces no output. `n == 3` emits one triple, `[0, 1, 2]` for the
+/// `+1` walk and `[2, 1, 0]` for the `-1` walk.
 /// Severely degenerate inputs follow §7.5: every vertex appears in some
 /// triple, but the resulting triangles may overlap.
-pub fn ear_clip(coords: &[Vec2], coords_sign: i32, out_tris: &mut Vec<[u32; 3]>) {
+pub fn ear_clip(coords: &[Vec2], winding_hint: i32, out_tris: &mut Vec<[u32; 3]>) {
     let vertex_count = coords.len();
     if vertex_count < 3 {
         return;
     }
+    let winding_hint = if winding_hint == 0 {
+        detect_winding_hint(coords)
+    } else {
+        winding_hint
+    };
     if vertex_count == 3 {
-        out_tris.push([0, 1, 2]);
+        out_tris.push(if winding_hint == 1 {
+            [0, 1, 2]
+        } else {
+            [2, 1, 0]
+        });
         return;
     }
 
-    let mut state = EarClipState::new(coords, coords_sign);
+    let mut state = EarClipState::new(coords, winding_hint);
     state.run(coords, out_tris);
+}
+
+/// The winding hint of §7.1 for a polygon given without one: `-1` when it runs
+/// counter-clockwise, `+1` when it runs clockwise or has no area.
+///
+/// The factored form of the sum matters. Far from the origin the products of
+/// `a.x * b.y - b.x * a.y` round away the area of a small polygon.
+fn detect_winding_hint(coords: &[Vec2]) -> i32 {
+    let mut twice_signed_area = 0.0f32;
+    for (i, a) in coords.iter().enumerate() {
+        let b = coords[(i + 1) % coords.len()];
+        twice_signed_area += (a.x - b.x) * (a.y + b.y);
+    }
+    if twice_signed_area > 0.0 {
+        -1
+    } else {
+        1
+    }
 }
 
 const SIGN_CONCAVE: i8 = -1;
@@ -729,28 +764,9 @@ struct EarClipState {
 }
 
 impl EarClipState {
-    fn new(coords: &[Vec2], coords_sign: i32) -> Self {
+    /// `winding_hint` is already resolved to a non-zero hint.
+    fn new(coords: &[Vec2], winding_hint: i32) -> Self {
         let vertex_count = coords.len() as u32;
-        // Resolve auto-detect winding using the §7.1 shoelace-sum rule:
-        // accumulate (b.x - a.x) * (b.y + a.y) over consecutive vertex
-        // pairs. Non-positive sum ⇒ CW (hint value 1), positive sum ⇒
-        // CCW (hint value -1).
-        let effective_sign = if coords_sign == 0 {
-            let mut shoelace_sum = 0.0f32;
-            for i in 0..vertex_count as usize {
-                let a = coords[i];
-                let b = coords[(i + 1) % vertex_count as usize];
-                shoelace_sum += (b.x - a.x) * (b.y + a.y);
-            }
-            if shoelace_sum <= 0.0 {
-                1
-            } else {
-                -1
-            }
-        } else {
-            coords_sign
-        };
-
         // Build the linked list per §7.1: nodes[i].coord_idx selects
         // which coord this node references; the linked-list neighbour
         // pointers are always prev = i - 1, next = i + 1 (modulo n).
@@ -762,7 +778,7 @@ impl EarClipState {
             .map(|i| PolyNode {
                 prev: if i == 0 { vertex_count - 1 } else { i - 1 },
                 next: if i == vertex_count - 1 { 0 } else { i + 1 },
-                coord_idx: if effective_sign == 1 {
+                coord_idx: if winding_hint == 1 {
                     i
                 } else {
                     vertex_count - 1 - i
@@ -774,7 +790,7 @@ impl EarClipState {
         // Initial classification of every vertex.
         let mut non_convex_count: u32 = 0;
         for i in 0..vertex_count as usize {
-            let corner_sign = span_tri_sign(
+            let corner_sign = clockwise_turn_sign(
                 coords[nodes[nodes[i].prev as usize].coord_idx as usize],
                 coords[nodes[i].coord_idx as usize],
                 coords[nodes[nodes[i].next as usize].coord_idx as usize],
@@ -868,7 +884,7 @@ impl EarClipState {
         if self.nodes[node as usize].sign == SIGN_CONVEX {
             return;
         }
-        let new_sign = span_tri_sign(
+        let new_sign = clockwise_turn_sign(
             coords[self.nodes[self.nodes[node as usize].prev as usize].coord_idx as usize],
             coords[self.nodes[node as usize].coord_idx as usize],
             coords[self.nodes[self.nodes[node as usize].next as usize].coord_idx as usize],
@@ -942,9 +958,9 @@ impl EarClipState {
                 // (v_prev, v_ear, v_next)" means every edge-side test
                 // is non-CONCAVE. The next-prev edge fails most often,
                 // so test it first to short-circuit cheaply.
-                if span_tri_sign(v_next, v_prev, v_test) != SIGN_CONCAVE
-                    && span_tri_sign(v_prev, v_ear, v_test) != SIGN_CONCAVE
-                    && span_tri_sign(v_ear, v_next, v_test) != SIGN_CONCAVE
+                if clockwise_turn_sign(v_next, v_prev, v_test) != SIGN_CONCAVE
+                    && clockwise_turn_sign(v_prev, v_ear, v_test) != SIGN_CONCAVE
+                    && clockwise_turn_sign(v_ear, v_next, v_test) != SIGN_CONCAVE
                 {
                     return false;
                 }
@@ -964,7 +980,7 @@ impl EarClipState {
 /// reversed argument order compared to the obvious read. Positive when
 /// the triangle is wound clockwise in standard XY space, which is the
 /// ear orientation the §7.1 CW-in-2D convention expects.
-fn span_tri_sign(v1: Vec2, v2: Vec2, v3: Vec2) -> i8 {
+fn clockwise_turn_sign(v1: Vec2, v2: Vec2, v3: Vec2) -> i8 {
     // Compute the z-component of `(v2 - v3) × (v1 - v3)`. Its sign is
     // the winding sign of the triangle.
     let edge_v3_to_v2 = v2 - v3;
@@ -1087,7 +1103,7 @@ mod tests {
             let v2 = coords[t[1] as usize];
             let v3 = coords[t[2] as usize];
             assert!(
-                span_tri_sign(v1, v2, v3) == SIGN_CONVEX,
+                clockwise_turn_sign(v1, v2, v3) == SIGN_CONVEX,
                 "expected CW winding (SIGN_CONVEX) on tri {t:?}",
             );
         }
@@ -1170,7 +1186,7 @@ mod tests {
     #[test]
     fn ear_clip_auto_winding_detection() {
         // Same hexagon as above but CCW input — auto-detect should
-        // walk it in reverse and still produce 4 valid triangles.
+        // walk it in reverse and still produce 4 valid triangles, all CW.
         let n = 6;
         let coords: Vec<Vec2> = (0..n)
             .map(|i| {
@@ -1183,6 +1199,81 @@ mod tests {
         assert_eq!(out.len(), n - 2);
         assert_covers_all_indices(&out, n as u32);
         assert_no_zero_area_tris(&coords, &out);
+        assert_all_triangles_cw(&coords, &out);
+    }
+
+    #[test]
+    fn ear_clip_detects_the_turn_of_a_concave_polygon() {
+        // The L of §7.1, area 3, in both cycle directions. Walked the wrong way
+        // its reflex corner is clipped as an ear and the triangles overlap.
+        // Far from the origin the detecting sum must not lose its sign to
+        // rounding.
+        let l_shape = [
+            vec2(0.0, 0.0),
+            vec2(2.0, 0.0),
+            vec2(2.0, 1.0),
+            vec2(1.0, 1.0),
+            vec2(1.0, 2.0),
+            vec2(0.0, 2.0),
+        ];
+        let mut failures = Vec::new();
+        let mut traces = Vec::new();
+        for offset in [0.0, 100_001.0] {
+            let ccw = l_shape.map(|corner| corner + Vec2::splat(offset));
+            let mut cw = ccw;
+            cw.reverse();
+            for (turn, coords) in [("ccw", ccw), ("cw", cw)] {
+                let mut out = Vec::new();
+                ear_clip(&coords, 0, &mut out);
+                assert_covers_all_indices(&out, 6);
+                let clockwise_areas: Vec<f32> = out
+                    .iter()
+                    .map(|tri| {
+                        let [first, second, third] = tri.map(|index| coords[index as usize]);
+                        (third - first).perp_dot(second - first) / 2.0
+                    })
+                    .collect();
+                let area_sum: f32 = clockwise_areas.iter().map(|area| area.abs()).sum();
+                let all_clockwise = clockwise_areas.iter().all(|&area| area > 0.0);
+                if out.len() != 4 || area_sum != 3.0 || !all_clockwise {
+                    failures.push((offset, turn, clockwise_areas));
+                }
+                if turn == "ccw" {
+                    traces.push(out);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "offset, turn, clockwise areas: {failures:?}"
+        );
+        let expected = vec![[0, 5, 4], [3, 2, 1], [0, 4, 3], [3, 1, 0]];
+        assert_eq!(traces, [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn ear_clip_three_vertices_follow_the_selected_walk() {
+        // §7.6: a 3-vertex polygon takes the walk its hint selects, which
+        // nothing checks against its actual turn, or with hint 0 the walk of
+        // its detected turn.
+        let cw = [vec2(0.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0)];
+        let ccw = [cw[0], cw[2], cw[1]];
+        let collinear = [vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(3.0, 0.0)];
+        let rows = [
+            (cw, 1, [0, 1, 2]),
+            (ccw, 1, [0, 1, 2]),
+            (cw, -1, [2, 1, 0]),
+            (ccw, -1, [2, 1, 0]),
+            (cw, 0, [0, 1, 2]),
+            (ccw, 0, [2, 1, 0]),
+            (collinear, 0, [0, 1, 2]),
+        ];
+        let observed = rows.map(|(coords, winding_hint, _)| {
+            let mut out = Vec::new();
+            ear_clip(&coords, winding_hint, &mut out);
+            out
+        });
+        assert_eq!(observed, rows.map(|(_, _, expected)| vec![expected]));
     }
 
     #[test]

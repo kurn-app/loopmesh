@@ -514,15 +514,19 @@ impl LoopMesh {
             }
         }
 
-        // §3.3 — a 3-vertex loop and a bridged region come back turning the way
-        // their loop was walked, so one that runs clockwise is turned over to
-        // face the fill normal. A longer convex loop comes back from `ear_clip`
-        // counter-clockwise from either walk. A longer concave one comes back
-        // with triangles of both facings, which turning them all over cannot
-        // mend. This follows beautify, whose choice among equal-cost swaps
-        // depends on the triangles' corner order. A polygon with no projected
-        // area has no side to turn and keeps its walk order.
-        if (has_holes || projected.len() == 3) && twice_signed_area(&projected) < 0.0 {
+        // §3.3 — turn the triangles over when they face away from the fill
+        // normal. In a region that does not cross itself they all share one
+        // turn, but which one depends on the triangulator: `ear_clip` returns
+        // them clockwise from either walk of the loop, and a bridged region's
+        // follow its chain. So the turn is read off the triangles themselves.
+        // This follows beautify, whose choice among equal-cost swaps depends on
+        // the triangles' corner order. A region with no projected area has no
+        // side to turn and keeps its walk order.
+        let twice_facing_area: f32 = tris
+            .iter()
+            .map(|tri| twice_signed_area(&tri.map(|corner| projected[corner as usize])))
+            .sum();
+        if twice_facing_area < 0.0 {
             for tri in &mut tris {
                 tri.swap(1, 2);
             }
@@ -1289,14 +1293,14 @@ mod tests {
         mesh.validate_topology();
     }
 
-    /// A "thin" non-convex quad-ish loop whose raw ear-clip diagonal differs
-    /// from the beautified (Delaunay-like) diagonal. The four corners sit on a
-    /// very flat rhombus: the horizontal diagonal is far shorter than the
-    /// vertical one, so a quality-driven rotation prefers the short diagonal.
+    /// A thin convex quad whose raw ear-clip diagonal differs from the
+    /// beautified (Delaunay-like) diagonal. The four corners sit on a very flat
+    /// rhombus: the horizontal diagonal is far shorter than the vertical one, so
+    /// a quality-driven rotation prefers the short diagonal.
     fn thin_quad_ring(mesh: &mut LoopMesh) -> [VertexKey; 4] {
-        // Corners 0,1,2,3 in CCW order. 0 and 2 are close together on the x
-        // axis (short diagonal 0-2); 1 and 3 are far apart on the y axis (long
-        // diagonal 1-3).
+        // Corners 0,1,2,3 run clockwise seen from +Z. 0 and 2 are close
+        // together on the x axis (short diagonal 0-2); 1 and 3 are far apart on
+        // the y axis (long diagonal 1-3).
         let v0 = mesh.create_vertex(Vec3::new(-0.2, 0.0, 0.0));
         let v1 = mesh.create_vertex(Vec3::new(0.0, 3.0, 0.0));
         let v2 = mesh.create_vertex(Vec3::new(0.2, 0.0, 0.0));
@@ -1307,18 +1311,17 @@ mod tests {
     /// Returns the single interior diagonal of a quad fill as the unordered
     /// vertex pair `{a, b}` plus the live mesh: a fill of a 4-vertex loop emits
     /// 2 triangles sharing exactly one interior diagonal. `quad` is the four
-    /// corner verts in CCW order, so `quad[0]`/`quad[2]` is the short diagonal
-    /// and `quad[1]`/`quad[3]` the long one.
+    /// corner verts in ring order, so `quad[0]`/`quad[2]` is the short diagonal
+    /// and `quad[1]`/`quad[3]` the long one. The ring is created and listed from
+    /// `quad[1]`, which makes the raw fill take the long one.
     fn quad_fill_diagonal(use_beauty: bool) -> ([VertexKey; 4], VertexKey, VertexKey, LoopMesh) {
         let mut mesh = LoopMesh::new();
         let quad = thin_quad_ring(&mut mesh);
         let [v0, v1, v2, v3] = quad;
-        let e0 = mesh.create_edge([v0, v1], EdgeCreateFlags::NO_DUPLICATE);
-        let e1 = mesh.create_edge([v1, v2], EdgeCreateFlags::NO_DUPLICATE);
-        let e2 = mesh.create_edge([v2, v3], EdgeCreateFlags::NO_DUPLICATE);
-        let e3 = mesh.create_edge([v3, v0], EdgeCreateFlags::NO_DUPLICATE);
+        let ring = [[v1, v2], [v2, v3], [v3, v0], [v0, v1]]
+            .map(|endpoints| mesh.create_edge(endpoints, EdgeCreateFlags::NO_DUPLICATE));
         let result = mesh.triangle_fill(
-            &[e0, e1, e2, e3],
+            &ring,
             &TriangleFillParams {
                 use_beauty,
                 use_dissolve: false,
@@ -1340,9 +1343,14 @@ mod tests {
     fn use_beauty_rotates_interior_diagonal() {
         // The thin quad's two diagonals are very different lengths: the short
         // one is quad[0]-quad[2] (|x| ≈ 0.4), the long one quad[1]-quad[3]
-        // (|y| = 6). The beautify pass must always settle on the short,
-        // Delaunay-preferred diagonal regardless of which one the raw ear-clip
-        // happened to pick (its starting corner is set-ordering dependent).
+        // (|y| = 6). The raw fill takes the long one, so landing on the short,
+        // Delaunay-preferred one shows that the beautify pass rotated it.
+        let (raw_quad, raw_a, raw_b, _) = quad_fill_diagonal(false);
+        assert_eq!(
+            super::unordered_pair(raw_a, raw_b),
+            super::unordered_pair(raw_quad[1], raw_quad[3]),
+            "the raw fill must start from the long diagonal"
+        );
         let (quad, beauty_a, beauty_b, beauty_mesh) = quad_fill_diagonal(true);
         let short_pair = (quad[0], quad[2]);
         let on_short = (beauty_a == short_pair.0 && beauty_b == short_pair.1)
@@ -2454,6 +2462,67 @@ mod tests {
             outline == verts
         });
         assert_eq!(outlines, [true, true], "runs 0 → 1 → 2 under +Z, then −Z");
+    }
+
+    #[test]
+    fn collinear_four_vertex_loop_keeps_its_walk_order() {
+        // As above for a loop long enough to be ear-clipped: every triangle
+        // names its corners in the loop's own cyclic order.
+        let collinear = [Vec3::ZERO, Vec3::X, Vec3::X * 3.0, Vec3::X * 7.0];
+        for normal in [Vec3::Z, Vec3::NEG_Z] {
+            let (mut mesh, verts, edges) = wire_mesh(&collinear, &QUAD_RING);
+            let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
+            assert_eq!(faces.len(), 2, "a quad fills with two triangles");
+            for face in faces {
+                let mut outline: Vec<usize> = mesh
+                    .face_vert_keys(face)
+                    .iter()
+                    .map(|corner| verts.iter().position(|vertex| vertex == corner).unwrap())
+                    .collect();
+                let first = (0..3).min_by_key(|&corner| outline[corner]).unwrap();
+                outline.rotate_left(first);
+                assert!(outline.is_sorted(), "{outline:?} under {normal}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_concave_loop_tiles_its_outline_facing_a_supplied_normal() {
+        // §1.1 and §3.3: an L of area 3 with one reflex corner. Each outline edge
+        // borders one triangle and each diagonal two, so four triangles that all
+        // face the normal tile the L, with no overlap and none outside it.
+        let l_shape = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ];
+        let ring = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0]];
+        let observed = [Vec3::Z, Vec3::NEG_Z].map(|normal| {
+            let (mut mesh, _, edges) = wire_mesh(&l_shape, &ring);
+            let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
+            let area: f32 = faces
+                .iter()
+                .map(|&face| face_area_vector(&mesh, face).length() / 2.0)
+                .sum();
+            for edge in mesh.edge_keys() {
+                let expected = if edges.contains(&edge) { 1 } else { 2 };
+                assert_eq!(
+                    mesh.edge_loop_keys(edge).len(),
+                    expected,
+                    "triangles on edge {:?} under {normal}",
+                    mesh.edge_vert_keys(edge)
+                );
+            }
+            (faces.len(), area, fill_facing(&mesh, &faces, normal))
+        });
+        assert_eq!(
+            observed,
+            [(4, 3.0, Facing::Along); 2],
+            "triangles, total area and facing, under +Z then −Z"
+        );
     }
 
     #[test]

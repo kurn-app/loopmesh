@@ -127,7 +127,7 @@ fn emit_quad_render_time(mesh: &LoopMesh, loops: &[LoopKey], out_tris: &mut Vec<
 
 /// N-gon ear-clip path (§7): compute the face normal, project the
 /// loops to 2D with the negated axis-dominant frame (§3.1), run the
-/// 2D ear-clip kernel with `coords_sign = +1` (CW input), and map the
+/// 2D ear-clip kernel with a winding hint of `+1` (CW input), and map the
 /// resulting `[u32; 3]` triples back to `[LoopKey; 3]`.
 fn emit_ngon_ear_clip(
     mesh: &LoopMesh,
@@ -147,7 +147,7 @@ fn emit_ngon_ear_clip(
     }
 
     let mut idx_tris: Vec<[u32; 3]> = Vec::with_capacity(loops.len() - 2);
-    triangulate::ear_clip(scratch_proj, /*coords_sign=*/ 1, &mut idx_tris);
+    triangulate::ear_clip(scratch_proj, /*winding_hint=*/ 1, &mut idx_tris);
 
     for t in idx_tris {
         out_tris.push([
