@@ -54,6 +54,17 @@ impl BoundingBox2D {
     }
 }
 
+/// Twice the signed area of a polygon, positive when it runs counter-clockwise.
+/// Measured from its first corner, so that a small polygon far from the origin
+/// keeps its sign.
+fn twice_signed_area(polygon: &[Vec2]) -> f32 {
+    let origin = polygon[0];
+    polygon[1..]
+        .windows(2)
+        .map(|side| (side[0] - origin).perp_dot(side[1] - origin))
+        .sum()
+}
+
 /// Triangulate a bridged keyhole polygon (§1.2.4) — a simple polygon whose
 /// vertex sequence may repeat the two bridge endpoints — by ear-clipping with a
 /// **full** interior-vertex rejection test. Unlike the single-loop ear-clip,
@@ -62,10 +73,10 @@ impl BoundingBox2D {
 /// hole-loop vertex inside a candidate triangle always rejects it. Emits index
 /// triples into `coords`.
 ///
-/// Auto-detects the polygon winding from its signed area so the orientation
-/// convention matches the caller's projection. Produces *a* valid triangulation
-/// of the region-with-holes (§1.1 "any valid triangulation"), leaving the hole
-/// empty.
+/// Accepts a polygon of either winding, and every triangle turns the way the
+/// polygon does: facing them along the fill normal (§3.3) is the caller's job.
+/// Produces *a* valid triangulation of the region-with-holes (§1.1 "any valid
+/// triangulation"), leaving the hole empty.
 fn triangle_fill_ear_clip_with_holes(coords: &[Vec2], out_tris: &mut Vec<[u32; 3]>) {
     let n = coords.len();
     if n < 3 {
@@ -75,13 +86,11 @@ fn triangle_fill_ear_clip_with_holes(coords: &[Vec2], out_tris: &mut Vec<[u32; 3
     // Signed area: positive ⇒ CCW. The interior of a convex corner is on the
     // left for a CCW polygon, on the right for CW; `interior_sign` carries that
     // so the ear/inclusion tests work for either winding.
-    let mut twice_area = 0.0f32;
-    for i in 0..n {
-        let a = coords[i];
-        let b = coords[(i + 1) % n];
-        twice_area += a.x * b.y - b.x * a.y;
-    }
-    let interior_sign = if twice_area >= 0.0 { 1.0 } else { -1.0 };
+    let interior_sign = if twice_signed_area(coords) >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
 
     let cross = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
     // Strict point-in-triangle (apex `b`, neighbours `a`,`c`) for the polygon's
@@ -410,9 +419,10 @@ impl LoopMesh {
             return;
         }
 
-        // §3.3 — the frame's third axis is the fill normal, supplied or derived
-        // (`axis_u × axis_w = fill_normal`), so a triangle wound
-        // counter-clockwise in the projection faces `+fill_normal`.
+        // This frame's third axis is `+fill_normal` (`axis_u × axis_w =
+        // fill_normal`), the opposite of the one §3.3 describes, whose third
+        // axis is `-n` and whose sweep emits clockwise triangles. Here a
+        // triangle must wind counter-clockwise in the projection to face `+n`.
         let (axis_u, axis_w) = axis_dominant_basis(fill_normal);
         let project = |mesh: &LoopMesh, v: VertexKey| {
             let p = mesh.vertex_position(v);
@@ -469,6 +479,20 @@ impl LoopMesh {
                 triangulate::beautify_polygon_protected(&projected, &mut tris, is_boundary);
             } else {
                 beautify_polygon(&projected, &mut tris);
+            }
+        }
+
+        // §3.3 — a 3-vertex loop and a bridged region come back turning the way
+        // their loop was walked, so one that runs clockwise is turned over to
+        // face the fill normal. A longer convex loop comes back from `ear_clip`
+        // counter-clockwise from either walk. A longer concave one comes back
+        // with triangles of both facings, which turning them all over cannot
+        // mend. This follows beautify, whose choice among equal-cost swaps
+        // depends on the triangles' corner order. A polygon with no projected
+        // area has no side to turn and keeps its walk order.
+        if (has_holes || projected.len() == 3) && twice_signed_area(&projected) < 0.0 {
+            for tri in &mut tris {
+                tri.swap(1, 2);
             }
         }
 
@@ -2343,5 +2367,158 @@ mod tests {
             ],
             [Vec3::NEG_Z, Vec3::NEG_Z]
         );
+    }
+
+    /// Fill `buffer` under a supplied normal, returning the fill's triangles.
+    fn supplied_normal_fill(
+        mesh: &mut LoopMesh,
+        buffer: &[EdgeKey],
+        normal: Vec3,
+        use_beauty: bool,
+    ) -> Vec<FaceKey> {
+        let result = mesh.triangle_fill(
+            buffer,
+            &TriangleFillParams {
+                use_beauty,
+                use_dissolve: false,
+                normal: Some(normal),
+            },
+        );
+        mesh.validate_topology();
+        result.faces().to_vec()
+    }
+
+    /// The edges of a 3-vertex loop, each stored from a corner to the next.
+    const TRIANGLE_RING: [[usize; 2]; 3] = [[0, 1], [1, 2], [2, 0]];
+
+    /// An 8 × 4 rectangle (vertices 0..4) around a triangular hole (vertices
+    /// 4..7) in the plane z = 0, both stored counter-clockwise seen from +Z,
+    /// the rectangle's four edges first. No three vertices are collinear, and
+    /// the band between the loops takes seven triangles.
+    fn rectangle_with_triangular_hole() -> (LoopMesh, Vec<VertexKey>, Vec<EdgeKey>) {
+        wire_mesh(
+            &[
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(8.0, 0.0, 0.0),
+                Vec3::new(8.0, 4.0, 0.0),
+                Vec3::new(0.0, 4.0, 0.0),
+                Vec3::new(3.0, 1.0, 0.0),
+                Vec3::new(5.0, 1.0, 0.0),
+                Vec3::new(4.0, 3.0, 0.0),
+            ],
+            &[[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 4]],
+        )
+    }
+
+    #[test]
+    fn three_vertex_loop_faces_a_supplied_normal() {
+        // §3.3 and §4.1: a lone triangle faces the fill normal like any other
+        // fill, whichever way its loop is walked.
+        let triangle = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0),
+        ];
+        let facings = [Vec3::Z, Vec3::NEG_Z].map(|normal| {
+            let (mut mesh, _, edges) = wire_mesh(&triangle, &TRIANGLE_RING);
+            let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
+            assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
+            fill_facing(&mesh, &faces, normal)
+        });
+        assert_eq!(
+            facings,
+            [Facing::Along, Facing::Along],
+            "facing relative to the supplied normal, +Z then −Z"
+        );
+    }
+
+    #[test]
+    fn collinear_three_vertex_loop_keeps_its_walk_order() {
+        // A loop with no area has no side to turn towards the normal, so both
+        // signs of the normal leave the triangle as the loop was walked. The
+        // guide does not say which way a zero-area triangle runs; this pins
+        // loopmesh's choice.
+        let collinear = [Vec3::ZERO, Vec3::X, Vec3::X * 3.0];
+        let outlines = [Vec3::Z, Vec3::NEG_Z].map(|normal| {
+            let (mut mesh, verts, edges) = wire_mesh(&collinear, &TRIANGLE_RING);
+            let faces = supplied_normal_fill(&mut mesh, &edges, normal, false);
+            assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
+            let mut outline = mesh.face_vert_keys(faces[0]).to_vec();
+            let start = outline.iter().position(|&v| v == verts[0]).unwrap();
+            outline.rotate_left(start);
+            outline == verts
+        });
+        assert_eq!(outlines, [true, true], "runs 0 → 1 → 2 under +Z, then −Z");
+    }
+
+    #[test]
+    fn holed_region_faces_a_supplied_normal() {
+        // §3.3: a region with a hole faces the fill normal, with and without
+        // the beautify pass, and a supplied normal reaches it through region
+        // discovery and coalescing.
+        let mut facings = Vec::new();
+        for normal in [Vec3::Z, Vec3::NEG_Z] {
+            for use_beauty in [false, true] {
+                let (mut mesh, _, edges) = rectangle_with_triangular_hole();
+                let faces = supplied_normal_fill(&mut mesh, &edges, normal, use_beauty);
+                assert_eq!(faces.len(), 7, "the band takes seven triangles");
+                facings.push(fill_facing(&mesh, &faces, normal));
+            }
+        }
+        assert_eq!(
+            facings,
+            [Facing::Along; 4],
+            "facing relative to the supplied normal: +Z raw, +Z beautified, then −Z"
+        );
+    }
+
+    #[test]
+    fn neighbouring_faces_turn_a_holed_region_over() {
+        // §4 over a region with a hole. Vertex 1 leads the buffer, so it is
+        // the seed and the derived normal is +Z. A face on each rectangle side
+        // runs it 0 → 1 → 2 → 3 → 0, the way a fill facing +Z runs it, so all
+        // four sides vote −1 and the whole fill turns to −Z.
+        let (mut mesh, verts, edges) = rectangle_with_triangular_hole();
+        for [start, end] in QUAD_RING {
+            let midpoint =
+                (mesh.vertex_position(verts[start]) + mesh.vertex_position(verts[end])) * 0.5;
+            let apex = mesh.create_vertex(midpoint + Vec3::Z);
+            mesh.face_create_verts(
+                &[verts[start], verts[end], apex],
+                FaceCreateFlags::NO_DUPLICATE,
+            );
+        }
+        let buffer = [1, 2, 3, 0, 4, 5, 6].map(|index| edges[index]);
+        assert_eq!(mesh.triangle_fill_derive_normal(&buffer), Vec3::Z);
+        let faces = derived_raw_fill(&mut mesh, &buffer);
+        assert_eq!(faces.len(), 7, "the band takes seven triangles");
+        assert_eq!(fill_facing(&mesh, &faces, Vec3::Z), Facing::Against);
+    }
+
+    #[test]
+    fn corners_decide_the_normal_down_to_the_length_floor() {
+        // §3.2 step 4 at its 1e-35 floor. The 2 × 1 rectangle's corners give
+        // −Z from this buffer. Scaled by 2⁻³⁰ the sum's squared length is
+        // about 7.5e-35 and the corners still decide; by 2⁻³¹ it is about
+        // 4.7e-36 and the normal falls to +Z.
+        let mut above_floor = Vec::new();
+        let mut derived_normals = Vec::new();
+        let mut facings = Vec::new();
+        for halvings in [30, 31] {
+            let scale = 0.5f32.powi(halvings);
+            let rectangle = rectangle_corners(2.0).map(|corner| corner * scale);
+            let (mut mesh, _, edges) = wire_mesh(&rectangle, &QUAD_RING);
+            let length_squared = mesh
+                .triangle_fill_corner_normal_sum(&edges)
+                .length_squared();
+            above_floor.push(length_squared > 1e-35);
+            derived_normals.push(mesh.triangle_fill_derive_normal(&edges));
+            let faces = derived_raw_fill(&mut mesh, &edges);
+            assert_eq!(faces.len(), 2, "a quad fills with two triangles");
+            facings.push(fill_facing(&mesh, &faces, Vec3::Z));
+        }
+        assert_eq!(above_floor, [true, false], "the two scales bracket 1e-35");
+        assert_eq!(derived_normals, [Vec3::NEG_Z, Vec3::Z]);
+        assert_eq!(facings, [Facing::Against, Facing::Along]);
     }
 }
