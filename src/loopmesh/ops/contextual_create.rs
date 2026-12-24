@@ -109,7 +109,7 @@ impl LoopMesh {
         }
         let totv = verts.len();
         // §3 — the count of *selected* edges. `edges` is later reassigned to the
-        // prepared/working fill net (§6), which can be larger than the selection,
+        // prepared net (§6), which can be larger than the selection,
         // so §8's `tote > 2` guard must key off this dedicated counter, not
         // `edges.len()`. Its only sanctioned increment is §5's `+2` chain closure.
         let mut tote = edges.len();
@@ -145,14 +145,17 @@ impl LoopMesh {
         // fill acts on the original edges — §11); the fill caps every enclosed
         // cycle with one n-gon, stamped with the caller's knobs.
         if !edges.is_empty() {
+            // §3 — each sub-operator takes its elements in storage order. An edge
+            // §5 or prepare adds may refill a freed slot ahead of the selected
+            // ones, so the net is ordered again after each.
+            edges.sort_unstable_by_key(|edge| edge.as_usize());
             let prepared = self.edgenet_prepare(&edges);
-            let fill_input: Vec<EdgeKey> = if prepared.is_empty() {
-                edges.clone()
-            } else {
-                prepared.edges().to_vec()
-            };
+            if !prepared.is_empty() {
+                edges = prepared.edges().to_vec();
+                edges.sort_unstable_by_key(|edge| edge.as_usize());
+            }
             let fill = self.edgenet_fill(
-                &fill_input,
+                &edges,
                 &EdgenetFillParams {
                     mat_nr: params.mat_nr,
                     use_smooth: params.use_smooth,
@@ -165,14 +168,14 @@ impl LoopMesh {
                 result.faces = fill.faces().to_vec();
                 return result;
             }
-            // No cycle closed — the prepared net is the working set §8 inherits.
-            edges = fill_input;
+            // Nothing was capped — §8 inherits the net as it stands.
         }
 
         // §7 — dissolve a face region. Run even on a single face: a lone face
         // has no selected neighbour to merge with, so dissolve produces nothing
         // and the cascade falls through to a no-op (§11).
         if !faces.is_empty() {
+            faces.sort_unstable_by_key(|face| face.as_usize());
             let dissolved = self.dissolve_faces(&faces, DissolveFacesOptions::default());
             if !dissolved.region.is_empty() {
                 result.faces = dissolved.region;
@@ -180,9 +183,9 @@ impl LoopMesh {
             }
         }
 
-        // §8 — edgeloop-fill fallback for a closed loop around existing geometry
-        // that edge-net fill's minimal-cycle walk could not close. Inherits /
-        // leaves default material (the caller's knobs are *not* stamped here, §1).
+        // §8 — edgeloop fill caps a closed loop that edge-net fill refuses.
+        // Inherits / leaves default material (the caller's knobs are *not*
+        // stamped here, §1).
         // §8 guards on `tote` (the §3 selected-edge count, +2 if §5 fired), not
         // the working net `edges`, which §6's prepare may have grown past `tote`.
         if tote > 2 {
@@ -1052,6 +1055,100 @@ mod tests {
         assert_eq!(mesh.vertex_count(), 1);
         assert_eq!(mesh.edge_count(), 0);
         assert_eq!(mesh.face_count(), 0);
+        mesh.validate_topology();
+    }
+
+    /// §6 — prepare seeds its chain at the earliest edge in storage order, so the
+    /// bridge runs `0 → 3` although the selection lists the far end first.
+    #[test]
+    fn prepare_takes_the_net_in_storage_order() {
+        let mut mesh = LoopMesh::new();
+        let verts = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+        let wires = [(0, 1), (1, 2), (2, 3)].map(|(from, to)| {
+            mesh.create_edge([verts[from], verts[to]], EdgeCreateFlags::NO_DUPLICATE)
+        });
+        let geom: Vec<GeomKey> = wires.iter().rev().map(|&edge| edge.into()).collect();
+
+        let out = mesh.contextual_create(&geom, ContextualCreateParams::default());
+
+        assert_eq!(out.faces().len(), 1);
+        assert_eq!(
+            face_vertex_cycle(&mesh, out.faces()[0]),
+            [1, 2, 3, 0].map(|index| verts[index])
+        );
+        let bridge = mesh.query_edge_exists(verts[0], verts[3]).unwrap();
+        assert_eq!(mesh.edge_vertices(bridge), [verts[0], verts[3]]);
+        mesh.validate_topology();
+    }
+
+    /// §7 — the merged face takes its material, winding and first corner from the
+    /// region's earliest face in storage order. The two quads wind against each
+    /// other and the selection lists the later one first.
+    #[test]
+    fn dissolve_takes_the_faces_in_storage_order() {
+        let mut mesh = LoopMesh::new();
+        let verts = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (2.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (2.0, 1.0),
+        ]
+        .map(|(x, y)| mesh.create_vertex(Vec3::new(x, y, 0.0)));
+        let [first, second] = [([0, 1, 4, 3], 1), ([4, 5, 2, 1], 2)].map(|(corners, material)| {
+            let face = mesh.face_create_verts(
+                &corners.map(|index: usize| verts[index]),
+                FaceCreateFlags::NO_DUPLICATE,
+            );
+            mesh.set_face_material_index(face, material);
+            face
+        });
+
+        let out = mesh.contextual_create(
+            &[second.into(), first.into()],
+            ContextualCreateParams::default(),
+        );
+
+        assert_eq!(out.faces().len(), 1);
+        let merged = out.faces()[0];
+        assert_eq!(
+            face_vertex_cycle(&mesh, merged),
+            [0, 1, 2, 5, 4, 3].map(|index| verts[index])
+        );
+        assert_eq!(mesh.face_material_index(merged), 1);
+        mesh.validate_topology();
+    }
+
+    /// §8 — prepare's bridge `0-5` refills a freed slot ahead of every wire, so
+    /// the loop's walk starts there although the bridge is the newest edge. The
+    /// triangle on alternate corners makes edge-net fill refuse the hexagon.
+    #[test]
+    fn edgeloop_fill_takes_a_bridge_in_a_freed_slot_first() {
+        let mut mesh = LoopMesh::new();
+        let verts = ring_verts(&mut mesh, 6, 1.0);
+        let doomed = mesh.create_edge([verts[1], verts[4]], EdgeCreateFlags::NO_DUPLICATE);
+        mesh.face_create_verts(
+            &[verts[0], verts[2], verts[4]],
+            FaceCreateFlags::NO_DUPLICATE,
+        );
+        let wires = [(1, 0), (1, 2), (2, 3), (3, 4), (4, 5)].map(|(from, to)| {
+            mesh.create_edge([verts[from], verts[to]], EdgeCreateFlags::NO_DUPLICATE)
+        });
+        mesh.edge_kill(doomed);
+        let geom = wires.map(GeomKey::from);
+
+        let out = mesh.contextual_create(&geom, ContextualCreateParams::default());
+
+        let bridge = mesh.query_edge_exists(verts[0], verts[5]).unwrap();
+        assert_eq!(bridge, doomed, "the bridge refills the freed slot");
+        assert_eq!(mesh.edge_vertices(bridge), [verts[0], verts[5]]);
+        assert_eq!(out.faces().len(), 1);
+        assert_eq!(
+            face_vertex_cycle(&mesh, out.faces()[0]),
+            [5, 0, 1, 2, 3, 4].map(|index| verts[index])
+        );
         mesh.validate_topology();
     }
 }

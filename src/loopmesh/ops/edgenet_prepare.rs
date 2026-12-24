@@ -222,7 +222,9 @@ impl LoopMesh {
     /// self-intersecting bowtie. Each pairing closes the quad on the four
     /// endpoints along one diagonal, splitting it into two triangles; the clean
     /// pairing is the one whose two triangle normals are more consistently wound
-    /// (larger normalized dot). Deterministic in the four endpoint positions.
+    /// (larger normalized dot). Both quads split along the diagonal that leaves
+    /// `a`, so the choice can also depend on which chain is first and on where
+    /// each one starts.
     fn edgenet_prepare_clean_pairing(
         &self,
         first: &OpenChain,
