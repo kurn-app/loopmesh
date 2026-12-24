@@ -646,21 +646,14 @@ impl LoopMesh {
         pairs
     }
 
-    /// Signed-area (shoelace) test on a loop's projected coordinates: true when
-    /// the loop is wound counter-clockwise in the projection plane.
+    /// True when the loop runs counter-clockwise in the projection plane.
     fn triangle_fill_loop_is_ccw(
         &self,
         loop_verts: &[VertexKey],
         project: &impl Fn(&LoopMesh, VertexKey) -> Vec2,
     ) -> bool {
-        let n = loop_verts.len();
-        let mut twice_area = 0.0f32;
-        for i in 0..n {
-            let a = project(self, loop_verts[i]);
-            let b = project(self, loop_verts[(i + 1) % n]);
-            twice_area += a.x * b.y - b.x * a.y;
-        }
-        twice_area > 0.0
+        let projected: Vec<Vec2> = loop_verts.iter().map(|&v| project(self, v)).collect();
+        twice_signed_area(&projected) > 0.0
     }
 
     /// Index pair `(outer_index, hole_index)` minimising the projected
@@ -2554,6 +2547,47 @@ mod tests {
             facings,
             [Facing::Along; 4],
             "facing relative to the supplied normal: +Z raw, +Z beautified, then −Z"
+        );
+    }
+
+    #[test]
+    fn hole_far_from_the_origin_stays_empty_whichever_way_it_is_listed() {
+        // §1.2.4: the hole stays empty. `triangle_fill_bridge_holes` gets there by
+        // turning over a hole that runs the same way as the outer loop. This one's
+        // area of 0.5 is lost in products of whole coordinates near 10^8, so only
+        // the vertices' offsets from each other show which way it runs.
+        let hole_listings = [[[4, 5], [5, 6], [6, 4]], [[4, 6], [6, 5], [5, 4]]];
+        let observed = hole_listings.map(|hole_ring| {
+            let positions = [
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 4.0),
+                (0.0, 4.0),
+                (1.0, 1.0),
+                (2.0, 1.0),
+                (1.0, 2.0),
+            ]
+            .map(|(x, y)| Vec3::new(10000.0 + x, 10000.0 + y, 0.0));
+            let (mut mesh, verts, edges) =
+                wire_mesh(&positions, &[&QUAD_RING[..], &hole_ring[..]].concat());
+            let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, false);
+            let area: f32 = faces
+                .iter()
+                .map(|&face| face_area_vector(&mesh, face).length() / 2.0)
+                .sum();
+            let hole_filled = faces.iter().any(|&face| {
+                mesh.face_vert_keys(face)
+                    .iter()
+                    .all(|corner| verts[4..].contains(corner))
+            });
+            let facing = fill_facing(&mesh, &faces, Vec3::Z);
+            (faces.len(), mesh.edge_count(), area, hole_filled, facing)
+        });
+        assert_eq!(
+            observed,
+            [(7, 14, 15.5, false, Facing::Along); 2],
+            "triangles, edges, area, hole filled and facing, with the hole listed \
+             along the outer loop and then against it"
         );
     }
 
