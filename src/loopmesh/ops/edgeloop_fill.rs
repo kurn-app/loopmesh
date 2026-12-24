@@ -37,24 +37,30 @@ impl EdgeloopFillResult {
 }
 
 impl LoopMesh {
-    /// Cap each simple closed loop in an undirected set of `edges` with a single
+    /// Cap each simple closed loop in the edge buffer `edges` with a single
     /// n-gon (§1). The operator creates no vertices and no edges — every side of
-    /// every face is an existing input loop edge — and performs no
+    /// every face is an edge that already exists — and performs no
     /// triangulation.
     ///
     /// Algorithm in
     /// [`EDGELOOP_FILL.md`](../../../../bmesh-guides/operators/EDGELOOP_FILL.md):
     /// the §3 vertex-collection + count gate (`#verts == #edges`, all-or-nothing
     /// rejection), the §4 valence gate (every loop vertex touches exactly two
-    /// input edges; branch points and dangling ends are rejected), the §5 cycle
-    /// walk that orders each loop and builds its n-gon with a radial-data winding
-    /// vote (rim-of-a-hole loops wind coherent with the bordering surface; a free
-    /// wire loop falls back to walk order), and the §6 already-faced idempotence
-    /// skip.
+    /// input edges; branch points and dangling ends are rejected), the §5.1 walk
+    /// that orders each loop, the §6 already-faced idempotence skip, and the
+    /// §5.2 winding vote that fixes the n-gon's direction and loop head.
     ///
-    /// Several disjoint loops in one `edges` set are each walked and capped
-    /// independently (§5/§8). Malformed input — an open chain, a branched net, or
-    /// a sub-three-edge set — fills **nothing** (§3/§4/§7).
+    /// The cap depends on the buffer's order and on orders the mesh stores (§5).
+    /// A loop is walked from the first endpoint of its earliest buffer edge,
+    /// leaving by whichever of that vertex's two loop edges its disk cycle
+    /// reaches first. Each side that carries a face then casts one vote, read
+    /// from its radial-entry loop, and the n-gon runs against the walk only when
+    /// more of those loops run with the walk than against it. A tie keeps walk
+    /// order, and a free wire loop, where no side votes, is always such a tie.
+    ///
+    /// Several disjoint loops in one buffer are each walked, voted on and capped
+    /// independently (§5.2/§7). Malformed input — an open chain, a branched net,
+    /// or a sub-three-edge set — fills **nothing** (§3/§4/§7).
     pub fn edgeloop_fill(
         &mut self,
         edges: &[EdgeKey],
@@ -76,11 +82,12 @@ impl LoopMesh {
             return result;
         }
 
-        // §3 — collect loop vertices from the (undirected) input edge set,
-        // building the per-vertex adjacency over only those edges. The count
-        // gate is enforced as we go: a vertex collected once the array is
-        // already full means more distinct verts than edges (an open chain), so
-        // the whole operation is rejected.
+        // §3 — collect loop vertices from the input edge buffer, in buffer order
+        // and each edge's first endpoint before its second (the §5.1 walk draws
+        // its start vertices from this array), building the per-vertex
+        // adjacency over only those edges. The count gate is enforced as we go:
+        // a vertex collected once the array is already full means more distinct
+        // verts than edges (an open chain), so the whole operation is rejected.
         let mut adjacency: HashMap<VertexKey, SmallVec<[(VertexKey, EdgeKey); 2]>> = HashMap::new();
         let mut verts: Vec<VertexKey> = Vec::with_capacity(edge_count);
         for &edge in edges {
@@ -114,25 +121,39 @@ impl LoopMesh {
             }
         }
 
-        // §5 — walk each disjoint closed cycle and cap it with one n-gon. With
-        // the valence-2 guarantee the walk is unambiguous: at each vertex take
-        // the marked edge we did not arrive on.
+        // §5.1 — walk each disjoint closed cycle and cap it with one n-gon.
+        // Taking the starts in collection order walks the loops in the order of
+        // their earliest buffer edges, each from that edge's first endpoint.
         let mut consumed: HashMap<VertexKey, ()> = HashMap::with_capacity(verts.len());
         for &start in &verts {
             if consumed.contains_key(&start) {
                 continue;
             }
-            let mut cycle: Vec<VertexKey> = Vec::new();
+            let mut walk: Vec<VertexKey> = Vec::new();
             let mut current = start;
             let mut arrived_on: Option<EdgeKey> = None;
             loop {
                 let neighbors = &adjacency[&current];
-                let (next_vertex, next_edge) = if Some(neighbors[0].1) == arrived_on {
-                    neighbors[1]
-                } else {
-                    neighbors[0]
+                let (next_vertex, next_edge) = match arrived_on {
+                    // With the valence-2 guarantee every later vertex has one
+                    // way on: the loop edge the walk did not arrive on.
+                    Some(arrival_edge) if neighbors[0].1 == arrival_edge => neighbors[1],
+                    Some(_) => neighbors[0],
+                    // The start has both loop edges to choose from, and leaves
+                    // by the one its disk cycle reaches first from the anchor.
+                    // That need not be the buffer edge that chose the start.
+                    None => {
+                        let first_in_disk = self
+                            .iter_disk_edges(current)
+                            .find(|&edge| edge == neighbors[0].1 || edge == neighbors[1].1);
+                        if first_in_disk == Some(neighbors[1].1) {
+                            neighbors[1]
+                        } else {
+                            neighbors[0]
+                        }
+                    }
                 };
-                cycle.push(current);
+                walk.push(current);
                 consumed.insert(current, ());
                 current = next_vertex;
                 arrived_on = Some(next_edge);
@@ -140,40 +161,43 @@ impl LoopMesh {
                     break;
                 }
             }
-            self.edgeloop_fill_cap_cycle(&cycle, params, &mut result);
+            self.edgeloop_fill_cap_cycle(walk, params, &mut result);
         }
 
         result
     }
 
-    /// Build the single n-gon for one ordered loop cycle (§5), honouring the §6
-    /// already-faced skip and the §5 radial-data winding vote.
+    /// Cap one walked loop (§5): skip it when a face already runs its vertex
+    /// cycle (§6), otherwise build the single n-gon in the direction, and from
+    /// the loop head, that the §5.2 winding vote gives.
     fn edgeloop_fill_cap_cycle(
         &mut self,
-        cycle: &[VertexKey],
+        walk: Vec<VertexKey>,
         params: &EdgeloopFillParams,
         result: &mut EdgeloopFillResult,
     ) {
         // A loop needs at least three corners to bound a face (§7).
-        if cycle.len() < 3 {
+        if walk.len() < 3 {
             return;
         }
 
         // §6 — idempotence: a loop whose face already exists is left untouched.
-        if self.face_exists(cycle).is_some() {
+        if self.face_exists(&walk).is_some() {
             return;
         }
 
-        // §5 — winding from radial data; reverse the walk-order cycle when the
-        // vote says the n-gon would otherwise be incoherent with a bordering
-        // surface. A free wire loop scores a zero tie and keeps walk order.
-        let face = if self.edgeloop_fill_winding_flip(cycle) {
-            let mut reversed: Vec<VertexKey> = cycle.to_vec();
-            reversed.reverse();
-            self.face_create_verts(&reversed, FaceCreateFlags::NO_DUPLICATE)
+        // §5.2 — the vote fixes the cap's direction and with it the loop head.
+        // For the walk w[0..n], a reversed cap is listed w[0], w[n−1], …, w[1]
+        // and a kept one w[n−1], w[0], …, w[n−2]; the face's first listed
+        // vertex seats its loop head.
+        let reverse_walk = self.edgeloop_fill_winding_flip(&walk);
+        let mut cap = walk;
+        if reverse_walk {
+            cap[1..].reverse();
         } else {
-            self.face_create_verts(cycle, FaceCreateFlags::NO_DUPLICATE)
-        };
+            cap.rotate_right(1);
+        }
+        let face = self.face_create_verts(&cap, FaceCreateFlags::NO_DUPLICATE);
 
         if params.mat_nr != 0 {
             self.set_face_material_index(face, params.mat_nr);
@@ -186,27 +210,29 @@ impl LoopMesh {
         result.faces.push(face);
     }
 
-    /// §5 winding vote: returns true when the loop's n-gon, built in walk order,
-    /// would be wound incoherently with an existing bordering surface and should
-    /// be reversed. Only loop edges that already carry exactly one face vote; a
-    /// free wire loop tallies zero and keeps walk order.
-    fn edgeloop_fill_winding_flip(&self, cycle: &[VertexKey]) -> bool {
-        let n = cycle.len();
+    /// §5.2 winding vote over the sides of one walked loop: returns true when
+    /// the loop's n-gon must run against the walk. Every side that carries a
+    /// face, one or several, casts exactly one vote, read from its radial-entry
+    /// loop alone: `with` (+1) when that loop runs the side in walk direction,
+    /// `against` (−1) otherwise. The n-gon is reversed only when the `with`
+    /// votes strictly outnumber the `against` votes; a tie keeps walk order, and
+    /// a free wire loop, with no vote cast, is such a tie.
+    fn edgeloop_fill_winding_flip(&self, walk: &[VertexKey]) -> bool {
+        let n = walk.len();
         let mut tally: i32 = 0;
         for i in 0..n {
-            let from_vertex = cycle[i];
-            let to_vertex = cycle[(i + 1) % n];
+            let from_vertex = walk[i];
+            let to_vertex = walk[(i + 1) % n];
             let Some(edge) = self.query_edge_exists(from_vertex, to_vertex) else {
                 continue;
             };
-            let radial = self.edge_loop_keys(edge);
-            if radial.len() != 1 {
+            let Some(radial_entry) = self.edge_radial_entry(edge) else {
                 continue;
-            }
-            // Two coherent faces sharing a manifold edge traverse it in opposite
-            // senses. If the existing face already traverses from_vertex→to_vertex
-            // the same way our walk does, our walk is incoherent → vote to flip.
-            if self.loop_vertex(radial[0]) == from_vertex {
+            };
+            // Two coherent faces sharing an edge traverse it in opposite senses.
+            // An entry that runs from_vertex→to_vertex the way the walk does
+            // marks a side where a walk-order n-gon would clash with that face.
+            if self.loop_vertex(radial_entry) == from_vertex {
                 tally += 1;
             } else {
                 tally -= 1;
@@ -226,7 +252,7 @@ mod tests {
     use crate::loopmesh::*;
 
     /// Build a free wire ring of `n` verts on a unit circle in the z=0 plane,
-    /// returning the ring edges in arbitrary (set) order.
+    /// returning the ring edges in creation order.
     fn convex_wire_ring(mesh: &mut LoopMesh, n: usize, radius: f32, center: Vec3) -> Vec<EdgeKey> {
         let verts: Vec<VertexKey> = (0..n)
             .map(|i| {
@@ -439,5 +465,225 @@ mod tests {
         assert!(result.is_empty(), "sub-three-edge set fills nothing");
         assert_eq!(mesh.face_count(), 0);
         mesh.validate_topology();
+    }
+
+    /// Build a mesh the way §5.3 states its examples: the vertices, then each
+    /// face from its vertices in the order listed, then each wire edge with the
+    /// first of its pair as its first endpoint.
+    fn build_mesh(
+        positions: &[[f32; 3]],
+        faces: &[Vec<usize>],
+        wire_edges: &[(usize, usize)],
+    ) -> (LoopMesh, Vec<VertexKey>) {
+        let mut mesh = LoopMesh::new();
+        let verts: Vec<VertexKey> = positions
+            .iter()
+            .map(|&position| mesh.create_vertex(Vec3::from(position)))
+            .collect();
+        for face in faces {
+            let ring: Vec<VertexKey> = face.iter().map(|&index| verts[index]).collect();
+            mesh.face_create_verts(&ring, FaceCreateFlags::NO_DUPLICATE);
+        }
+        for &(first, second) in wire_edges {
+            mesh.create_edge([verts[first], verts[second]], EdgeCreateFlags::NO_DUPLICATE);
+        }
+        (mesh, verts)
+    }
+
+    /// Fill the loops of `buffer`, whose pairs name existing edges in buffer
+    /// order, and list each new cap's vertices from its loop head, as indices
+    /// into `verts`. The caps come in the order they were built.
+    fn caps_from_loop_head(
+        mesh: &mut LoopMesh,
+        verts: &[VertexKey],
+        buffer: &[(usize, usize)],
+    ) -> Vec<Vec<usize>> {
+        let edges: Vec<EdgeKey> = buffer
+            .iter()
+            .map(|&(a, b)| {
+                mesh.query_edge_exists(verts[a], verts[b])
+                    .expect("the buffer names an existing edge")
+            })
+            .collect();
+        let result = mesh.edgeloop_fill(&edges, &EdgeloopFillParams::default());
+        mesh.validate_topology();
+        result
+            .faces()
+            .iter()
+            .map(|&cap| {
+                mesh.face_vert_keys(cap)
+                    .iter()
+                    .map(|corner| verts.iter().position(|vertex| vertex == corner).unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// §5.3's free quad: vertices 0 to 3 counter-clockwise seen from +z.
+    const FREE_QUAD: [[f32; 3]; 4] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+
+    /// The free quad's baseline: its wire edges in creation order, and the same
+    /// list as an edge buffer.
+    const QUAD_RING: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)];
+
+    /// §5.3's rim fixture: a 3×3 grid of quads without its centre quad, the
+    /// vertices numbered `4y + x` and the quads built row by row, each listed
+    /// counter-clockwise from its lower-left vertex. The rim runs over 5, 6,
+    /// 10, 9, and the ring quads run it 6 → 5, 5 → 9, 9 → 10, 10 → 6.
+    fn grid_3x3_center_hole() -> (Vec<[f32; 3]>, Vec<Vec<usize>>) {
+        let positions = (0..16)
+            .map(|index| [(index % 4) as f32, (index / 4) as f32, 0.0])
+            .collect();
+        let quads = (0..9)
+            .filter(|&cell| cell != 4)
+            .map(|cell| {
+                let lower_left = 4 * (cell / 3) + cell % 3;
+                vec![lower_left, lower_left + 1, lower_left + 5, lower_left + 4]
+            })
+            .collect();
+        (positions, quads)
+    }
+
+    #[test]
+    fn free_quad_baseline_walk() {
+        // §5.3 free quad, row 1 — the walk starts at 0, the first endpoint of
+        // the first buffer edge, and leaves by (0,1), which 0's disk reaches
+        // first: w = 0,1,2,3. No side votes, so the cap keeps walk order, its
+        // loop head at w[n−1].
+        let (mut mesh, verts) = build_mesh(&FREE_QUAD, &[], &QUAD_RING);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &QUAD_RING);
+        assert_eq!(caps, [[3, 0, 1, 2]]);
+    }
+
+    #[test]
+    fn free_quad_first_buffer_edge_turns_walk() {
+        // §5.3 free quad, row 2 — listing (1,2) first starts the walk at 1,
+        // whose disk reaches (0,1) before (1,2): w = 1,0,3,2.
+        let (mut mesh, verts) = build_mesh(&FREE_QUAD, &[], &QUAD_RING);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &[(1, 2), (2, 3), (3, 0), (0, 1)]);
+        assert_eq!(caps, [[2, 1, 0, 3]]);
+    }
+
+    #[test]
+    fn free_quad_endpoint_order_turns_walk() {
+        // §5.3 free quad, row 3 — the first buffer edge stored as (1,0) starts
+        // the walk at 1, its first endpoint: w = 1,0,3,2.
+        let (mut mesh, verts) = build_mesh(&FREE_QUAD, &[], &[(1, 0), (1, 2), (2, 3), (3, 0)]);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &QUAD_RING);
+        assert_eq!(caps, [[2, 1, 0, 3]]);
+    }
+
+    #[test]
+    fn free_quad_disk_order_turns_walk() {
+        // §5.3 free quad, row 4 — with (3,0) created first, 0's disk reaches it
+        // before (0,1) and the walk leaves by it, though (0,1) is still the
+        // first buffer edge: w = 0,3,2,1.
+        let (mut mesh, verts) = build_mesh(&FREE_QUAD, &[], &[(3, 0), (0, 1), (1, 2), (2, 3)]);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &QUAD_RING);
+        assert_eq!(caps, [[1, 0, 3, 2]]);
+    }
+
+    #[test]
+    fn free_quad_later_buffer_order_leaves_walk() {
+        // §5.3 free quad, row 5 — permuting the buffer behind its first edge
+        // moves neither the start nor the departure: w = 0,1,2,3.
+        let (mut mesh, verts) = build_mesh(&FREE_QUAD, &[], &QUAD_RING);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &[(0, 1), (3, 0), (2, 3), (1, 2)]);
+        assert_eq!(caps, [[3, 0, 1, 2]]);
+    }
+
+    #[test]
+    fn rim_of_hole_walk_with_faces_reverses_walk_order() {
+        // §5.3 rim, row 1 — {5,6} is stored (6,5), so the walk starts at 6 and
+        // leaves by that edge: w = 6,5,9,10, each side in its ring quad's
+        // direction. 4 `with` to 0 reverses the cap, its loop head at w[0].
+        let (positions, quads) = grid_3x3_center_hole();
+        let (mut mesh, verts) = build_mesh(&positions, &quads, &[]);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &[(5, 6), (6, 10), (10, 9), (9, 5)]);
+        assert_eq!(caps, [[6, 10, 9, 5]]);
+    }
+
+    #[test]
+    fn rim_of_hole_walk_against_faces_keeps_walk_order() {
+        // §5.3 rim, row 2 — {9,5} is stored (5,9), so the walk starts at 5,
+        // whose disk reaches {5,6} before {5,9}: w = 5,6,10,9, each side
+        // against its ring quad. 0 to 4 keeps walk order.
+        let (positions, quads) = grid_3x3_center_hole();
+        let (mut mesh, verts) = build_mesh(&positions, &quads, &[]);
+        let caps = caps_from_loop_head(&mut mesh, &verts, &[(9, 5), (10, 9), (6, 10), (5, 6)]);
+        assert_eq!(caps, [[9, 5, 6, 10]]);
+    }
+
+    #[test]
+    fn tied_vote_keeps_walk_order() {
+        // §5.3 tied vote — w = 1,2,5,4. The quad's loop on {1,2} sits at 1,
+        // where side 1 → 2 starts: `with`. The triangle's loop on {1,4} also
+        // sits at 1, where side 4 → 1 ends: `against`. 1 to 1 keeps walk order.
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [1.5, -1.0, 0.0],
+        ];
+        let (mut mesh, verts) = build_mesh(
+            &positions,
+            &[vec![0, 1, 2, 3], vec![1, 4, 6]],
+            &[(2, 5), (5, 4)],
+        );
+        let caps = caps_from_loop_head(&mut mesh, &verts, &[(1, 2), (2, 5), (5, 4), (4, 1)]);
+        assert_eq!(caps, [[4, 1, 2, 5]]);
+    }
+
+    #[test]
+    fn side_with_two_faces_votes_from_radial_entry() {
+        // §5.3 side with two faces — w = 4,1,0, and only side 1 → 0 has a
+        // face. The second triangle holds that edge's radial entry and runs it
+        // 1 → 0: 1 `with` to 0 reverses the cap. Passing over the edge, reading
+        // the first triangle or counting both would keep walk order: 0,4,1.
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [0.5, -1.0, 0.0],
+            [0.5, 0.0, 1.0],
+        ];
+        let (mut mesh, verts) = build_mesh(
+            &positions,
+            &[vec![0, 1, 2], vec![1, 0, 3]],
+            &[(4, 1), (0, 4)],
+        );
+        let caps = caps_from_loop_head(&mut mesh, &verts, &[(4, 1), (0, 4), (0, 1)]);
+        assert_eq!(caps, [[4, 0, 1]]);
+    }
+
+    #[test]
+    fn two_loops_tally_votes_per_loop() {
+        // §5.2 rule 4 — the rim, first in the buffer, scores 4 to 0 and is
+        // reversed. The free quad on 16 to 19 scores 0 to 0 by its own tally
+        // and keeps walk order; a tally shared across the call would reverse
+        // it to 16,19,18,17.
+        let (mut positions, quads) = grid_3x3_center_hole();
+        positions.extend([
+            [5.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0],
+            [6.0, 1.0, 0.0],
+            [5.0, 1.0, 0.0],
+        ]);
+        let free_quad = [(16, 17), (17, 18), (18, 19), (19, 16)];
+        let (mut mesh, verts) = build_mesh(&positions, &quads, &free_quad);
+        let buffer: Vec<(usize, usize)> = [(5, 6), (6, 10), (10, 9), (9, 5)]
+            .into_iter()
+            .chain(free_quad)
+            .collect();
+        let caps = caps_from_loop_head(&mut mesh, &verts, &buffer);
+        assert_eq!(caps, [[6, 10, 9, 5], [19, 16, 17, 18]]);
     }
 }

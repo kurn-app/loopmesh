@@ -255,7 +255,10 @@ pub(crate) struct Edge {
     pub(crate) key: EdgeKey,
     pub(crate) index: u32,
 
-    /// Edge vertices (arbitrary order)
+    /// The edge's two endpoints as an ordered pair, kept in the order the edge
+    /// was created with: `vertices[0]` is its first endpoint and `vertices[1]`
+    /// its second (`RADIAL_EDGE_STRUCTURE.md` §4.2, `BMESH_API.md` §3). The
+    /// order has no geometric meaning, but operators may read it.
     pub(crate) vertices: [VertexKey; 2],
     pub(crate) vertex_disk_links: [DoubleLinks<EdgeKey>; 2],
 
