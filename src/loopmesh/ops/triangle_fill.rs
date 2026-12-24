@@ -1,12 +1,15 @@
-use std::collections::hash_map::{Entry, HashMap};
+use std::collections::{
+    hash_map::{Entry, HashMap},
+    HashSet,
+};
 
 use glam::{Vec2, Vec3};
 
 use crate::loopmesh::*;
 use crate::triangulate::{self, axis_dominant_basis, beautify_polygon, ear_clip};
 
-/// Order a vertex-key pair so the two orientations of an undirected edge hash to
-/// the same key — used to build the §6 beautify boundary-protection set.
+/// Order a vertex-key pair so the two orientations of an undirected edge give
+/// the same key.
 fn unordered_pair(a: VertexKey, b: VertexKey) -> (VertexKey, VertexKey) {
     if a.as_usize() <= b.as_usize() {
         (a, b)
@@ -279,10 +282,10 @@ impl LoopMesh {
     /// the fill is a planar triangulation of the bounded region (§1.1 — the
     /// contract is *any* valid triangulation, optionally beautified), the
     /// projection plane comes from the derived or supplied normal (§3), the
-    /// winding agrees with any existing boundary faces (§4), each triangle is
-    /// materialised with the no-double edge discipline (§5), and — when
-    /// `params.use_dissolve` is set — the new interior edges are JFKE-joined
-    /// back into n-gons (§7).
+    /// faces across the input boundary edges vote once on the winding of the
+    /// whole call (§4), each triangle is materialised with the no-double edge
+    /// discipline (§5), and — when `params.use_dissolve` is set — the new
+    /// interior edges are JFKE-joined back into n-gons (§7).
     ///
     /// A supplied non-zero `params.normal` is used directly as the projection
     /// plane and skips the §4 winding vote; the fill orients to that normal.
@@ -294,8 +297,9 @@ impl LoopMesh {
     /// region-discovery path (§1.2): connected-component labelling (§1.2.1),
     /// loose-edge / dangling-chain trim (§1.2.2), bounding-box coalescing of
     /// components into fill regions (§1.2.3), and a with-holes fill that leaves
-    /// an enclosed inner loop empty (§1.2.4). Multiple disjoint regions fill
-    /// independently in the one call; loose edges create nothing.
+    /// an enclosed inner loop empty (§1.2.4). Multiple disjoint regions are
+    /// triangulated independently in the one call and share its normal and its
+    /// §4 vote; loose edges create nothing.
     ///
     /// **`use_beauty`:** when set, the beautify post-pass (§6) rotates the
     /// fill's interior diagonals toward a Delaunay-like triangulation before the
@@ -323,17 +327,6 @@ impl LoopMesh {
             return result;
         }
 
-        let mut interior_edges: Vec<EdgeKey> = Vec::new();
-        let mut created_faces: Vec<FaceKey> = Vec::new();
-        // §7/§8 — the §1.2.4 bridge/slit edges that separate a band from its
-        // hole. The dissolve pass must never JFKE-join across one of these, or
-        // the hole rim merges into the outer disk and the hole fills (χ would
-        // collapse from 0 to 1). Only the with-holes path ever populates this;
-        // the single-simple-loop path leaves it empty, so its dissolve is
-        // bit-for-bit unchanged.
-        let mut protected_edges: std::collections::HashSet<EdgeKey> =
-            std::collections::HashSet::new();
-
         // §3 — one fill normal for the whole call, supplied or derived from
         // every input edge, so disjoint regions share a projection and a
         // default facing.
@@ -342,17 +335,18 @@ impl LoopMesh {
             _ => (self.triangle_fill_derive_normal(edges), true),
         };
 
+        // Every region is triangulated before any face is created: the §4 vote
+        // is over all of them and must see only the faces the call started with.
+        let mut fill_triangles: Vec<[VertexKey; 3]> = Vec::new();
+        let mut bridge_pairs: Vec<(VertexKey, VertexKey)> = Vec::new();
         if let Some(loop_verts) = self.triangle_fill_order_single_loop(edges) {
             // Fast path: the whole edge set is one simple closed loop.
             self.triangle_fill_region(
                 &[loop_verts],
-                edges,
                 fill_normal,
-                normal_was_derived,
                 params,
-                &mut interior_edges,
-                &mut created_faces,
-                &mut protected_edges,
+                &mut fill_triangles,
+                &mut bridge_pairs,
             );
         } else {
             // §1.2 region-discovery path: multiple loops, an annulus/hole, an
@@ -361,19 +355,45 @@ impl LoopMesh {
             for region_loops in self.triangle_fill_discover_regions(edges, fill_normal) {
                 self.triangle_fill_region(
                     &region_loops,
-                    edges,
                     fill_normal,
-                    normal_was_derived,
                     params,
-                    &mut interior_edges,
-                    &mut created_faces,
-                    &mut protected_edges,
+                    &mut fill_triangles,
+                    &mut bridge_pairs,
                 );
             }
         }
 
-        if created_faces.is_empty() {
+        if fill_triangles.is_empty() {
             return result;
+        }
+
+        // Every edge the fill need not report as new. It starts as the input
+        // edges, which pre-existed and must survive the dissolve pass (§7), and
+        // is exactly those while the vote reads it. The capacity also holds the
+        // interior edges of any region with at most one hole.
+        let mut accounted_edges: HashSet<EdgeKey> = HashSet::with_capacity(2 * edges.len());
+        accounted_edges.extend(edges.iter().copied());
+
+        // §4 — one decision for the call, and only for a derived normal.
+        if normal_was_derived && self.triangle_fill_winding_vote(&accounted_edges, &fill_triangles)
+        {
+            for triangle in &mut fill_triangles {
+                triangle.swap(1, 2);
+            }
+        }
+
+        // §5 — materialise each triangle with no-double edge creation. An edge
+        // is interior iff it is not one of the input edges.
+        let mut interior_edges: Vec<EdgeKey> = Vec::new();
+        let mut created_faces: Vec<FaceKey> = Vec::with_capacity(fill_triangles.len());
+        for triangle in &fill_triangles {
+            let face = self.face_create_verts(triangle, FaceCreateFlags::NO_DUPLICATE);
+            created_faces.push(face);
+            for edge in self.face_edge_keys(face) {
+                if accounted_edges.insert(edge) {
+                    interior_edges.push(edge);
+                }
+            }
         }
 
         if params.use_dissolve {
@@ -381,6 +401,19 @@ impl LoopMesh {
             // face whose edges are never visited as a manifold interior edge
             // (e.g. the lone triangle of a 3-edge loop) is still reported in
             // geom.out (§1/§7).
+            //
+            // §7/§8 — the §1.2.4 bridge edges, which join a hole rim into the
+            // outer boundary, are protected from the pass. JFKE-joining across
+            // one would merge the hole rim into the outer disk and fill the
+            // hole; keeping it as a surviving slit edge leaves the dissolved
+            // annulus with its hole empty (χ = 0). Only a region with holes has
+            // any.
+            let protected_edges: HashSet<EdgeKey> = bridge_pairs
+                .iter()
+                .filter_map(|&(outer_vertex, hole_vertex)| {
+                    self.query_edge_exists(outer_vertex, hole_vertex)
+                })
+                .collect();
             self.triangle_fill_dissolve(
                 &interior_edges,
                 created_faces,
@@ -395,24 +428,23 @@ impl LoopMesh {
         result
     }
 
-    /// Fill one region — an outer loop plus zero or more enclosed hole loops
-    /// (§1.2.4) — appending its new interior diagonals and fill faces to the
-    /// caller's accumulators. The fill is a planar triangulation of the
-    /// outer-with-holes region; a hole is bridged into the outer boundary so
-    /// the band between them is tiled while the hole stays empty.
+    /// Triangulate one region — an outer loop plus zero or more enclosed hole
+    /// loops (§1.2.4) — appending its triangles, wound to face the fill normal
+    /// (§3.3), and its bridge pairs to the caller's accumulators. Creates no
+    /// face: the winding is settled only by the call-wide §4 vote. The fill is a
+    /// planar triangulation of the outer-with-holes region; a hole is bridged
+    /// into the outer boundary so the band between them is tiled while the hole
+    /// stays empty.
     ///
     /// `region_loops[0]` is the outer loop; `region_loops[1..]` are holes. A
     /// single-loop region (no holes) is the §1.1 simple-polygon case.
     fn triangle_fill_region(
-        &mut self,
+        &self,
         region_loops: &[Vec<VertexKey>],
-        boundary_edges: &[EdgeKey],
         fill_normal: Vec3,
-        normal_was_derived: bool,
         params: &TriangleFillParams,
-        interior_edges: &mut Vec<EdgeKey>,
-        created_faces: &mut Vec<FaceKey>,
-        protected_edges: &mut std::collections::HashSet<EdgeKey>,
+        fill_triangles: &mut Vec<[VertexKey; 3]>,
+        bridge_pairs: &mut Vec<(VertexKey, VertexKey)>,
     ) {
         let outer = &region_loops[0];
         if outer.len() < 3 {
@@ -433,7 +465,7 @@ impl LoopMesh {
         // single simple-polygon vertex sequence whose triangulation leaves the
         // hole empty. With no holes this is just the outer loop verbatim.
         let has_holes = region_loops.len() > 1;
-        let (sweep_verts, bridge_pairs) = self.triangle_fill_bridge_holes(region_loops, &project);
+        let (sweep_verts, region_bridges) = self.triangle_fill_bridge_holes(region_loops, &project);
         let projected: Vec<Vec2> = sweep_verts.iter().map(|&v| project(self, v)).collect();
 
         let mut tris: Vec<[u32; 3]> = Vec::with_capacity(sweep_verts.len());
@@ -496,57 +528,20 @@ impl LoopMesh {
             }
         }
 
-        // §4 — winding vote: only when the normal was derived and some input
-        // edge already carries a face (rim-of-a-hole). The fill is already
-        // consistently wound, so the decision is global.
-        let flip = normal_was_derived && self.triangle_fill_winding_vote(&sweep_verts, &tris);
-
-        // §5 — materialise each triangle with no-double edge creation. A
-        // bridge introduces the same vertex twice in `sweep_verts`; a triangle
+        // A bridge introduces the same vertex twice in `sweep_verts`; a triangle
         // that would collapse onto a repeated vertex is degenerate (zero area
-        // in the band) and is skipped rather than creating a self-edge.
-        let mut interior_seen: std::collections::HashSet<EdgeKey> =
-            interior_edges.iter().copied().collect();
-        for tri in &tris {
-            let (a, b, c) = if flip {
-                (tri[0], tri[2], tri[1])
-            } else {
-                (tri[0], tri[1], tri[2])
-            };
-            let va = sweep_verts[a as usize];
-            let vb = sweep_verts[b as usize];
-            let vc = sweep_verts[c as usize];
-            if va == vb || vb == vc || vc == va {
-                continue;
-            }
-
-            let face = self.face_create_verts(&[va, vb, vc], FaceCreateFlags::NO_DUPLICATE);
-            created_faces.push(face);
-
-            for edge in self.face_edge_keys(face) {
-                if interior_seen.contains(&edge) {
-                    continue;
-                }
-                // A diagonal is interior iff it is not one of the input
-                // boundary edges. Input edges pre-existed and must survive the
-                // dissolve pass (§5/§7).
-                if !boundary_edges.contains(&edge) {
-                    interior_seen.insert(edge);
-                    interior_edges.push(edge);
-                }
-            }
-        }
-
-        // §7/§8 — protect each bridge edge (the §1.2.4 splice that joins a hole
-        // rim into the outer boundary) from the dissolve pass. A bridge separates
-        // the band from the hole; JFKE-joining across it would merge the hole rim
-        // into the outer disk and fill the hole. Keeping it as a surviving slit
-        // edge leaves the dissolved annulus with its hole empty (χ = 0).
-        for (va, vb) in bridge_pairs {
-            if let Some(edge) = self.query_edge_exists(va, vb) {
-                protected_edges.insert(edge);
-            }
-        }
+        // in the band) and is dropped rather than creating a self-edge. It
+        // takes no vote with it: its two remaining sides are one edge run both
+        // ways, which cancel.
+        fill_triangles.reserve(tris.len());
+        fill_triangles.extend(
+            tris.iter()
+                .map(|tri| tri.map(|corner| sweep_verts[corner as usize]))
+                .filter(|&[first, second, third]| {
+                    first != second && second != third && third != first
+                }),
+        );
+        bridge_pairs.extend(region_bridges);
     }
 
     /// §1.2.4 — splice every hole loop of a region into its outer loop with a
@@ -1035,39 +1030,49 @@ impl LoopMesh {
         normal_sum
     }
 
-    /// §4 winding vote: returns true if the whole fill should be flipped to
-    /// agree with the existing surface across the shared boundary edges.
-    /// Fires only when some input edge already carries exactly one face.
-    fn triangle_fill_winding_vote(&self, loop_verts: &[VertexKey], tris: &[[u32; 3]]) -> bool {
-        let mut tally: i32 = 0;
-        for tri in tris {
-            // Each directed corner pair (a→b) of the fill triangle.
-            for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-                let va = loop_verts[a as usize];
-                let vb = loop_verts[b as usize];
-                let Some(edge) = self.query_edge_exists(va, vb) else {
-                    continue;
-                };
-                // Only boundary input edges (exactly one existing face) vote.
-                let radial = self.edge_loop_keys(edge);
-                if radial.len() != 1 {
-                    continue;
-                }
-                let neighbour_loop = radial[0];
-                // The neighbour traverses the edge starting at this loop's
-                // vertex. Coherent normals require the fill to traverse the
-                // shared edge in the *opposite* direction to the neighbour.
-                let neighbour_start = self.loop_vertex(neighbour_loop);
-                if neighbour_start == va {
-                    // Fill and neighbour traverse va→vb the same way →
-                    // incoherent → vote to flip.
-                    tally += 1;
-                } else {
-                    tally -= 1;
+    /// §4 winding vote over every triangle of the call, before any fill face
+    /// exists: returns true if the whole fill should be flipped to agree with
+    /// the existing faces across the input boundary edges.
+    ///
+    /// A side votes through the edge a lookup by its endpoints finds, and only
+    /// if that edge is in the input and has exactly one face. The guide does not
+    /// say which of two parallel edges the lookup finds; this takes
+    /// [`Self::query_edge_exists`]'s answer.
+    fn triangle_fill_winding_vote(
+        &self,
+        input_edges: &HashSet<EdgeKey>,
+        fill_triangles: &[[VertexKey; 3]],
+    ) -> bool {
+        let only_loop = |edge: EdgeKey| {
+            let mut radial_loops = self.iter_radial_loops(edge);
+            match (radial_loops.next(), radial_loops.next()) {
+                (Some(neighbour_loop), None) => Some(neighbour_loop),
+                _ => None,
+            }
+        };
+        if !input_edges.iter().any(|&edge| only_loop(edge).is_some()) {
+            return false;
+        }
+
+        let mut total: i32 = 0;
+        for &[first, second, third] in fill_triangles {
+            for (start, end) in [(first, second), (second, third), (third, first)] {
+                let voter = self
+                    .query_edge_exists(start, end)
+                    .filter(|edge| input_edges.contains(edge))
+                    .and_then(only_loop);
+                if let Some(neighbour_loop) = voter {
+                    // Coherent normals need the two faces to run their shared
+                    // edge in opposite directions.
+                    total += if self.loop_vertex(neighbour_loop) == start {
+                        -1
+                    } else {
+                        1
+                    };
                 }
             }
         }
-        tally > 0
+        total < 0
     }
 
     /// True when `face_a` and `face_b` share — besides `joining_edge` — at least
@@ -2472,6 +2477,14 @@ mod tests {
         );
     }
 
+    /// A triangle that runs `start` → `end` and then to a new apex above the
+    /// side's midpoint, on the edge that already joins the two.
+    fn raise_side_face(mesh: &mut LoopMesh, start: VertexKey, end: VertexKey) {
+        let midpoint = (mesh.vertex_position(start) + mesh.vertex_position(end)) * 0.5;
+        let apex = mesh.create_vertex(midpoint + Vec3::Z);
+        mesh.face_create_verts(&[start, end, apex], FaceCreateFlags::NO_DUPLICATE);
+    }
+
     #[test]
     fn neighbouring_faces_turn_a_holed_region_over() {
         // §4 over a region with a hole. Vertex 1 leads the buffer, so it is
@@ -2480,13 +2493,7 @@ mod tests {
         // four sides vote −1 and the whole fill turns to −Z.
         let (mut mesh, verts, edges) = rectangle_with_triangular_hole();
         for [start, end] in QUAD_RING {
-            let midpoint =
-                (mesh.vertex_position(verts[start]) + mesh.vertex_position(verts[end])) * 0.5;
-            let apex = mesh.create_vertex(midpoint + Vec3::Z);
-            mesh.face_create_verts(
-                &[verts[start], verts[end], apex],
-                FaceCreateFlags::NO_DUPLICATE,
-            );
+            raise_side_face(&mut mesh, verts[start], verts[end]);
         }
         let buffer = [1, 2, 3, 0, 4, 5, 6].map(|index| edges[index]);
         assert_eq!(mesh.triangle_fill_derive_normal(&buffer), Vec3::Z);
@@ -2520,5 +2527,106 @@ mod tests {
         assert_eq!(above_floor, [true, false], "the two scales bracket 1e-35");
         assert_eq!(derived_normals, [Vec3::NEG_Z, Vec3::Z]);
         assert_eq!(facings, [Facing::Against, Facing::Along]);
+    }
+
+    #[test]
+    fn opposed_rims_share_one_vote() {
+        // §4: one tally and one decision per call. Two disjoint 3-vertex rims
+        // vote opposite ways, the first with two faces and the second with
+        // three, so the second decides for both whichever is listed first.
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0),
+            Vec3::new(8.0, 0.0, 0.0),
+            Vec3::new(12.0, 0.0, 0.0),
+            Vec3::new(9.0, 2.0, 0.0),
+        ];
+        let stored = [[2, 1], [2, 0], [1, 0], [3, 4], [4, 5], [5, 3]];
+        // Each row: the buffer, the derived normal, and the facing relative to
+        // +Z that both triangles take.
+        let rows = [
+            // Seed vertex 2. Votes +2 and −3: both turn over.
+            ([0, 1, 2, 3, 4, 5], Vec3::Z, Facing::Against),
+            // Seed vertex 3. Votes −2 and +3: both keep the derived normal.
+            ([3, 4, 5, 0, 1, 2], Vec3::NEG_Z, Facing::Against),
+        ];
+        let mut observed = Vec::new();
+        for (buffer_order, expected_normal, _) in rows {
+            let (mut mesh, verts, edges) = wire_mesh(&positions, &stored);
+            for [start, end] in [[2, 1], [1, 0], [3, 4], [4, 5], [5, 3]] {
+                raise_side_face(&mut mesh, verts[start], verts[end]);
+            }
+            let buffer = buffer_order.map(|index| edges[index]);
+            assert_eq!(mesh.triangle_fill_derive_normal(&buffer), expected_normal);
+            let faces = derived_raw_fill(&mut mesh, &buffer);
+            assert_eq!(faces.len(), 2, "each rim fills with one triangle");
+            observed.push(fill_facing(&mesh, &faces, Vec3::Z));
+        }
+        assert_eq!(observed, rows.map(|(_, _, facing)| facing));
+    }
+
+    #[test]
+    fn a_side_votes_only_through_the_edge_a_lookup_finds() {
+        // §4: a side looks up the edge between its ends and votes only if that
+        // edge is in the input set and has exactly one face. Two parallel edges
+        // join vertices 0 and 1, the lookup finds the older, and one of them
+        // carries a face running 0 → 1, a vote of −1 against the derived +Z.
+        // The fill turns over only when the older edge has the face and the
+        // buffer names it. A face on the newer edge casts no vote even when
+        // the buffer names that edge.
+        let triangle = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0),
+        ];
+        let mut facings = Vec::new();
+        for face_on_older in [true, false] {
+            for older_in_buffer in [true, false] {
+                let (mut mesh, verts, edges) = wire_mesh(&triangle, &TRIANGLE_RING);
+                let older = edges[0];
+                let newer = mesh.create_edge([verts[0], verts[1]], EdgeCreateFlags::NONE);
+                assert_eq!(mesh.query_edge_exists(verts[0], verts[1]), Some(older));
+
+                let apex = mesh.create_vertex(Vec3::new(2.0, 0.0, 1.0));
+                let sides = [
+                    if face_on_older { older } else { newer },
+                    mesh.create_edge([verts[1], apex], EdgeCreateFlags::NONE),
+                    mesh.create_edge([apex, verts[0]], EdgeCreateFlags::NONE),
+                ];
+                mesh.face_create(&[verts[0], verts[1], apex], &sides, FaceCreateFlags::NONE);
+
+                let input = if older_in_buffer { older } else { newer };
+                let buffer = [edges[1], edges[2], input];
+                assert_eq!(mesh.triangle_fill_derive_normal(&buffer), Vec3::Z);
+                let faces = derived_raw_fill(&mut mesh, &buffer);
+                assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
+                facings.push(fill_facing(&mesh, &faces, Vec3::Z));
+            }
+        }
+        assert_eq!(
+            facings,
+            [Facing::Against, Facing::Along, Facing::Along, Facing::Along],
+            "face on the older edge, then the newer; buffer naming the older, then the newer"
+        );
+    }
+
+    #[test]
+    fn supplied_normal_outranks_the_neighbouring_faces() {
+        // §4: a supplied normal is final. The rim's three faces run it the way
+        // a fill facing +Z does, a vote of −3 that would turn a derived fill
+        // over.
+        let triangle = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(1.0, 2.0, 0.0),
+        ];
+        let (mut mesh, verts, edges) = wire_mesh(&triangle, &TRIANGLE_RING);
+        for [start, end] in TRIANGLE_RING {
+            raise_side_face(&mut mesh, verts[start], verts[end]);
+        }
+        let faces = supplied_normal_fill(&mut mesh, &edges, Vec3::Z, false);
+        assert_eq!(faces.len(), 1, "a 3-vertex loop fills with one triangle");
+        assert_eq!(fill_facing(&mesh, &faces, Vec3::Z), Facing::Along);
     }
 }
