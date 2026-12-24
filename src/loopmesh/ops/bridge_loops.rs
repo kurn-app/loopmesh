@@ -45,8 +45,10 @@ impl Default for BridgeLoopsParams {
 /// Output of [`LoopMesh::bridge_loops`] (§1 output slots).
 #[derive(Clone, Debug, Default)]
 pub struct BridgeLoopsResult {
-    /// `false` when a validation gate cancelled the operator (§3.1); the mesh
-    /// is then left unchanged and both output sets are empty.
+    /// `false` when a validation gate cancelled the operator (§3.1), or when
+    /// loops that share a vertex would make a later pair of a merge use a vertex
+    /// an earlier pair removed (§8.2). The mesh is then left unchanged and both
+    /// output sets are empty.
     pub ok: bool,
     /// Every face of every band, reused faces and the triangles the §7
     /// refinement leaves included, in storage order (§7.4). Empty for the merge
@@ -67,6 +69,17 @@ struct EdgeLoop {
     centre: Vec3,
 }
 
+/// How a discovery walk ended (§3.2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkEnd {
+    /// No way on.
+    Open,
+    /// Back at the vertex it started from.
+    Closed,
+    /// More than one way on, which discards the loop.
+    Branch,
+}
+
 impl EdgeLoop {
     fn len(&self) -> usize {
         self.verts.len()
@@ -79,12 +92,14 @@ impl LoopMesh {
     ///
     /// Implements `bmesh-guides/operators/BRIDGE_LOOPS.md`:
     ///
-    /// - **§3 loop discovery** — the input edges are flooded into maximal
-    ///   open chains / closed rings; a branch vertex (3+ selected edges) breaks
-    ///   the flood.
+    /// - **§3 loop discovery** — the input edges are walked into open chains and
+    ///   closed rings. A walk that finds more than one way on at a vertex
+    ///   discards its loop. A later walk can still use the edges it did not
+    ///   cross, so the edges' storage order decides which loops survive (§3.4).
     /// - **§3.1 validation** — fewer than two loops, an odd loop count under
     ///   `use_pairs`, or unequal loop lengths under `use_merge` each cancel the
-    ///   operator (no-op, `ok = false`).
+    ///   operator (no-op, `ok = false`), as does a merge that would use a vertex
+    ///   it has already removed (§8.2).
     /// - **§4 grouping** — with more than two loops the list is reordered from
     ///   the loop farthest from the mean centre, appending the nearest loop each
     ///   time; `use_pairs` also weighs how the loops face each other (§4.3). The
@@ -114,7 +129,9 @@ impl LoopMesh {
     /// - **§8 merge** — under `use_merge` each A vertex is mapped onto its B
     ///   partner (after moving B by `merge_factor` toward A and blending its
     ///   customdata), and the map is handed to [`Self::weld_verts`]; no band is
-    ///   built and the element counts drop.
+    ///   built and the element counts drop. A vertex both loops have on one rung
+    ///   is deleted with every edge and face on it, including faces that touch
+    ///   the loops nowhere else (§8.2).
     pub fn bridge_loops(
         &mut self,
         edges: &[EdgeKey],
@@ -156,6 +173,12 @@ impl LoopMesh {
             self.bridge_order_loops(&mut loops, params.use_pairs);
         }
         let pair_indices = bridge_pairings(loops.len(), params.use_pairs, use_cyclic);
+
+        // §8.2 — such a merge has no defined result. Cancelling here, before the
+        // first pair moves a vertex, leaves the caller an unchanged mesh.
+        if params.use_merge && merge_reuses_removed_vertex(&loops, &pair_indices) {
+            return BridgeLoopsResult::default();
+        }
 
         let mut faces_out: Vec<FaceKey> = Vec::new();
         let mut marked_edges: HashSet<EdgeKey> = HashSet::new();
@@ -210,96 +233,106 @@ impl LoopMesh {
         }
     }
 
-    /// §3 / §3.2 — flood the input edges into maximal edge loops. A vertex
-    /// carrying a single selected edge is a chain endpoint; two selected edges
-    /// is an interior vertex; three or more is a branch that breaks the flood.
+    /// §3.2 — build the edge loops with two walks from each seed edge, and discard
+    /// every loop whose walk finds more than one way on.
     ///
     /// Seeds are taken in edge storage order, so the input order of `edges`
-    /// only selects. Each list crosses its seed edge from its second stored
-    /// endpoint to its first: an open loop is headed on the second endpoint's
-    /// side, and a ring starts at the first endpoint and runs away from the
-    /// second. On a free band of open or no-depth pairs that order alone
-    /// decides the winding; two closed rings in the general case wind the
-    /// same whatever their discovery direction (§5.7).
+    /// only selects. When no vertex has more than two selected edges, each list
+    /// crosses its seed edge from its second stored endpoint to its first, and an
+    /// open loop is headed on the second endpoint's side. With a branch vertex a
+    /// kept open loop may do neither (§3.4). A ring always starts at the first
+    /// endpoint and runs away from the second. On a free band of open or no-depth
+    /// pairs that order alone decides the winding; two closed rings in the general
+    /// case wind the same whatever their discovery direction (§5.7).
     fn bridge_discover_loops(&self, edges: &[EdgeKey]) -> Vec<EdgeLoop> {
-        let selected: HashSet<EdgeKey> = edges.iter().copied().collect();
-        if selected.is_empty() {
-            return Vec::new();
-        }
-
-        let mut selected_valence: std::collections::HashMap<VertexKey, u32> =
-            std::collections::HashMap::new();
-        for &edge in &selected {
-            let [v0, v1] = self.edge_vertices(edge);
-            *selected_valence.entry(v0).or_insert(0) += 1;
-            *selected_valence.entry(v1).or_insert(0) += 1;
-        }
-
-        let mut seeds: Vec<EdgeKey> = selected.iter().copied().collect();
+        let mut tagged: HashSet<EdgeKey> = edges.iter().copied().collect();
+        let mut seeds: Vec<EdgeKey> = tagged.iter().copied().collect();
         seeds.sort_unstable_by_key(|edge| edge.as_usize());
 
-        let mut visited: HashSet<EdgeKey> = HashSet::new();
-        let mut out = Vec::new();
-
-        // Walks from `start` (entered through `entry_edge`) along unvisited
-        // selected edges, calling `visit` on each vertex reached, and stops at
-        // an endpoint, a branch, or an edge already claimed.
-        let walk = |start: VertexKey,
-                    entry_edge: EdgeKey,
-                    visited: &mut HashSet<EdgeKey>,
-                    visit: &mut dyn FnMut(VertexKey)| {
-            let mut cur_vert = start;
-            let mut cur_edge = entry_edge;
-            while selected_valence[&cur_vert] == 2 {
-                let next_edge = self
-                    .iter_disk_edges(cur_vert)
-                    .find(|&edge| edge != cur_edge && selected.contains(&edge));
-                let Some(next_edge) = next_edge else { break };
-                if !visited.insert(next_edge) {
-                    break;
-                }
-                let next_vert = self.edges.get(next_edge).other_vertex(cur_vert).unwrap();
-                visit(next_vert);
-                cur_vert = next_vert;
-                cur_edge = next_edge;
-            }
-        };
+        let mut listed: HashSet<VertexKey> = HashSet::with_capacity(seeds.len());
+        let mut verts: Vec<VertexKey> = Vec::new();
+        let mut loops = Vec::new();
 
         for seed in seeds {
-            if !visited.insert(seed) {
+            // The seed keeps its tag unless a walk crosses it, so a later loop can
+            // still count it or run through it.
+            if !tagged.contains(&seed) {
                 continue;
             }
             let [seed_first, seed_second] = self.edge_vertices(seed);
 
-            let mut front: Vec<VertexKey> = vec![seed_second];
-            let mut closed = false;
-            walk(seed_second, seed, &mut visited, &mut |vert| {
-                if vert == seed_first {
-                    closed = true;
-                }
-                front.push(vert);
-            });
+            verts.clear();
+            let mut end = self.bridge_walk(
+                seed_second,
+                seed_first,
+                &mut tagged,
+                &mut listed,
+                &mut verts,
+            );
+            verts.reverse();
+            if end == WalkEnd::Open {
+                end = self.bridge_walk(
+                    seed_first,
+                    seed_second,
+                    &mut tagged,
+                    &mut listed,
+                    &mut verts,
+                );
+            }
+            if end == WalkEnd::Branch || verts.len() < 2 {
+                continue;
+            }
 
-            let verts = if closed {
-                front.reverse();
-                front
-            } else {
-                let mut back: Vec<VertexKey> = vec![seed_first];
-                walk(seed_first, seed, &mut visited, &mut |vert| back.push(vert));
-                front.reverse();
-                front.extend(back);
-                front
-            };
-
-            let centre = self.bridge_centre(&verts);
-            out.push(EdgeLoop {
-                verts,
-                closed,
-                centre,
+            loops.push(EdgeLoop {
+                centre: self.bridge_centre(&verts),
+                verts: std::mem::take(&mut verts),
+                closed: end == WalkEnd::Closed,
             });
         }
 
-        out
+        loops
+    }
+
+    /// §3.2 — one walk along tagged edges from `start`, away from `came_from`. It
+    /// appends each vertex it reaches to `verts` and untags each edge it crosses.
+    /// A `start` that is already listed adds nothing.
+    fn bridge_walk(
+        &self,
+        start: VertexKey,
+        came_from: VertexKey,
+        tagged: &mut HashSet<EdgeKey>,
+        listed: &mut HashSet<VertexKey>,
+        verts: &mut Vec<VertexKey>,
+    ) -> WalkEnd {
+        if listed.contains(&start) {
+            return WalkEnd::Open;
+        }
+        let (mut vert, mut previous) = (start, came_from);
+        loop {
+            verts.push(vert);
+            listed.insert(vert);
+
+            let mut way_on = None;
+            for edge in self.iter_disk_edges(vert) {
+                let far = self.edges.get(edge).other_vertex(vert).unwrap();
+                // By vertex, not by edge: a parallel edge leads back as well.
+                if far == previous || !tagged.contains(&edge) {
+                    continue;
+                }
+                if way_on.replace((edge, far)).is_some() {
+                    return WalkEnd::Branch;
+                }
+            }
+            let Some((edge, far)) = way_on else {
+                return WalkEnd::Open;
+            };
+
+            tagged.remove(&edge);
+            if far == start {
+                return WalkEnd::Closed;
+            }
+            (previous, vert) = (vert, far);
+        }
     }
 
     /// §3.3 — the mean of the verts, each weighted by the lengths of its two
@@ -879,17 +912,14 @@ impl LoopMesh {
     /// §8 — weld each A vertex onto its B partner. Each B vertex is first moved
     /// to `interp(A, B, merge_factor)` and its vertex data set by the
     /// vertex-pair blend at the same fraction (a copy of A at 0, B's own at 1),
-    /// then the accumulated `(A → B)` map is welded.
+    /// then the accumulated `(A → B)` map is welded. A vertex both loops have on one
+    /// rung is mapped to itself, which deletes it (§8.2).
     fn bridge_merge_pair(&mut self, loop_a: &EdgeLoop, loop_b: &EdgeLoop, merge_factor: f32) {
         let count = loop_a.len().min(loop_b.len());
         let mut pairs: Vec<(VertexKey, VertexKey)> = Vec::with_capacity(count);
         for i in 0..count {
             let v_a = loop_a.verts[i];
             let v_b = loop_b.verts[i];
-            if v_a == v_b {
-                continue;
-            }
-
             // §8 — survivor B sits at interp(A, B, merge_factor): factor 0 lands
             // on A, factor 1 keeps B.
             let pos_a = self.vertex_position(v_a);
@@ -917,6 +947,23 @@ fn bridge_pairings(count: usize, use_pairs: bool, use_cyclic: bool) -> Vec<(usiz
         }
         pairs
     }
+}
+
+/// §8.2 — whether a pair of the merge would use a vertex that an earlier pair
+/// removed. The loops are equally long, so each pair removes its first loop.
+fn merge_reuses_removed_vertex(loops: &[EdgeLoop], pairs: &[(usize, usize)]) -> bool {
+    if pairs.len() < 2 {
+        return false;
+    }
+    let mut removed: HashSet<VertexKey> = HashSet::new();
+    for &(first, second) in pairs {
+        let mut used = loops[first].verts.iter().chain(&loops[second].verts);
+        if used.any(|vert| removed.contains(vert)) {
+            return true;
+        }
+        removed.extend(&loops[first].verts);
+    }
+    false
 }
 
 /// The index of the lowest score, the earliest on a tie.
@@ -2536,45 +2583,293 @@ mod tests {
         assert_eq!(rotated_materials, [[3, 3], [4, 4]]);
     }
 
-    /// §7 — only a length difference triggers the refinement. The ring `0–3`
-    /// carries a tail at vertex 0, so discovery lists it as the open loop
-    /// `[0, 3, 2, 1, 0]`: as long as the chain beside it, with a repeated
-    /// vertex. That band keeps its four quads. The chain against the 2-vertex
-    /// tail is an unequal pair and is all triangles.
+    /// The loops discovery keeps on loose edges listed in storage order: the
+    /// vertex list of each, and whether it is a ring.
+    fn kept_loops(pairs: &[(usize, usize)]) -> Vec<(Vec<usize>, bool)> {
+        let vertex_count = pairs.iter().map(|&(v0, v1)| v0.max(v1) + 1).max().unwrap();
+        let positions: Vec<[f32; 3]> = (0..vertex_count).map(|x| [x as f32, 0.0, 0.0]).collect();
+        let (mesh, verts, edges) = loose_edges(&positions, pairs);
+        mesh.bridge_discover_loops(&edges)
+            .iter()
+            .map(|edge_loop| {
+                let list = edge_loop.verts.iter();
+                let indices = list.map(|&vertex| vertex_index(&verts, vertex)).collect();
+                (indices, edge_loop.closed)
+            })
+            .collect()
+    }
+
+    /// §3.2 / §3.4 — a walk that meets two ways on discards its loop. The first
+    /// three selections are the ring `0–3` with a tail at 0, then come the figure
+    /// 8 through 0 and the star of §9, which keeps only its separate edge.
     #[test]
-    fn equal_pair_with_a_repeated_vertex_keeps_its_quads() {
-        let (mut mesh, _, edges) = loose_edges(
-            &[
-                [0.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [1.0, 1.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0],
-                [1.0, 0.0, 1.0],
-                [0.25, 0.0, 1.0],
-                [0.0, 0.0, 4.0],
-            ],
-            &[
-                (1, 2),
-                (2, 3),
-                (3, 0),
-                (0, 1),
-                (4, 5),
-                (5, 6),
-                (6, 7),
-                (7, 8),
-                (0, 9),
-            ],
+    fn branch_vertex_discards_the_loop() {
+        let nothing: Vec<(Vec<usize>, bool)> = Vec::new();
+        assert_eq!(
+            kept_loops(&[(0, 1), (1, 2), (2, 3), (3, 0), (0, 4)]),
+            nothing
         );
+        assert_eq!(
+            kept_loops(&[(0, 4), (0, 1), (1, 2), (2, 3), (3, 0)]),
+            nothing
+        );
+        assert_eq!(
+            kept_loops(&[(0, 4), (4, 5), (0, 1), (1, 2), (2, 3), (3, 0)]),
+            nothing
+        );
+        assert_eq!(
+            kept_loops(&[(0, 1), (1, 2), (2, 0), (0, 3), (3, 4), (4, 0)]),
+            nothing
+        );
+        assert_eq!(
+            kept_loops(&[(0, 1), (2, 3), (0, 4), (0, 5)]),
+            [(vec![3, 2], false)]
+        );
+    }
+
+    /// §3.4 — later seeds build loops from the edges a discarded loop left, an
+    /// earlier seed's edge included.
+    #[test]
+    fn later_seeds_use_the_edges_a_discarded_loop_left() {
+        let open = |list: &[usize]| (list.to_vec(), false);
+        assert_eq!(
+            kept_loops(&[(1, 2), (2, 3), (3, 0), (0, 1), (0, 4)]),
+            [open(&[2, 1])]
+        );
+        assert_eq!(
+            kept_loops(&[(2, 1), (2, 3), (3, 0), (0, 1), (0, 4)]),
+            [open(&[4, 0, 3, 2, 1])]
+        );
+        assert_eq!(
+            kept_loops(&[(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (4, 5)]),
+            [open(&[5, 4])]
+        );
+        assert_eq!(
+            kept_loops(&[(4, 5), (0, 4), (0, 1), (1, 2), (2, 3), (3, 0)]),
+            [(vec![0, 3, 2, 1], true)]
+        );
+        assert_eq!(
+            kept_loops(&[(1, 2), (3, 4), (0, 1), (2, 0), (0, 3), (4, 0)]),
+            [open(&[2, 1]), open(&[4, 3])]
+        );
+        assert_eq!(
+            kept_loops(&[(0, 1), (1, 2), (2, 3), (3, 4), (5, 6), (2, 5)]),
+            [open(&[4, 3]), open(&[6, 5, 2, 3])]
+        );
+    }
+
+    /// §3.2 — a list of fewer than two vertices is discarded. The seed `(3, 1)`
+    /// lists only vertex 3, and the seed `(0, 1)`, with both ends listed, nothing.
+    #[test]
+    fn seed_with_both_ends_listed_keeps_nothing() {
+        let kept = kept_loops(&[(0, 4), (2, 0), (3, 1), (0, 1), (1, 4)]);
+        assert_eq!(kept, []);
+    }
+
+    /// §3.2 — an edge parallel to the seed leads back to the seed's other end, so
+    /// it is not a way on. Further along the chain a parallel edge is one.
+    #[test]
+    fn edge_parallel_to_the_seed_is_no_way_on() {
+        assert_eq!(
+            kept_loops(&[(0, 1), (0, 1), (1, 2), (2, 3)]),
+            [(vec![3, 2, 1, 0], false)]
+        );
+        assert_eq!(kept_loops(&[(0, 1), (1, 2), (1, 2)]), []);
+    }
+
+    /// The edges of §8.2's examples. Discovery keeps `[8, 7, 4, 3]` and
+    /// `[6, 5, 2, 3]`.
+    const SHARED_END_EDGES: [(usize, usize); 8] = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 7),
+        (7, 8),
+        (5, 6),
+        (2, 5),
+    ];
+
+    /// §8.2's first example: the shared vertex 3 is on the same rung of both lists.
+    const SAME_RUNG_POSITIONS: [[f32; 3]; 9] = [
+        [-2.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [2.0, -1.0, 0.0],
+        [3.0, 1.0, 0.0],
+        [4.0, 1.0, 0.0],
+    ];
+
+    fn live_positions(mesh: &LoopMesh) -> Vec<(VertexKey, Vec3)> {
+        let mut iter = mesh.mesh_verts();
+        std::iter::from_fn(|| iter.next(mesh))
+            .map(|vertex| (vertex, mesh.vertex_position(vertex)))
+            .collect()
+    }
+
+    fn live_edge_ends(mesh: &LoopMesh) -> Vec<(EdgeKey, [VertexKey; 2])> {
+        let mut iter = mesh.mesh_edges();
+        std::iter::from_fn(|| iter.next(mesh))
+            .map(|edge| (edge, mesh.edge_vertices(edge)))
+            .collect()
+    }
+
+    fn live_edge_pairs(mesh: &LoopMesh, verts: &[VertexKey]) -> Vec<(usize, usize)> {
+        let edges: Vec<EdgeKey> = live_edge_ends(mesh).iter().map(|&(edge, _)| edge).collect();
+        edge_index_pairs(mesh, verts, &edges)
+    }
+
+    /// §8.2 — a rung whose two sides are one vertex maps it to itself, and the weld
+    /// deletes it with a face that touches the loops nowhere else.
+    #[test]
+    fn merge_deletes_a_vertex_shared_on_one_rung() {
+        for with_face in [false, true] {
+            let (mut mesh, mut verts, edges) = loose_edges(&SAME_RUNG_POSITIONS, &SHARED_END_EDGES);
+            if with_face {
+                verts.push(mesh.create_vertex(Vec3::new(0.5, 3.0, 0.0)));
+                verts.push(mesh.create_vertex(Vec3::new(1.5, 3.0, 0.0)));
+                let triangle = [verts[3], verts[10], verts[9]];
+                mesh.face_create_verts(&triangle, FaceCreateFlags::NONE);
+            }
+
+            let result = mesh.bridge_loops(&edges, MERGE);
+
+            let mut expected_edges = vec![(0, 1), (1, 2), (2, 5), (5, 6)];
+            if with_face {
+                expected_edges.push((9, 10));
+            }
+            assert!(result.ok);
+            assert!(mesh.vertices.try_get(verts[3]).is_none());
+            assert_eq!(live_edge_pairs(&mesh, &verts), expected_edges);
+            assert_eq!(
+                (mesh.vertex_count(), mesh.face_count()),
+                (if with_face { 7 } else { 5 }, 0)
+            );
+        }
+    }
+
+    /// §8.2's second example — the shared vertex is a target on the first rung and
+    /// a source on the last, which reads it where the first moved it.
+    #[test]
+    fn merge_chains_through_a_vertex_shared_on_two_rungs() {
+        let (mut mesh, verts, edges) = loose_edges(
+            &[
+                [4.0, -8.0, 0.0],
+                [2.0, -6.0, 0.0],
+                [0.0, -4.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [-4.0, -4.0, 0.0],
+                [-4.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [6.0, 0.0, 0.0],
+            ],
+            &SHARED_END_EDGES,
+        );
+
+        assert!(mesh.bridge_loops(&edges, MERGE).ok);
+
+        assert_eq!(mesh.vertex_count(), 5);
+        assert_eq!(
+            live_edge_pairs(&mesh, &verts),
+            [(0, 1), (1, 2), (2, 5), (2, 6), (5, 6)]
+        );
+        assert_eq!(mesh.vertex_position(verts[6]), Vec3::new(-0.5, 0.0, 0.0));
+    }
+
+    const MERGE: BridgeLoopsParams = BridgeLoopsParams {
+        use_pairs: false,
+        use_cyclic: false,
+        use_merge: true,
+        merge_factor: 0.5,
+        twist_offset: 0,
+    };
+
+    /// `P = [8, 7, 4, 3]` around `x = 1.6` and `Q = [6, 5, 2, 3]` around `x = 6.4`,
+    /// sharing vertex 3, and one separate loop of four vertices per column. All of
+    /// them lie in one plane, so the list order follows the distances along `x`.
+    fn sharing_loops_and_columns(columns: &[f32]) -> (LoopMesh, Vec<EdgeKey>) {
+        let (mut mesh, _, mut edges) = loose_edges(
+            &[
+                [10.0, 1.0, 0.0],
+                [9.0, 1.0, 0.0],
+                [8.0, 1.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [8.0, 2.0, 0.0],
+                [8.0, 3.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.0, 3.0, 0.0],
+            ],
+            &SHARED_END_EDGES,
+        );
+        for &x in columns {
+            let column = [3.5, 2.5, 1.5, 0.5].map(|y| Vec3::new(x, y, 0.0));
+            edges.extend(open_chain(&mut mesh, &column).1);
+        }
+        (mesh, edges)
+    }
+
+    /// §8.2 — a merge whose later pair uses a vertex an earlier pair removed
+    /// cancels before anything moves. The lists are `P, Q, R` and `P, R, Q` (or
+    /// its mirror) in chain mode, and `(P, R), (Q, S)` in pair mode.
+    #[test]
+    fn merge_that_reuses_a_removed_vertex_cancels() {
+        let cases: [(&[f32], bool); 3] = [(&[8.0], false), (&[4.0], false), (&[4.0, 7.5], true)];
+        for (columns, use_pairs) in cases {
+            let (mut mesh, edges) = sharing_loops_and_columns(columns);
+            let before = (live_positions(&mesh), live_edge_ends(&mesh));
+
+            let result = mesh.bridge_loops(&edges, BridgeLoopsParams { use_pairs, ..MERGE });
+
+            assert!(!result.ok, "{columns:?}");
+            assert!(result.faces_out.is_empty() && result.edges_out.is_empty());
+            assert_eq!(
+                (live_positions(&mesh), live_edge_ends(&mesh)),
+                before,
+                "{columns:?}"
+            );
+        }
+    }
+
+    /// §8.2 — the shared vertex may come back while it is still there: in the last
+    /// pair of the chain `R, P, Q`, and in the second loop of the first of the
+    /// pairs `(R, P), (Q, S)`.
+    #[test]
+    fn merge_reuses_a_shared_vertex_that_is_still_there() {
+        let cases: [(&[f32], bool, (usize, usize)); 2] =
+            [(&[-10.0], false, (5, 4)), (&[-4.0, 9.0], true, (9, 8))];
+        for (columns, use_pairs, counts) in cases {
+            let (mut mesh, edges) = sharing_loops_and_columns(columns);
+            let result = mesh.bridge_loops(&edges, BridgeLoopsParams { use_pairs, ..MERGE });
+            assert!(result.ok, "{columns:?}");
+            assert_eq!(
+                (mesh.vertex_count(), mesh.edge_count()),
+                counts,
+                "{columns:?}"
+            );
+        }
+    }
+
+    /// §7 — only a length difference triggers the refinement. This pair shares an
+    /// end vertex, so the step there is skipped (§6), and the other two steps stay
+    /// quads.
+    #[test]
+    fn equal_pair_sharing_a_vertex_keeps_its_quads() {
+        let (mut mesh, verts, edges) = loose_edges(&SAME_RUNG_POSITIONS, &SHARED_END_EDGES);
 
         let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
 
-        let with_corners = |corners: usize| {
-            let matching = |face: &&FaceKey| mesh.face_len(**face) == corners;
-            result.faces_out.iter().filter(matching).count()
-        };
-        assert_eq!((with_corners(4), with_corners(3)), (4, 5));
+        assert_eq!(
+            face_index_sets(&mesh, &verts, &result.faces_out),
+            [[2, 4, 5, 7], [5, 6, 7, 8]]
+        );
+        assert_eq!(
+            edge_index_pairs(&mesh, &verts, &result.edges_out),
+            [(2, 4), (5, 7), (6, 8)]
+        );
     }
 }
