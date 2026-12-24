@@ -97,10 +97,12 @@ impl LoopMesh {
     ///   plus `twist_offset` (§5.6).
     /// - **§6 band build** — the aligned sequences are walked in lockstep,
     ///   emitting a quad per step (a triangle where a padded vert repeats),
-    ///   reusing an already-existing face and skipping degenerate steps. Per-loop
-    ///   / per-face customdata is copied verbatim from the bordering faces, or
-    ///   from a face at the vertex where a loop edge has none (§6.2). The rung
-    ///   edges are reported in `edges.out` (§6.3).
+    ///   reusing an already-existing face and skipping degenerate steps. A band
+    ///   face, reused or not, takes the customdata, stored normal and every flag
+    ///   but selection of a bordering face, or of a face at the vertex where a
+    ///   loop edge has none (§6.2). A created face's corners copy their
+    ///   customdata the same way; a reused face keeps its own. The rung edges are
+    ///   reported in `edges.out` (§6.3).
     /// - **§7 refinement** — an unequal-length band is triangulated, then its
     ///   rungs and diagonals are rotated to flatten it, never joining two verts
     ///   of one loop. This uses the persistent vertex tag: such a pair returns
@@ -685,8 +687,9 @@ impl LoopMesh {
     }
 
     /// §6 — create (or reuse) one band face spanning the four (or three) corner
-    /// verts, copying per-loop / per-face customdata from the bordering faces
-    /// (§6.2). Returns `None` for the duplicate-vertex guard (§6).
+    /// verts. Either kind takes the example face's data; only a created one takes
+    /// corner customdata (§6.2). Returns `None` for the duplicate-vertex guard
+    /// (§6).
     fn bridge_emit_face(
         &mut self,
         v_a: VertexKey,
@@ -705,72 +708,80 @@ impl LoopMesh {
             return None;
         }
 
+        // §6.2 — find the source corners before a new face is created: once it is
+        // attached it would answer the lookups itself. A reused face, and a mesh
+        // without layers, still need the example face's flags and normal.
+        let [source_loop_a, source_loop_a_next] = self.bridge_source_corners(v_a, v_a_next);
+        let [source_loop_b, source_loop_b_next] = if v_b != v_b_next {
+            self.bridge_source_corners(v_b, v_b_next)
+        } else {
+            [self.bridge_first_corner_at(v_b); 2]
+        };
+        let example_face = source_loop_a.or(source_loop_b).map(|l| self.loop_face(l));
+
         // §6 already-existing face guard.
-        if let Some(existing) = self.face_exists(&corners) {
-            return Some(existing);
+        let face = match self.face_exists(&corners) {
+            Some(existing) => existing,
+            None => {
+                // In the order of `corners`.
+                let source_loops: SmallVec<[Option<LoopKey>; 4]> = if v_b != v_b_next {
+                    SmallVec::from_slice(&[
+                        source_loop_b,
+                        source_loop_b_next,
+                        source_loop_a_next,
+                        source_loop_a,
+                    ])
+                } else {
+                    SmallVec::from_slice(&[source_loop_b, source_loop_a_next, source_loop_a])
+                };
+                self.bridge_create_face(&corners, &source_loops)
+            }
+        };
+        if let Some(example_face) = example_face {
+            self.bridge_copy_face_data(example_face, face);
         }
 
-        // §6.2 — find the source corners before the new face is created: once it
-        // is attached it would answer the lookups itself.
-        let copies_data = !self.loop_attribs.is_empty() || !self.face_attribs.is_empty();
-        let ([source_loop_a, source_loop_a_next], [source_loop_b, source_loop_b_next]) =
-            if !copies_data {
-                ([None; 2], [None; 2])
-            } else if v_b != v_b_next {
-                (
-                    self.bridge_source_corners(v_a, v_a_next),
-                    self.bridge_source_corners(v_b, v_b_next),
-                )
-            } else {
-                (
-                    self.bridge_source_corners(v_a, v_a_next),
-                    [self.bridge_first_corner_at(v_b); 2],
-                )
-            };
-        let source_face = source_loop_a.or(source_loop_b).map(|l| self.loop_face(l));
+        Some(face)
+    }
 
-        let edges: SmallVec<[EdgeKey; 4]> = {
-            let mut es = SmallVec::new();
-            for i in 0..corners.len() {
-                let a = corners[i];
-                let b = corners[(i + 1) % corners.len()];
-                es.push(self.create_edge([a, b], EdgeCreateFlags::NO_DUPLICATE));
-            }
-            es
-        };
+    /// §6.2 — create a band face over `corners`, each corner copying the
+    /// customdata of the source at the same position.
+    fn bridge_create_face(
+        &mut self,
+        corners: &[VertexKey],
+        source_loops: &[Option<LoopKey>],
+    ) -> FaceKey {
+        let mut edges: SmallVec<[EdgeKey; 4]> = SmallVec::new();
+        for i in 0..corners.len() {
+            let ends = [corners[i], corners[(i + 1) % corners.len()]];
+            edges.push(self.create_edge(ends, EdgeCreateFlags::NO_DUPLICATE));
+        }
+        let face = self.face_create(corners, &edges, FaceCreateFlags::NONE);
 
-        let face = self.face_create(&corners, &edges, FaceCreateFlags::NONE);
-
-        // §6.2 — copy the corner loops' customdata verbatim. The corner order
-        // matches the quad `(v_b, v_b_next, v_a_next, v_a)` / triangle
-        // `(v_b, v_a_next, v_a)` source order.
-        let source_loops: SmallVec<[Option<LoopKey>; 4]> = if v_b != v_b_next {
-            SmallVec::from_slice(&[
-                source_loop_b,
-                source_loop_b_next,
-                source_loop_a_next,
-                source_loop_a,
-            ])
-        } else {
-            SmallVec::from_slice(&[source_loop_b, source_loop_a_next, source_loop_a])
-        };
         if !self.loop_attribs.is_empty() {
             let band_loops: SmallVec<[LoopKey; 4]> = self.iter_face_loops(face).collect();
-            for (band_loop, source) in band_loops.iter().zip(source_loops.iter()) {
+            for (band_loop, source) in band_loops.iter().zip(source_loops) {
                 if let Some(source) = source {
                     self.loop_attribs
                         .copy_into(band_loop.as_usize(), source.as_usize());
                 }
             }
         }
-        if !self.face_attribs.is_empty() {
-            if let Some(source_face) = source_face {
-                self.face_attribs
-                    .copy_into(face.as_usize(), source_face.as_usize());
-            }
-        }
+        face
+    }
 
-        Some(face)
+    /// §6.2 — copy `example`'s face layers, stored normal and flags onto
+    /// `band_face`, which keeps its own selection bit (clear on a created face).
+    /// Changes nothing when the two are the same face.
+    fn bridge_copy_face_data(&mut self, example: FaceKey, band_face: FaceKey) {
+        self.face_attribs
+            .copy_into(band_face.as_usize(), example.as_usize());
+        let source = self.faces.get(example);
+        let (source_flags, source_normal) = (source.eflags, source.normal);
+        let target = self.faces.get_mut(band_face);
+        target.eflags =
+            (source_flags & !ElementFlags::SELECTED) | (target.eflags & ElementFlags::SELECTED);
+        target.normal = source_normal;
     }
 
     /// §6.2 — the source corners for the two ends of the loop edge `{v0, v1}`,
@@ -2073,6 +2084,100 @@ mod tests {
         assert_eq!(
             edge_index_pairs(&source.mesh, &source.verts, &result.edges_out),
             [(0, 3), (1, 3), (2, 3), (2, 4)]
+        );
+    }
+
+    const ALL_FLAGS_BUT_SELECTION: ElementFlags = ElementFlags::HIDDEN
+        .union(ElementFlags::SMOOTH)
+        .union(ElementFlags::TAG0)
+        .union(ElementFlags::TAG1)
+        .union(ElementFlags::TAG2);
+
+    /// The example's stored normal in the three tests below, no face's own.
+    const EXAMPLE_NORMAL: Vec3 = Vec3::new(0.0, 0.6, 0.8);
+
+    /// Bridge edges `0–1` and `2–3` on a mesh without layers and return the band
+    /// face's flags and stored normal, read before the refresh on return replaces
+    /// the normal. The step finds its face already there when `quad_flags` is
+    /// given and creates it otherwise. Face `[4, 5, 1, 0]` is attached to `0–1`
+    /// last, so it is the example (§6.2).
+    fn band_face_data_beside_example(
+        quad_flags: Option<ElementFlags>,
+        example_flags: ElementFlags,
+    ) -> (ElementFlags, Vec3) {
+        let (mut mesh, verts, edges) = loose_edges(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+            ],
+            &[(0, 1), (2, 3)],
+        );
+        let reused = quad_flags.map(|flags| {
+            let quad = mesh.face_create_verts(
+                &[0, 1, 3, 2].map(|corner| verts[corner]),
+                FaceCreateFlags::NONE,
+            );
+            mesh.faces.get_mut(quad).eflags = flags;
+            quad
+        });
+        let example = mesh.face_create_verts(
+            &[4, 5, 1, 0].map(|corner| verts[corner]),
+            FaceCreateFlags::NONE,
+        );
+        let example_data = mesh.faces.get_mut(example);
+        example_data.eflags = example_flags;
+        example_data.normal = EXAMPLE_NORMAL;
+
+        let (band_face, band_data) = mesh.run_operator_refreshing_normals(|mesh| {
+            let result = mesh.bridge_loops(&edges, BridgeLoopsParams::default());
+            let [band_face] = result.faces_out[..] else {
+                panic!("one step gives one band face");
+            };
+            let band_data = (mesh.face_flags(band_face), mesh.face_normal(band_face));
+            (band_face, band_data)
+        });
+
+        assert_eq!(mesh.face_count(), 2);
+        assert!(reused.is_none() || reused == Some(band_face));
+        assert_eq!(mesh.face_flags(example), example_flags);
+        band_data
+    }
+
+    /// §6.2 — a created face takes the example's flags, tags included, and starts
+    /// unselected.
+    #[test]
+    fn created_face_takes_every_example_flag_but_selection() {
+        assert_eq!(
+            band_face_data_beside_example(None, ALL_FLAGS_BUT_SELECTION | ElementFlags::SELECTED),
+            (ALL_FLAGS_BUT_SELECTION, EXAMPLE_NORMAL)
+        );
+    }
+
+    /// §6.2 — a reused face's own flags give way to the example's, but not its
+    /// selection.
+    #[test]
+    fn selected_reused_face_stays_selected() {
+        let example_flags = ElementFlags::HIDDEN | ElementFlags::TAG1;
+        let quad_flags = ElementFlags::SELECTED | ElementFlags::SMOOTH | ElementFlags::TAG0;
+        assert_eq!(
+            band_face_data_beside_example(Some(quad_flags), example_flags),
+            (example_flags | ElementFlags::SELECTED, EXAMPLE_NORMAL)
+        );
+    }
+
+    /// §6.2 — a selected example does not select a reused face.
+    #[test]
+    fn unselected_reused_face_stays_unselected() {
+        assert_eq!(
+            band_face_data_beside_example(
+                Some(ElementFlags::NONE),
+                ALL_FLAGS_BUT_SELECTION | ElementFlags::SELECTED
+            ),
+            (ALL_FLAGS_BUT_SELECTION, EXAMPLE_NORMAL)
         );
     }
 
