@@ -33,7 +33,6 @@ never the lines between the markers.
 
 <!-- backlog: -q "tag:interp AND -is:done" -->
 - AttrType has no int2, int8, quaternion or matrix type. ATTRIBUTES.md should rule each one, and geometry-nodes needs, in or out of scope. — `[Backlog]` `parity#attr-type-coverage`
-- A fully cut face loses its UVs in loopmesh's subdivide_edges at two or more cuts; several operators copy no element flags to the faces they rebuild; face_split_n blends no data. By reading; no arm. — `[Backlog]` `parity#created-element-example-data`
 - LOOPMESH_DESIGN.md still calls the sparse attribute families planned and omits the deform preset M2 landed; it also lists extrude_region under the mid-level tier though it lives in ops/. — `[Backlog]` `parity#design-doc-sparse-families`
 - loopmesh's edge_collapse blends the survivor 50/50; BMesh blends nothing (BMESH.md §10.4.5). The guides understate the vertex-pair blend's end copies and callers. — `[Backlog]` `parity#edge-collapse-vertex-blend-guides`
 - BMESH.md §10.1.1 has the polygon resample drop the normal's largest axis; BMesh rotates into the face plane. Fix the guide, check loopmesh on tilted faces. — `[Backlog]` `parity#mean-value-projection-frame`
